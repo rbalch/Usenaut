@@ -115,6 +115,11 @@ reporting, and its result never reaches the orchestrator. A server a Try it need
 stopped inside one command (`<server command> & pid=$!; trap 'kill $pid; wait $pid' EXIT; curl --retry 5 ...`), under
 `timeout -k 10 <seconds>` so cleanup stays bounded.
 
+Before returning, run `make mutants BASE=<the base your brief gave you>`. It mutates only the
+Rust your branch changed. Add tests that kill each missed mutant, or list the survivors you
+judge equivalent (a mutant that cannot change behaviour), one line of why each. It is not part
+of the gate.
+
 `make check` must exit 0. That is the gate — it runs the controls, proves the generated
 view is current, runs the integrity checks, and runs the tests. Do not report a work
 item complete on a red gate.
@@ -146,6 +151,7 @@ Structured, and evidence rather than claims:
 - The acceptance-test commit SHA and the failing test output from that commit.
 - Subsequent commit SHAs and messages.
 - Per-item verification: the exact command run and its actual output.
+- `make mutants` summary line, and each survivor you judged equivalent with one line of why.
 - `make check` exit code, stated explicitly, and every cargo `test result:` line from that run (an exit
   code alone does not prove tests ran).
 - **Try it transcript**: each command as run and its real output, verbatim — both the

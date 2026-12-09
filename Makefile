@@ -1,4 +1,4 @@
-.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks
+.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks mutants
 
 .DEFAULT_GOAL := help
 
@@ -100,3 +100,20 @@ check: ## The single gate: controls -> views --check -> governance -> ledger ent
 PLAN ?=
 tasks: ## Task status derived from PR state (make tasks PLAN=tasks/<slug>; every plan if unset)
 	@uv run python scripts/task-status.py $(PLAN)
+
+# Not part of `make check` and not run in CI: builders and reviewers run it on the code a branch changed.
+BASE ?= origin/develop
+mutants: export MUTANTS_BASE = $(BASE)
+mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
+	@if [ -n "$$(git status --porcelain -- '*.rs')" ]; then \
+		echo "mutants: uncommitted Rust changes; commit them first" >&2; exit 1; \
+	fi
+	@mkdir -p build
+	@git diff "$$MUTANTS_BASE...HEAD" -- '*.rs' > build/mutants.diff || exit 1
+	@if [ ! -s build/mutants.diff ]; then \
+		printf 'mutants: nothing to mutate (no Rust change since %s)\n' "$$MUTANTS_BASE"; \
+	else \
+		cargo mutants --workspace --in-diff build/mutants.diff --output build/; rc=$$?; \
+		if [ $$rc -ne 0 ]; then echo "mutants: cargo-mutants exited $$rc (2 missed, 3 timeout, 4 baseline failed)" >&2; fi; \
+		exit $$rc; \
+	fi

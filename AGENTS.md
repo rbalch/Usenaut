@@ -353,6 +353,7 @@ make entries-check  # ledger and preference files: names, ids, fields
 make tasks       # each plan's task status, derived from PR state (PLAN=tasks/<slug> for one)
 make ledger      # sighting counts → build/ledger.md (REFS=origin reads every branch)
 make preferences # standing preferences → build/preferences.md (REFS=origin reads every branch)
+make mutants     # mutation-test the Rust a branch changed since BASE (default origin/develop); not part of the gate
 ```
 
 `make check` is the only gate. Run it before you say a change is done.
