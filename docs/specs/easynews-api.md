@@ -107,6 +107,35 @@ Authorization: Basic <user:pass>
 7. **Recent high-profile shows are sparse** (Severance S02: one non-sample E04 file).
    Expect gaps and report them; never pretend.
 
+### Probe of 2026-12-09: Transformers: Revenge of the Fallen
+
+Scrubbed captures are in
+[`hard-to-find/fixtures/`](hard-to-find/fixtures/): `movie-transformers-rotf.json`,
+`movie-transformers-2.json`, `archive-transformers-2-2009-p{1,2,3}.json` and
+`hash-111481f1-{video,archive}.json`.
+
+8. **Popular films can have no good single file.** The video search for
+   `transformers revenge of the fallen` (55 results) has nothing better than a 1.6 GB
+   576p MPEG2. The rest are 700 MB XviD and iPod rips.
+9. **The good copies are in RAR sets, and a shorter title finds them.** The archive
+   search for `transformers 2 2009` turns up `Transformer2_1080_2009` (95 volumes,
+   9.96 GB, posted as `HD_esp`, so probably Spanish audio) and `bdr-transformers2`
+   (94 volumes, 24.6 GB, a BDREX Blu-ray copy). The full title does not find them; most
+   of their volumes are on pages 2 and 3. Neither set is passworded.
+10. **Easynews unpacks some RAR sets itself.** A row whose `subject` ends in
+    `(<name>.<ext> AutoUnRAR)` is a video file Easynews extracted from a RAR set. It is
+    served as an ordinary `VIDEO` row with full metadata (`xres`, `alangs`, `runtime`),
+    and the set's volumes are still listed under `ARCHIVE`. Not every set gets this:
+    neither set from finding 9 has an AutoUnRAR row. Why some do and others don't is
+    *unverified*.
+11. **Hash names can be searched.** Searching `gps` for an obfuscated 40-hex name
+    returns its AutoUnRAR video row (1 result) and its 36 RAR volumes. Hash-named rows
+    also turn up in title searches through other fields: `111481f1…932882.mp4` matched
+    `transformers 2` through its poster, `AutoBot@transforme.rs`. That file is a 1080p
+    English H.264, but it runs 97 minutes against the film's 150. **A hash name says
+    nothing about content**, so identity must come from elsewhere (an indexer) and still
+    be checked (runtime).
+
 ## Unknowns
 
 - What `u`, `gx`, `sb` and `spamf` mean, and how `sS=0` differs from `sS=3`. Both

@@ -1,0 +1,131 @@
+# hard-to-find: quality tiers, a deeper search, RAR sets and the indexer bridge
+
+Status: outline. Its task files are written once `epic-get` has landed, against the
+ranking, download and metadata code that exists by then
+(`P-1209-split-plans-past-ten-tasks-into-epics`).
+
+## Goal
+
+When everything Usenaut finds for a request is in the bottom tier of your quality
+preferences, it searches further on its own before asking. First it tries other titles,
+then RAR sets, then a Newznab indexer (NZBGeek) that maps obfuscated, hash-named posts
+back to the films they hold. It reports what each step found. Only then does it show a
+shortlist, with anything still below your bar labelled as such, or say plainly that
+nothing good exists. Downloads still go over Easynews HTTPS, and nothing downloads
+without your confirmation.
+
+The case that motivates the plan is *Transformers: Revenge of the Fallen* (2009). Every
+readable single file is a DVD or CD rip of 1.6 GB or less. The 1080p and Blu-ray copies
+exist only as RAR sets, and the obfuscated posts can only be identified through an
+indexer. Probe data: `docs/specs/easynews-api.md`, findings 8 to 11.
+
+## Approach
+
+```
+request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
+             │ best candidate in the bottom tier?
+             ▼
+           rung 2: title variants (TMDB alternative titles, short title + year)
+             ▼
+           rung 3: RAR sets (fty[]=ARCHIVE), grouped into one candidate per set
+             ▼
+           rung 4: indexer (Newznab t=movie by IMDb id) ─▶ NZB ─▶ obfuscated names
+                   ─▶ Easynews search for each name ─▶ candidates vouched by the indexer
+             ▼
+           report: per rung, what was found and why it fell short ─▶ shortlist or "not found"
+```
+
+- **Quality tiers are prefs data.** `prefs/video.toml` gains named tiers, each a floor:
+  minimum resolution plus a GB-per-hour band for each source tier. A candidate's tier is
+  shown next to its score. When the best candidate is in the bottom tier, the next rung
+  runs. Tiers decide *when to dig*; the additive score (ADR-0001) still decides the
+  order.
+- **The ladder runs on its own, then asks.** Search requests are cheap and downloads are
+  not, so no rung waits for approval. The CLI shows progress for each rung. The final
+  choice is the same confirmation `get` already has.
+- **RAR sets** come from `tui-and-mcp`'s first task and move here, with
+  `docs/specs/first-slice.md`'s *Archives* decision (store mode, unpacked in pure Rust). Archive rows group by volume name (`.rar`, `.rNN`, `.partNNN`) into
+  one candidate per set, with its total size. Passworded sets are dropped. When Easynews
+  has already unpacked a set (an `AutoUnRAR` video row exists), that row wins and the
+  set is not downloaded.
+- **The indexer is a new edge** behind an `Indexer` trait in core, with a Newznab client
+  in the edge layer. `[indexer] base_url` lives in `config.toml`; the API key lives in
+  `secrets.toml` and is held to the same rules as the Easynews password. The NZB is used
+  only as a lookup: Usenaut reads the posted file names from it and never speaks NNTP
+  (ADR-0002).
+- **An indexer's word is not enough.** A bridged candidate skips the title-at-start-of-`fn`
+  check, since its name is a hash, but it must pass the TMDB runtime check (G-08) and
+  every hard filter. `--why` names the indexer and the release title it reported.
+  Evidence: a hash-named 1080p row that matched "transformers 2" runs 97 minutes, while
+  the film runs about 150.
+- Secrets carried: the indexer API key and the NZB download URL, which embeds it, never
+  reach logs, errors, CLI output, history or prompts.
+
+## Out of scope
+
+- NNTP, and downloading NZBs over Usenet (ADR-0002).
+- par2 repair; compressed or encrypted RARs; passworded sets, including ones whose
+  password an indexer publishes.
+- More than one indexer, and indexer TV search (`t=tvsearch`). Movies come first; TV can
+  follow once the bridge has proved itself.
+- Indexers that need an invite (DrunkenSlug, NinjaCentral): the human has no account.
+
+## Decisions
+
+- The ladder of deeper searches is planned with the RAR work, and RAR moves here from
+  `tui-and-mcp` (asked, 2026-12-09).
+- This plan gets its own epic, after `get` and before `tui-and-mcp`
+  (asked, 2026-12-09; `P-1209-split-plans-past-ten-tasks-into-epics`).
+- Widen automatically, then ask (asked, 2026-12-09).
+- The trigger is quality tiers in prefs, the bottom tier meaning "dig deeper"
+  (asked, 2026-12-09; the human's words: "all these are garbage, so go digging").
+- Obfuscated posts: an indexer is used for lookup, and downloads stay on Easynews HTTPS
+  (asked, 2026-12-09; ADR-0002).
+- The indexer is NZBGeek, open sign-up and paid, configured as plain Newznab
+  (asked, 2026-12-09). Its API details are unverified until the human has an account
+  and a capture is recorded.
+- Transformers: Revenge of the Fallen is the live demo title
+  (`P-1209-demo-with-titles-the-human-knows`; that preference's update is pending on the
+  chore chain).
+
+## Tasks (outline; files are written once `epic-get` lands)
+
+| # | Title | What the human can run once it merges |
+|---|---|---|
+| 1 | Quality tiers and the "below your bar" report | `usenaut search "transformers revenge of the fallen"` labels each candidate's tier and says nothing reaches the top tier |
+| 2 | Title variants | the same search also tries `transformers 2 2009` and TMDB's alternative titles, and shows which query found each row |
+| 3 | RAR sets in `search` | archive sets listed as candidates with size, volume count and tier; `--dropped` shows passworded sets |
+| 4 | RAR download and unpack | `usenaut get` on a store-mode set leaves one named video file |
+| 5 | Newznab client and `usenaut indexer search` | lists the indexer's releases for a title, with the obfuscated file names from each NZB |
+| 6 | The hash bridge | indexer hash names become Easynews candidates, runtime-checked, with the indexer as provenance in `--why` |
+| 7 | The full ladder in `get` | `usenaut get "transformers revenge of the fallen"` digs, reports each rung and offers the best; the live Try it |
+
+Order: 1, then 2, 3 and 5 are independent, then 4 after 3 and 6 after 5, then 7 last.
+
+**Task 5 is an experiment with a checkpoint.** Once it merges, the human runs
+`usenaut indexer search` for the demo titles and some of their own hard cases. If the
+indexer turns up no better releases than Easynews alone, task 6 is dropped, task 7 runs
+the ladder without rung 4, and the spec records the result.
+
+## Open questions
+
+- The tier names and their default floors. The planner proposes `great` (2160p or 1080p
+  inside the source's size band), `fine` (1080p below the band, or 720p) and `garbage`
+  (everything else). Owner: the human, when task 1 is written.
+- Why Easynews unpacked some RAR sets but not others (`Transformer2_1080_2009` and
+  `bdr-transformers2` have no AutoUnRAR row). It decides how often rung 3 downloads
+  volumes itself. To probe when task 3 is written.
+- NZBGeek's API limits and its NZB contents (subjects or file names, and whether the
+  hash names survive). To capture once the human has an account; tasks 5 and 6 are held
+  until then.
+- RAR test fixtures need the `rar` tool, which is unfree in nixpkgs, or hand-written
+  archives from the format notes (carried from `tui-and-mcp`; the original brief is
+  `tasks/first-slice/archive/T-07-rar-store-extractor.md`, local only). Owner: task 4.
+- `Transformer2_1080_2009` was posted as `HD_esp`, probably with Spanish audio. Archive
+  rows have no `alangs`, so rung 3 may need to read the language from the subject or from
+  the set's first volume. Owner: task 3.
+
+## Epic branch
+
+`epic-hard-to-find`, cut from `develop` once this spec has merged and `epic-get` has
+landed.

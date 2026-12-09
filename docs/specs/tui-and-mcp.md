@@ -1,14 +1,13 @@
-# tui-and-mcp: RAR sets, the TUI, prefs learning and the MCP server
+# tui-and-mcp: the TUI, prefs learning and the MCP server
 
-Status: outline. Its task files are written when `epic-get` lands, against the choice
+Status: outline. Its task files are written when `epic-hard-to-find` lands, against the choice
 model, download and history code that exist by then (decided in planning, 2026-12-09).
 
 ## Goal
 
-The rest of the original first slice, on top of `docs/specs/get.md`:
+The rest of the original first slice, on top of `docs/specs/get.md` and
+`docs/specs/hard-to-find.md`. RAR sets moved to `hard-to-find` (decided 2026-12-09):
 
-- Releases that exist only as store-mode RAR sets download, unpack in pure Rust and land
-  like single files.
 - A ratatui TUI replaces the numbered prompt: shortlist table, detail pane with the score
   breakdown, season-plan view, refine and explain keys, progress bars.
 - Prefs editing in natural language (`usenaut prefs "I've gone off 2160p"` shows a TOML
@@ -21,10 +20,9 @@ The rest of the original first slice, on top of `docs/specs/get.md`:
 
 ## Approach
 
-Carried from `docs/specs/first-slice.md` (*Decisions*: Archives, UI, Extras, LLM jobs) and
-its archived task briefs T-07, T-09 (items 4 and 5), T-12, T-13 and T-14, re-cut so each
-task is something to run. Expected order: RAR first (it unblocks Severance S02), then the
-TUI, then prefs editing and learning, then the LLM extras, then MCP, which needs a job
+Carried from `docs/specs/first-slice.md` (*Decisions*: UI, Extras, LLM jobs) and
+its archived task briefs T-09 (items 4 and 5), T-12, T-13 and T-14, re-cut so each
+task is something to run. Expected order: the TUI, then prefs editing and learning, then the LLM extras, then MCP, which needs a job
 queue in core.
 
 ## Out of scope
@@ -34,8 +32,7 @@ management, music, multiple users.
 
 ## Decisions
 
-- RAR test fixtures need the `rar` tool, which is unfree in nixpkgs, or hand-written
-  archives from the format notes. To decide when the tasks are written.
+- RAR sets moved to `docs/specs/hard-to-find.md` (asked, 2026-12-09).
 
 ## Tasks
 
@@ -47,4 +44,5 @@ Not yet written.
 
 ## Epic branch
 
-`epic-tui-and-mcp`, cut from `develop` once this spec merges and `epic-get` has landed.
+`epic-tui-and-mcp`, cut from `develop` once this spec merges and `epic-hard-to-find` has
+landed.

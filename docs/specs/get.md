@@ -13,7 +13,7 @@ one feature per task.
 
 This plan replaces T-02 to T-14 of `docs/specs/first-slice.md`. Every product decision
 in that spec's *Decisions* section still stands unless this spec says otherwise; this
-plan re-cuts the work so each PR is something to run. The parts not built here (RAR sets,
+plan re-cuts the work so each PR is something to run. The parts not built here (RAR sets, now in `docs/specs/hard-to-find.md`;
 the ratatui TUI, prefs editing and learning, LLM name rescue and spam checks, MCP) are
 `docs/specs/tui-and-mcp.md`.
 
@@ -56,7 +56,7 @@ usenaut-core
 ## Out of scope
 
 - RAR sets (`fty[]=ARCHIVE`): archive rows are not searched in this plan. Severance S02's
-  English 2160p E01 exists only as RARs, so expect it to be missing until `tui-and-mcp`.
+  English 2160p E01 exists only as RARs, so expect it to be missing until `hard-to-find`.
 - The ratatui TUI, prefs editing and override learning, LLM name rescue and spam checks,
   MCP, and the job queue a background `follow` or MCP would need.
 - par2, NNTP or NZB, library management after the file lands, music, multiple users.

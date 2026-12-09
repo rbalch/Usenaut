@@ -1,0 +1,162 @@
+{
+ "sid": "SCRUBBED-SID",
+ "results": 1,
+ "perPage": "250",
+ "numPages": 1,
+ "baseURL": "https://members.easynews.com",
+ "dlFarm": "auto",
+ "dlPort": 443,
+ "downURL": "https://members.easynews.com/dl",
+ "thumbURL": "https://th.easynews.com/thumbnails-",
+ "page": 1,
+ "groups": [
+  {
+   "alt.binaries.multimedia": 1
+  }
+ ],
+ "data": [
+  {
+   "0": "e66ea45abdffb76a7b6ef6c397d894fe02fd752c28b5d",
+   "1": "",
+   "2": ".mp4",
+   "3": "240 x 130",
+   "4": "1.7 GB",
+   "5": "07-20-2013 16:27:36",
+   "6": "111481f1e75e9682b744f72ca2f6b11cd6932882 [37/48] - &quot;111481f1e75e9682b744f72ca2f6b11cd6932882.r34&quot; yEnc (01/19) (111481f1e75e9682b744f72ca2f6b11cd6932882.mp4 AutoUnRAR)",
+   "7": "AutoBot@transforme.rs",
+   "8": "<autorar-51eab7f6$0$17353$c00b7ec3@94.232.116.74-31b0a6d1>",
+   "9": "alt.binaries.multimedia",
+   "10": "111481f1e75e9682b744f72ca2f6b11cd6932882",
+   "11": ".mp4",
+   "12": "H264",
+   "13": "1",
+   "14": "1h:36m:42s",
+   "15": 2316,
+   "16": 48000,
+   "17": 23.976,
+   "18": "AAC",
+   "19": "63de0e9287da65b1effaaa321ee4b293.par2",
+   "20": "&#8734;",
+   "id": "8b5d",
+   "type": "VIDEO",
+   "height": "1040",
+   "width": "1920",
+   "theight": 130,
+   "twidth": 240,
+   "fullres": "1920 x 1040",
+   "alangs": [
+    "eng"
+   ],
+   "slangs": null,
+   "passwd": false,
+   "virus": false,
+   "expires": "&#8734;",
+   "nfo": "842f9a019335f62a466bfeb00d7e2088043f2a810",
+   "ts": 1374337656,
+   "rawSize": 1842189011,
+   "volume": false,
+   "sc": false,
+   "primaryURL": "//",
+   "fallbackURL": "//",
+   "sb": 1,
+   "size": 1842189011,
+   "hash": "e66ea45abdffb76a7b6ef6c397d894fe02fd752c28b5d",
+   "runtime": 5802,
+   "timestamp": 1374337656,
+   "sig": "SCRUBBED-SIG-0000",
+   "acodec": "AAC",
+   "password": false,
+   "setid": "63de0e9287da65b1effaaa321ee4b293.par2",
+   "day": 15906,
+   "groups": "alt.binaries.multimedia",
+   "subject": "111481f1e75e9682b744f72ca2f6b11cd6932882 [37/48] - \"111481f1e75e9682b744f72ca2f6b11cd6932882.r34\" yEnc (01/19) (111481f1e75e9682b744f72ca2f6b11cd6932882.mp4 AutoUnRAR)",
+   "old_setid": "efa37b8a",
+   "yres": 1040,
+   "vcodec": "H264",
+   "origin_nsp": "xsnews.nl",
+   "hz": 48000,
+   "mid": "<autorar-51eab7f6$0$17353$c00b7ec3@94.232.116.74-31b0a6d1>",
+   "reposts": 1,
+   "fn": "111481f1e75e9682b744f72ca2f6b11cd6932882",
+   "poster": "AutoBot@transforme.rs",
+   "colid": "27010ececfc1debd84c6913fa95dba60",
+   "extension": ".mp4",
+   "master": "30",
+   "bps": 2316056,
+   "parset": "",
+   "xres": 1920,
+   "fps": 23.976,
+   "uniq": "cf3fff35a18c5f92d68d9e278573a515e5c5a9f2",
+   "audio_tracks": [
+    "eng",
+    "eng"
+   ],
+   "index_collapse": false,
+   "disposition": "1",
+   "group_list": [
+    "alt.binaries.multimedia"
+   ],
+   "group_count": 1,
+   "meta": "",
+   "safe": true,
+   "tally": 0
+  }
+ ],
+ "returned": 1,
+ "unfilteredResults": 1,
+ "hidden": 0,
+ "classicThumbs": 0,
+ "fields": {
+  "6": "Subject",
+  "4": "Size",
+  "9": "Group",
+  "5": "Post Date",
+  "7": "Poster",
+  "3": "Resolution",
+  "10": "Filename",
+  "2": "Extension",
+  "20": "Expire Date",
+  "12": "Video Codec",
+  "18": "Audio Codec",
+  "14": "Runtime",
+  "15": "BPS",
+  "16": "Sample Rate",
+  "17": "FPS",
+  "FullThumb": "Full Thumb"
+ },
+ "hthm": 0,
+ "hInfo": 0,
+ "st": "adv",
+ "sS": "3",
+ "stemmed": "true",
+ "largeThumb": 0,
+ "largeThumbSize": [
+  "268x206"
+ ],
+ "gsColumns": [
+  {
+   "num": 6,
+   "name": "subject"
+  },
+  {
+   "num": 4,
+   "name": "size"
+  },
+  {
+   "num": 9,
+   "name": "group"
+  },
+  {
+   "num": 5,
+   "name": "time"
+  },
+  {
+   "num": 7,
+   "name": "poster"
+  },
+  {
+   "num": -1,
+   "name": "set"
+  }
+ ]
+}
