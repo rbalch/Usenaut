@@ -58,7 +58,8 @@ request ─▶ rung 1: video rows for the literal title (includes Easynews's Aut
   its original title and language, and its collection (`belongs_to_collection`, then
   `/collection/{id}` for the films in it).
   These are *unverified* until a TMDB capture is recorded, like G-08's. The IMDb id is
-  what the indexer is searched by. A year the human typed wins over TMDB's.
+  what the indexer is searched by. A typed year is a hint, never a filter: G-08 fixes a
+  wrong one from TMDB and says so (`year fixed: …`), without asking.
 - **Title variants come from TMDB, from rules and from the LLM.** TMDB's alternative
   titles and a short title plus year are built deterministically. The LLM adds the
   phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). This

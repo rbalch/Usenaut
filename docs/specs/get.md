@@ -113,13 +113,16 @@ usenaut-core
 | G-05 | Segmented, resumable downloads with a bandwidth cap | G-04 | Interrupt a `get`, re-run it, watch it resume; `--limit-rate` |
 | G-06 | History: re-download warning and `usenaut why` | G-04 | `usenaut why <file>`; a second `get` of the same film warns first |
 | G-07 | LLM advice, natural-language requests, offline banner | G-04 | `get "dune part two but not 4k"`; near-tie reasons; the banner when inkling is down |
-| G-08 | TMDB: canonical movie title and runtime check | G-10 | `get` names files with TMDB's title and year; wrong-length fakes are dropped. **Held** for the TMDB fixture |
+| G-08 | TMDB: canonical movie title and runtime check | G-10, G-07 | `get` names files with TMDB's title and year; wrong-length fakes are dropped. **Held** for the TMDB fixture |
 | G-09 | `usenaut doctor` | G-01 | `usenaut doctor [--live]` lists every dependency's health |
 | G-10 | Single TV episodes through TVmaze | G-04 | `usenaut get "babylon 5 s03e01"` → `Babylon 5 (1993)/Season 03/…s03e01.mkv` |
 | G-11 | Whole seasons from one release, with gaps reported | G-10 | `usenaut get "babylon 5 s05"` offers season plans and downloads one |
 
 - G-09 runs beside G-02 onward (disjoint files apart from the CLI's command registry).
-- G-08 builds on G-10's metadata trait and config section, so it follows G-10.
+- G-08 builds on G-10's metadata trait and config section, so it follows G-10. It also
+  follows G-07: when TMDB has no match, the LLM suggests what the user meant and TMDB
+  confirms it. A typed year is a hint that G-08 corrects from TMDB, with a note
+  (decided planning `hard-to-find`, 2026-12-09).
 - After G-04, G-05, G-06, G-07 and G-10 are independent features, but all touch the `get` flow
   and its CLI command, so they run in order unless their `files` turn out disjoint.
 - A mid-epic landing PR after G-06 merges keeps each landing within the 4–10 PR guide.
