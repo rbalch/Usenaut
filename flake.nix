@@ -18,6 +18,13 @@
           version = cargoToml.package.version;
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # reqwest 0.13's rustls uses aws-lc-rs. nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1, but no
+          # system AWS-LC matches aws-lc-sys's pinned sources, so build the vendored copy.
+          preBuild = ''
+            export AWS_LC_SYS_USE_SYSTEM=0
+          '';
+          # The `rust-test` CI job owns the test suite; `nix build` only proves the package builds.
+          doCheck = false;
           meta = {
             description = cargoToml.package.description;
             license = pkgs.lib.licenses.asl20;
