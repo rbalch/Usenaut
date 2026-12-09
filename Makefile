@@ -1,4 +1,4 @@
-.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls lint test check tasks
+.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks
 
 .DEFAULT_GOAL := help
 
@@ -7,8 +7,8 @@
 help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-sync: ## Sync the governance harness's Python tools
-	uv sync
+sync: ## Sync the governance harness's Python tools (fails on a stale uv.lock)
+	uv sync --locked
 
 build: ## cargo build
 	cargo build
@@ -47,23 +47,47 @@ entries-check: ## Validate docs/ledger and docs/preferences (file names, fields,
 	uv run python governance/scripts/log_entries.py check
 	uv run python governance/scripts/log_entries.py check --kind preferences
 
-controls: lint ## Run every fitness control, then lint
+controls: lint fitness ## Lint (rustfmt, clippy, ruff, ty), then every fitness control
+
+fitness: ## Run every fitness control script
 	@for c in controls/fitness/*.py; do \
 		echo "control: $$c"; \
 		uv run python "$$c" || exit 1; \
 	done
 	cargo test --workspace control_
 
-lint: ## rustfmt + clippy (warnings are errors), then ruff + ty over the harness
+lint-rust: ## rustfmt + clippy (warnings are errors)
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
+
+lint-py: ## ruff + ty over the harness
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run ty check
 
+lint: lint-rust lint-py ## All lint: Rust, then Python
+
+# What the CI `harness` job runs: everything that needs the Python harness, and none of the
+# Rust lint or tests (the `rust-lint` and `rust-test` jobs own those).
+harness: ## The CI harness job's work, in order
+	$(MAKE) sync
+	$(MAKE) fitness
+	$(MAKE) lint-py
+	$(MAKE) views-check
+	$(MAKE) governance
+	$(MAKE) entries-check
+	$(MAKE) test-py
+
+test-rust: ## cargo build --all-targets, then cargo test
+	cargo build --workspace --all-targets
+	cargo test --workspace
+
+test-py: ## The harness's own pytest suite
+	uv run pytest -q
+
 test: ## cargo test, then the harness's own pytest suite
 	cargo test --workspace
-	uv run pytest -q
+	$(MAKE) test-py
 
 check: ## The single gate: controls -> views --check -> governance -> ledger entries -> tests
 	$(MAKE) controls

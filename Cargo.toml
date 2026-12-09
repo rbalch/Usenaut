@@ -2,7 +2,7 @@
 name = "usenaut"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Preference-aware Easynews client: CLI and MCP server, with a local LLM for picking releases"
 license = "Apache-2.0"
 readme = "README.md"
@@ -14,33 +14,31 @@ members = ["crates/usenaut-core", "crates/usenaut-cli", "crates/usenaut-mcp"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 publish = false
 
-# Every dependency the planned tasks (T-02 to T-14) need is declared here, so those
-# tasks never edit a Cargo.toml. A task that needs another one reports it instead.
 [workspace.dependencies]
 usenaut-core = { path = "crates/usenaut-core" }
 usenaut-cli = { path = "crates/usenaut-cli" }
 usenaut-mcp = { path = "crates/usenaut-mcp" }
 
 async-trait = "0.1"
-blake2 = "0.10"
+blake2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
-ratatui = "0.29"
+ratatui = "0.30"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-rmcp = { version = "0.8", features = ["server", "transport-io"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rmcp = { version = "3", features = ["server", "transport-io"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
-toml = "0.9"
-toml_edit = "0.23"
+toml = "1"
+toml_edit = "0.25"
 tracing = "0.1"
 url = "2"
 wiremock = "0.6"

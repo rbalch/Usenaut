@@ -29,7 +29,7 @@ carried out by HS-03, not by the task that wrote this file.
 | `assets/.claude/skills/pr-feedback/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new skill; Copilot removed (the repo owner has no Copilot; HF-03), re-scoped to outside review threads, round cap counts our fix rounds; HF-02 uses `nix develop <wt> --command` |
 | `assets/.devcontainer/devcontainer.json` | skipped | container layer; `P-1209-nix-only-no-containers` |
 | `assets/.editorconfig` | adopted | identical to the template |
-| `assets/.github/workflows/ci.yml` | adapted | HF-02: the header comment says the workflow runs the `make check` stages plus the Nix package build; keeps the Nix steps (`nix develop --command`, `nix build`) in place of `setup-uv`; takes `entries-check`, the all-PR trigger and the template's epic trigger comment |
+| `assets/.github/workflows/ci.yml` | adapted | keeps the Nix steps (`nix develop --command`, `nix build`) in place of `setup-uv`; takes `entries-check`, the all-PR trigger and the template's epic trigger comment |
 | `assets/.gitignore` | adapted | drops the Node ignores, the devcontainer lock and `.codegraph/` (`P-1209-nix-only-no-containers`, `P-1209-codegraph-deferred-for-usenaut`); adds Nix/direnv (`result`, `.direnv/`), keeps `.envrc` and `.env.example` tracked, ignores `build/` |
 | `assets/.mcp.json` | skipped | codegraph MCP server; `P-1209-codegraph-deferred-for-usenaut` |
 | `assets/.nix/flake.nix` | skipped | the template keeps a personal, git-excluded flake; Usenaut tracks a root `flake.nix` that CI runs, so there is nothing to exclude |
