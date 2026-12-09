@@ -25,7 +25,8 @@ indexer. Probe data: `docs/specs/easynews-api.md`, findings 8 to 11.
 request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
              │ best candidate in the bottom tier?
              ▼
-           rung 2: title variants (TMDB alternative titles, short title + year)
+           rung 2: title variants (TMDB alternative titles, short title + year,
+                   phrases the LLM suggests)
              ▼
            rung 3: RAR sets (fty[]=ARCHIVE), grouped into one candidate per set
              ▼
@@ -43,6 +44,17 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
 - **The ladder runs on its own, then asks.** Search requests are cheap and downloads are
   not, so no rung waits for approval. The CLI shows progress for each rung. The final
   choice is the same confirmation `get` already has.
+- **Title variants come from TMDB, from rules and from the LLM.** TMDB's alternative
+  titles and a short title plus year are built deterministically. The LLM adds the
+  phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). The
+  probe's good RAR sets turned up only for `transformers 2 2009`. The prompt holds only
+  the request's title and year and TMDB's alternatives, never a release name, so no
+  Easynews text reaches the model. The answer is strict JSON, capped at
+  `behaviour.max_variant_queries` phrases. A phrase whose results are kept becomes an
+  accepted alias for the title check, and the TMDB runtime check still applies. With
+  the LLM down, rung 2 runs on the deterministic variants and the offline banner shows.
+  `--why` names the phrase that found each row, so it is visible whether the LLM's
+  phrases ever pay off.
 - **RAR sets** come from `tui-and-mcp`'s first task and move here, with
   `docs/specs/first-slice.md`'s *Archives* decision (store mode, unpacked in pure Rust). Archive rows group by volume name (`.rar`, `.rNN`, `.partNNN`) into
   one candidate per set, with its total size. Passworded sets are dropped. When Easynews
@@ -77,6 +89,8 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
 - This plan gets its own epic, after `get` and before `tui-and-mcp`
   (asked, 2026-12-09; `P-1209-split-plans-past-ten-tasks-into-epics`).
 - Widen automatically, then ask (asked, 2026-12-09).
+- The LLM suggests extra search phrases in rung 2, from the title alone, with each kept
+  phrase becoming a title alias (asked, 2026-12-09).
 - The trigger is quality tiers in prefs, the bottom tier meaning "dig deeper"
   (asked, 2026-12-09; the human's words: "all these are garbage, so go digging").
 - Obfuscated posts: an indexer is used for lookup, and downloads stay on Easynews HTTPS
@@ -93,7 +107,7 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
 | # | Title | What the human can run once it merges |
 |---|---|---|
 | 1 | Quality tiers and the "below your bar" report | `usenaut search "transformers revenge of the fallen"` labels each candidate's tier and says nothing reaches the top tier |
-| 2 | Title variants | the same search also tries `transformers 2 2009` and TMDB's alternative titles, and shows which query found each row |
+| 2 | Title variants | the same search also tries TMDB's alternative titles, `transformers 2 2009` and the LLM's phrases, and shows which phrase found each row |
 | 3 | RAR sets in `search` | archive sets listed as candidates with size, volume count and tier; `--dropped` shows passworded sets |
 | 4 | RAR download and unpack | `usenaut get` on a store-mode set leaves one named video file |
 | 5 | Newznab client and `usenaut indexer search` | lists the indexer's releases for a title, with the obfuscated file names from each NZB |
