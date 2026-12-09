@@ -1,5 +1,12 @@
 # first-slice: `usenaut get` for movies and TV seasons, CLI and MCP
 
+> **Re-planned 2026-12-09.** T-01 shipped (PR #2). T-02 to T-14 were layer tasks with
+> nothing to run until T-13, so they were re-cut into runnable slices:
+> [`get.md`](get.md) (search, rank, movie and season `get`, history, LLM advice, doctor)
+> and [`tui-and-mcp.md`](tui-and-mcp.md) (RAR sets, the TUI, prefs learning, MCP). The
+> *Decisions* below still stand unless those specs say otherwise. The original task briefs
+> are kept locally under `tasks/first-slice/archive/`.
+
 ## Goal
 
 `usenaut get "dune part two"` shows a ratatui shortlist with the winner preselected
