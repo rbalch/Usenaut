@@ -1,0 +1,95 @@
+name: Release
+
+# Every push to main cuts a release. The `build` job builds the flake on x86_64-linux and
+# aarch64-linux; the `release` job then computes a CalVer tag and publishes a GitHub
+# release with generated notes.
+#
+# CalVer: the tag is v<YYYY.M.D>, the commit's committer date in UTC with no zero-padding,
+# the same day the Nix package version stamps. When that tag already belongs to another
+# commit the tag gets the first free suffix: v<YYYY.M.D>.2, .3, and so on. A commit that
+# already carries a CalVer tag is never released twice, so re-running a run is safe.
+# scripts/release-tag.py makes the decision.
+#
+# Trigger: this workflow runs only on pushes to main. The pipeline was proven by a one-off
+# dry run on its own PR (#35) before the pull_request trigger was trimmed away, so release
+# builds no longer run on PRs or on develop.
+#
+# Concurrency: at most one run in progress and one pending per ref, and a running release
+# is never cancelled. With three quick pushes GitHub drops the older pending run; that
+# commit's PRs land in the next release's notes.
+#
+# A tag created with GITHUB_TOKEN does not trigger other workflows. That is intended.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-release-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-release-${{ matrix.system }}-
+      - run: nix build -L
+      - run: nix flake check -L
+      - run: ./result/bin/usenaut --version | grep -E '^usenaut '
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The runner's own python3 (3.12): the script is stdlib-only, and this proves it.
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          decision="$(python3 scripts/release-tag.py --rev "$GITHUB_SHA")"
+          echo "$decision"
+          kind="${decision%% *}"
+          tag="${decision#* }"
+          if [[ ! "$tag" =~ ^v[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(\.[0-9]+)?$ ]]; then
+            echo "unexpected release-tag output: $decision" >&2
+            exit 1
+          fi
+          case "$kind" in
+            existing)
+              echo "already released as $tag"
+              ;;
+            new)
+              # Belt and braces: the trigger already limits this to main.
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                echo "refusing to release from $GITHUB_REF" >&2
+                exit 1
+              fi
+              gh release create "$tag" --target "$GITHUB_SHA" --generate-notes --title "$tag"
+              ;;
+            *)
+              echo "unexpected release-tag output: $decision" >&2
+              exit 1
+              ;;
+          esac
