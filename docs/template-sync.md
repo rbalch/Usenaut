@@ -17,13 +17,13 @@ carried out by HS-03, not by the task that wrote this file.
 |---|---|---|
 | `assets/.claude/agents/boundary-reviewer.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; Usenaut's architectural seams |
 | `assets/.claude/agents/builder.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph (`nix develop` for `direnv exec`, no `codegraph init`; `P-1209-codegraph-deferred-for-usenaut`) |
-| `assets/.claude/agents/control-author.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; ledger paths become `docs/ledger/` |
+| `assets/.claude/agents/control-author.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; ledger paths become `docs/ledger/`; HF-01 adds where a Rust control lives and how it is named, and "parse rather than regex" for Rust |
 | `assets/.claude/agents/reviewer.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph |
 | `assets/.claude/agents/task-critic.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new agent, taken at the template's behaviour |
 | `assets/.claude/agents/thread-judge.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new agent, carried although Copilot does not review this repo yet |
 | `assets/.claude/settings.json` | adapted | HS-03 adapts it: the `mcp__codegraph__*` permission is dropped (`P-1209-codegraph-deferred-for-usenaut`) |
 | `assets/.claude/skills/finding-triage/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; sightings go to `docs/ledger/` |
-| `assets/.claude/skills/ledger-ops/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph |
+| `assets/.claude/skills/ledger-ops/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; HF-01 adds a section on Rust controls (`control_` tests run by `cargo test --workspace control_`) |
 | `assets/.claude/skills/orchestrate/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; epic branch per plan, stacked PRs, Try it, task-critic |
 | `assets/.claude/skills/planner/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph |
 | `assets/.claude/skills/pr-feedback/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new skill, carried although Copilot does not review this repo yet |
@@ -34,14 +34,14 @@ carried out by HS-03, not by the task that wrote this file.
 | `assets/.mcp.json` | skipped | codegraph MCP server; `P-1209-codegraph-deferred-for-usenaut` |
 | `assets/.nix/flake.nix` | skipped | the template keeps a personal, git-excluded flake; Usenaut tracks a root `flake.nix` that CI runs, so there is nothing to exclude |
 | `assets/AGENTS.md` | adapted | merged: the template's flow, Try it, branches, pieces, Working rules, outcome scoring and Standing preferences; Usenaut's project sections kept; codegraph dropped; the template's Dev environment section adapted (tracked root `flake.nix`, direnv or `nix develop`, no containers, no `.env` or compose) |
-| `assets/Makefile` | adapted | container targets (`build`, `init`, `shell`, `up`, `down`) skipped (`P-1209-nix-only-no-containers`); `build`, `run`, `fmt` added for Rust; `lint` and `test` run cargo with `--workspace`; `tasks`, `ledger`, `preferences`, `entries-check` adopted |
+| `assets/Makefile` | adapted | container targets (`build`, `init`, `shell`, `up`, `down`) skipped (`P-1209-nix-only-no-containers`); `build`, `run`, `fmt` added for Rust; `lint` and `test` run cargo with `--workspace`; `tasks`, `ledger`, `preferences`, `entries-check` adopted; HF-01: `make controls` runs `cargo test --workspace control_` after the fitness scripts |
 | `assets/README.md` | adapted | Usenaut's own README kept; the template's devcontainer sections skipped (`P-1209-nix-only-no-containers`); the flow, governance and commands blocks updated from the template |
 | `assets/compose.yaml` | skipped | container layer; `P-1209-nix-only-no-containers` |
 | `assets/controls/fitness/view_naming.py` | adopted | identical to the template |
 | `assets/controls/lint/.gitkeep` | adopted | placeholder kept |
 | `assets/dev.Dockerfile` | skipped | container layer; `P-1209-nix-only-no-containers` |
 | `assets/docs/adr/.gitkeep` | skipped | placeholder only; `docs/adr/` already holds ADRs |
-| `assets/docs/governance-harness.md` | adopted | the template's one-line change (the ledger is `docs/ledger/`) |
+| `assets/docs/governance-harness.md` | adapted | the template's one-line change (the ledger is `docs/ledger/`); HF-01 adds a paragraph on Rust controls and the git-listed tree walk |
 | `assets/docs/ledger/README.md` | adopted | identical to the template |
 | `assets/docs/ledger/TEMPLATES.md` | adopted | identical to the template |
 | `assets/docs/ledger/findings/.gitkeep` | adopted | placeholder kept |
@@ -53,7 +53,7 @@ carried out by HS-03, not by the task that wrote this file.
 | `assets/governance/decisions/DEC-0-generated-view-is-not-agents-md.md` | adopted | the template's decision with placeholders substituted; governance is not edited by this plan |
 | `assets/governance/registry.json` | adopted | generated by `make views`; identical to the template |
 | `assets/governance/scripts/build_views.py` | adopted | identical to the template |
-| `assets/governance/scripts/check_governance.py` | adopted | identical to the template |
+| `assets/governance/scripts/check_governance.py` | adapted | identical to the template `735d1cc` except HF-01: `scannable_files()` lists files from git (fallback walk skips `target`, `.direnv`, `.claude`); check 9 runs `cargo test --workspace control_` |
 | `assets/governance/scripts/log_entries.py` | adopted | identical to the template; backs `make ledger`, `make preferences`, `make entries-check` |
 | `assets/governance/views/RULES.md` | adopted | generated by `make views`; identical to the template |
 | `assets/pyproject.toml` | adapted | `package = false`, no hatchling `[build-system]`, no `src` package: the app is Rust and Python only pins the harness's dev tools |
@@ -65,7 +65,7 @@ carried out by HS-03, not by the task that wrote this file.
 | `assets/tests/governance/conftest.py` | adopted | identical to the template |
 | `assets/tests/governance/ledger.py` | adopted | identical to the template |
 | `assets/tests/governance/test_build_views.py` | adopted | identical to the template |
-| `assets/tests/governance/test_check_governance.py` | adopted | identical to the template |
+| `assets/tests/governance/test_check_governance.py` | adapted | the template's tests plus HF-01: tests for the git tree walk, its fallback, and the Rust control command |
 | `assets/tests/governance/test_log_entries.py` | adopted | identical to the template |
 | `assets/tests/test_task_status.py` | adopted | identical to the template |
 | `assets/{project_name}.code-workspace` | skipped | devcontainer workspace file; `P-1209-nix-only-no-containers` |
@@ -84,6 +84,14 @@ adopted unchanged. Neither is fixed here.
   PR history, and quoted YAML titles print with their quotes.
 - `F-1209-external-cli-failure-escapes-as-a-raw-traceback`: a `gh` failure in
   `task-status.py` gives a raw traceback and discards stderr.
+
+Two deliberate fixes made in Usenaut's copies, to be offered upstream (HF-01):
+
+- `check_governance.py`'s `scannable_files()` walked `target/` and `.claude/worktrees/`, so an
+  agent's scratch control failed the root gate. It now lists files from git, with a fallback
+  walk that skips `target`, `.direnv` and `.claude`.
+- Check 9 never ran a control written as a Rust test. It now runs
+  `cargo test --workspace control_`, and the Makefile's `controls` target does too.
 
 ## How to sync next time
 

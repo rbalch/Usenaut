@@ -90,6 +90,16 @@ pragma survives file moves because paths are resolved fresh, and it makes
 circumvention detectable: gut the control's logic and the dangling pragma still
 flags.
 
+### A Rust control
+
+A control may be a Rust test, in a crate's `tests/` directory (or a unit test). Name the
+function so it contains `control_` (for example `control_no_adapter_imports_edge_crates`)
+and put the pragma in a comment above it or in its body, in Rust comment syntax
+(`// governance: enforces DEC-7`). List the file in the decision's `controls:`.
+`make controls` and check 9 of `make governance` both run
+`cargo test --workspace control_`, which matches by substring and passes when no test
+matches, so a mis-named test silently never runs: confirm it appears in the output.
+
 ## Superseding a rule
 
 The only legal way to change a rule. Never edit code to evade a control, and never
