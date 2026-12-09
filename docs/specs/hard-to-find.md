@@ -51,6 +51,12 @@ request ─▶ rung 1: video rows for the literal title (includes Easynews's Aut
 - **The ladder runs on its own, then asks.** Search requests are cheap and downloads are
   not, so no rung waits for approval. The CLI shows progress for each rung. The final
   choice is the same confirmation `get` already has.
+- **Facts come from TMDB, never from the LLM.** The LLM has no tools. G-08's TMDB client
+  fetches the canonical title, year and runtime. This plan extends it to fetch the
+  movie's alternative titles (`/movie/{id}/alternative_titles`) and its IMDb id
+  (`/movie/{id}/external_ids`; both can come in one call through `append_to_response`).
+  These are *unverified* until a TMDB capture is recorded, like G-08's. The IMDb id is
+  what the indexer is searched by. A year the human typed wins over TMDB's.
 - **Title variants come from TMDB, from rules and from the LLM.** TMDB's alternative
   titles and a short title plus year are built deterministically. The LLM adds the
   phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). The
@@ -61,7 +67,9 @@ request ─▶ rung 1: video rows for the literal title (includes Easynews's Aut
   accepted alias for the title check, and the TMDB runtime check still applies. With
   the LLM down, rung 2b is skipped and the offline banner shows.
   `--why` names the phrase that found each row, so it is visible whether the LLM's
-  phrases ever pay off.
+  phrases ever pay off. The LLM answers from its training alone, so for releases newer
+  than the model it may suggest nothing useful. Its rung then finds nothing and the
+  ladder moves on.
 - **RAR sets** come from `tui-and-mcp`'s first task and move here, with
   `docs/specs/first-slice.md`'s *Archives* decision (store mode, unpacked in pure Rust). Archive rows group by volume name (`.rar`, `.rNN`, `.partNNN`) into
   one candidate per set, with its total size. Passworded sets are dropped. When Easynews
