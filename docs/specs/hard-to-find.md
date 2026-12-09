@@ -62,9 +62,14 @@ request ─▶ rung 1: video rows for the literal title (includes Easynews's Aut
   phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). The
   probe's good RAR sets turned up only for `transformers 2 2009`. The prompt holds only
   the request's title and year and TMDB's alternatives, never a release name, so no
-  Easynews text reaches the model. The answer is strict JSON, capped at
-  `behaviour.max_variant_queries` phrases. A phrase whose results are kept becomes an
-  accepted alias for the title check, and the TMDB runtime check still applies. With
+  Easynews text reaches the model. The answer is strict JSON whose schema
+  holds only a list of phrase strings, capped at `behaviour.max_variant_queries`. There
+  is no field for a year, title or id, so the model cannot supply a fact; a made-up
+  phrase costs one wasted search. Each phrase is an accepted alias for the title check
+  of the rows it found, and the TMDB runtime check still applies. A candidate matched
+  only by an LLM phrase and without a runtime to check (RAR sets have none) is shown
+  as `LLM phrase, runtime unchecked`, is never preselected, and never counts toward
+  the sweet spot, so the climb continues past it. With
   the LLM down, rung 2b is skipped and the offline banner shows.
   `--why` names the phrase that found each row, so it is visible whether the LLM's
   phrases ever pay off. The LLM answers from its training alone, so for releases newer
