@@ -1,0 +1,52 @@
+name: CI
+
+# The same gate as `make check`, in the same order, as separate steps so a red build
+# names which stage failed:
+#
+#   controls      prove the rules bite (fitness controls, rustfmt, clippy, ruff, ty)
+#   views --check prove the generated view is current
+#   governance    prove nothing drifted
+#   test          prove the app and the harness work
+#
+# Do not reorder these. Running `governance` before `controls` would report drift in a
+# tree whose rules were never executed. Every step runs inside the flake's devShell, so
+# CI uses exactly the toolchain a developer does.
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: make check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Install harness dependencies
+        # --locked fails rather than silently resolving something new.
+        run: nix develop --command uv sync --locked
+
+      - name: Controls
+        run: nix develop --command make controls
+
+      - name: Views are current
+        run: nix develop --command make views-check
+
+      - name: Governance
+        run: nix develop --command make governance
+
+      - name: Tests
+        run: nix develop --command make test
+
+      - name: Nix package builds
+        run: nix build
