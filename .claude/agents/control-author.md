@@ -38,7 +38,10 @@ One change containing all of:
   and a body with `## Rule`, `## Context`, `## Consequences`, `## Rejected
   alternatives`.
 - The control itself, under `controls/fitness/` or `controls/lint/`, carrying its
-  `governance: enforces DEC-N` pragma.
+  `governance: enforces DEC-N` pragma. A Rust control is instead a test (in a crate's
+  `tests/` or a unit test) whose function name contains `control_`, with the pragma in a
+  `//` comment above it or in its body; `make controls` and check 9 run it with
+  `cargo test --workspace control_`.
 - A regenerated view (`make views`) and a passing integrity check
   (`make governance`).
 
@@ -61,8 +64,9 @@ specified, say so — do not describe intent as though it were a result.
 A control firing on correct code is the worst failure mode in this system. It
 teaches everyone to route around the harness, and it discredits every other rule.
 
-- Prefer parsing over grep. Python's `ast` beats a regex that trips on strings,
-  comments, and the word appearing in a docstring.
+- Parse rather than regex: Python's `ast` for Python, a Rust test using the crate's own
+  types, `cargo metadata` for dependency direction. A regex trips on strings, comments,
+  and the word appearing in a docstring.
 - Enumerate the legitimate exceptions and handle them explicitly. If the exception
   list gets long, the rule was Bin 3 — stop and say so.
 - Fail with a message that names the file, the line, and the decision ID, and says

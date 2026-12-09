@@ -52,6 +52,7 @@ controls: lint ## Run every fitness control, then lint
 		echo "control: $$c"; \
 		uv run python "$$c" || exit 1; \
 	done
+	cargo test --workspace control_
 
 lint: ## rustfmt + clippy (warnings are errors), then ruff + ty over the harness
 	cargo fmt --all --check
