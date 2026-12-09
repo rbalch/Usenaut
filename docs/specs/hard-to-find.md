@@ -6,12 +6,14 @@ ranking, download and metadata code that exists by then
 
 ## Goal
 
-When everything Usenaut finds for a request is in the bottom tier of your quality
-preferences, it searches further on its own before asking. First it tries other titles,
-then RAR sets, then a Newznab indexer (NZBGeek) that maps obfuscated, hash-named posts
-back to the films they hold. It reports what each step found. Only then does it show a
-shortlist, with anything still below your bar labelled as such, or say plainly that
-nothing good exists. Downloads still go over Easynews HTTPS, and nothing downloads
+You ask for a title, and Usenaut keeps widening its search, in a fixed order, until
+it finds something in the sweet spot (the top tier of your quality preferences) or runs
+out of places to look. It searches the literal title first. Then it tries other titles:
+TMDB's alternatives and rule-built ones first, then phrases the local LLM suggests.
+Then RAR sets. Then a Newznab indexer (NZBGeek) that maps obfuscated, hash-named posts
+back to the films they hold. It stops at the first step that turns up a sweet-spot
+release. It reports what each step found, then shows the shortlist, with anything below
+the sweet spot labelled as such, or says plainly that nothing good exists. Downloads still go over Easynews HTTPS, and nothing downloads
 without your confirmation.
 
 The case that motivates the plan is *Transformers: Revenge of the Fallen* (2009). Every
@@ -22,11 +24,12 @@ indexer. Probe data: `docs/specs/easynews-api.md`, findings 8 to 11.
 ## Approach
 
 ```
-request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
-             │ best candidate in the bottom tier?
-             ▼
-           rung 2: title variants (TMDB alternative titles, short title + year,
-                   phrases the LLM suggests)
+request ─▶ rung 1: video rows for the literal title (includes Easynews's AutoUnRAR rows)
+             │ anything in the sweet spot? yes ─▶ stop climbing, go to report
+             ▼ no
+           rung 2a: deterministic title variants (TMDB alternative titles, short title + year)
+             ▼ (same check after every rung)
+           rung 2b: phrases the local LLM suggests (skipped, with the banner, when it is down)
              ▼
            rung 3: RAR sets (fty[]=ARCHIVE), grouped into one candidate per set
              ▼
@@ -38,9 +41,13 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
 
 - **Quality tiers are prefs data.** `prefs/video.toml` gains named tiers, each a floor:
   minimum resolution plus a GB-per-hour band for each source tier. A candidate's tier is
-  shown next to its score. When the best candidate is in the bottom tier, the next rung
-  runs. Tiers decide *when to dig*; the additive score (ADR-0001) still decides the
-  order.
+  shown next to its score. The top tier is the sweet spot: after each rung, if any
+  surviving candidate is in it, the climb stops. Otherwise the next rung runs, until the
+  ladder is exhausted. Candidates accumulate across rungs. Tiers decide *when to keep
+  digging*; the additive score (ADR-0001) still decides the order.
+- **The ladder is deterministic.** Rungs always run in the same order with the same stop
+  rule, so the same request against the same data climbs the same way. The LLM only
+  supplies phrases at rung 2b; it never decides whether to climb or what wins.
 - **The ladder runs on its own, then asks.** Search requests are cheap and downloads are
   not, so no rung waits for approval. The CLI shows progress for each rung. The final
   choice is the same confirmation `get` already has.
@@ -52,7 +59,7 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
   Easynews text reaches the model. The answer is strict JSON, capped at
   `behaviour.max_variant_queries` phrases. A phrase whose results are kept becomes an
   accepted alias for the title check, and the TMDB runtime check still applies. With
-  the LLM down, rung 2 runs on the deterministic variants and the offline banner shows.
+  the LLM down, rung 2b is skipped and the offline banner shows.
   `--why` names the phrase that found each row, so it is visible whether the LLM's
   phrases ever pay off.
 - **RAR sets** come from `tui-and-mcp`'s first task and move here, with
@@ -89,10 +96,11 @@ request ─▶ rung 1: video rows (includes Easynews's own AutoUnRAR rows)
 - This plan gets its own epic, after `get` and before `tui-and-mcp`
   (asked, 2026-12-09; `P-1209-split-plans-past-ten-tasks-into-epics`).
 - Widen automatically, then ask (asked, 2026-12-09).
-- The LLM suggests extra search phrases in rung 2, from the title alone, with each kept
+- The LLM suggests extra search phrases in rung 2b, after the deterministic variants, from the title alone, with each kept
   phrase becoming a title alias (asked, 2026-12-09).
-- The trigger is quality tiers in prefs, the bottom tier meaning "dig deeper"
-  (asked, 2026-12-09; the human's words: "all these are garbage, so go digging").
+- The stop rule is quality tiers in prefs: climb until a candidate reaches the top tier
+  (the sweet spot) or the ladder runs out (asked, 2026-12-09; the human's words: "until
+  it finds something in the sweet spot it continually expands its horizon").
 - Obfuscated posts: an indexer is used for lookup, and downloads stay on Easynews HTTPS
   (asked, 2026-12-09; ADR-0002).
 - The indexer is NZBGeek, open sign-up and paid, configured as plain Newznab
@@ -123,9 +131,10 @@ the ladder without rung 4, and the spec records the result.
 
 ## Open questions
 
-- The tier names and their default floors. The planner proposes `great` (2160p or 1080p
-  inside the source's size band), `fine` (1080p below the band, or 720p) and `garbage`
-  (everything else). Owner: the human, when task 1 is written.
+- The tier names and their default floors. The planner proposes `sweet_spot` (2160p, or
+  1080p inside the source's size band), `fine` (1080p below the band, or 720p) and
+  `garbage` (everything else). Only the top tier stops the climb; the others label the
+  shortlist. Owner: the human, when task 1 is written.
 - Why Easynews unpacked some RAR sets but not others (`Transformer2_1080_2009` and
   `bdr-transformers2` have no AutoUnRAR row). It decides how often rung 3 downloads
   volumes itself. To probe when task 3 is written.
