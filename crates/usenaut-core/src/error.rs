@@ -1,13 +1,14 @@
-//! The one error type for load failures.
+//! The one error type: load failures and Easynews search failures.
 //!
-//! Variants name the file and the key involved, and never carry a secret value.
+//! Variants name the file and the key involved, and never carry a secret value, a
+//! response body or a URL with a signature.
 
 use std::path::PathBuf;
 
 /// Result alias used across the core crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Why configuration, secrets or prefs could not be loaded.
+/// Why configuration, secrets or prefs could not be loaded, or a search failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A file could not be read.
@@ -50,4 +51,20 @@ pub enum Error {
         what: &'static str,
         var: &'static str,
     },
+
+    /// Easynews refused the credentials (401/403, or a login page instead of JSON).
+    #[error("easynews rejected the credentials (check the username and password)")]
+    EasynewsAuth,
+
+    /// Easynews answered with an unexpected status.
+    #[error("easynews answered with HTTP status {status}")]
+    EasynewsHttp { status: u16 },
+
+    /// The search response was not the JSON we expect. Carries a position, never the body.
+    #[error("easynews sent a response that is not valid search JSON ({detail})")]
+    EasynewsParse { detail: String },
+
+    /// The request itself failed (connection, timeout, ...). The message has no URL.
+    #[error("easynews request failed: {message}")]
+    EasynewsRequest { message: String },
 }

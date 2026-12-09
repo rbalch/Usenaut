@@ -5,5 +5,11 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(usenaut_cli::run(&args));
+    let code = usenaut_cli::run(
+        &args,
+        &usenaut_core::paths::process_env,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    std::process::exit(code);
 }

@@ -371,3 +371,48 @@ fn music_prefs_parse() -> TestResult {
     assert_eq!(music.quality.formats, ["mp3"]);
     Ok(())
 }
+
+#[test]
+fn easynews_base_url_defaults_to_the_members_site() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::load(tmp.path())?;
+    assert_eq!(config.easynews.base_url, "https://members.easynews.com");
+    Ok(())
+}
+
+#[test]
+fn easynews_base_url_is_read_when_configured() -> TestResult {
+    let config = Config::from_toml_str("[easynews]\nbase_url = \"http://127.0.0.1:8765\"\n")?;
+    assert_eq!(config.easynews.base_url, "http://127.0.0.1:8765");
+    Ok(())
+}
+
+#[test]
+fn empty_easynews_base_url_is_rejected_naming_the_key() {
+    let err = Config::from_toml_str("[easynews]\nbase_url = \"  \"\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("easynews.base_url"), "{err}");
+}
+
+#[test]
+fn unknown_key_under_easynews_is_rejected() {
+    let err = Config::from_toml_str("[easynews]\nbase_ulr = \"x\"\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("base_ulr"), "{err}");
+}
+
+#[test]
+fn easynews_base_url_must_be_an_http_url() {
+    for bad in ["ftp://x", "not a url", "file:///tmp"] {
+        let err = Config::from_toml_str(&format!("[easynews]\nbase_url = \"{bad}\"\n"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("easynews.base_url"), "{bad}: {err}");
+        assert!(err.contains("config.toml"), "{bad}: {err}");
+    }
+}

@@ -1,0 +1,22 @@
+# Routes for the offline fixture server (crates/usenaut-core/examples/fixture_server.rs).
+# `query` is matched lower-cased and trimmed; `file` is relative to the repo root. Anything
+# not listed answers with `empty`.
+
+empty = "docs/specs/easynews-api/fixtures/search-empty.json"
+
+[[route]]
+query = "dune part two"
+file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"
+
+[[route]]
+query = "babylon 5 s03e01"
+file = "docs/specs/easynews-api/fixtures/tv-babylon5-s03e01.json"
+
+[[route]]
+query = "babylon 5 s03e02"
+file = "docs/specs/easynews-api/fixtures/tv-babylon5-s03e02.json"
+
+[[route]]
+query = "babylon 5 s05"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-babylon5-s05-p1.json"

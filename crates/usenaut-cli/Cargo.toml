@@ -10,7 +10,12 @@ publish.workspace = true
 [dependencies]
 usenaut-core = { workspace = true }
 clap = { workspace = true }
+tokio = { workspace = true }
 ratatui = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true
