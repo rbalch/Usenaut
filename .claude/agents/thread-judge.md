@@ -26,8 +26,8 @@ or line; judge it the same way and report it under that id.
   is about an exit code, stdout/stderr ordering or encoding, logging, import time or the environment. Prove
   behaviour by what is observable, never by patching internals. Keep the
   command and trimmed output. "Looks right" is not evidence either way. Run the code as
-  `cd <worktree> && direnv exec . cargo run -p <crate> -- …` or `cargo test -p <crate> <name>`
-  (harness Python as `direnv exec . uv run python …`). If the claim needs a database or another
+  `cd <worktree> && nix develop --command cargo run -p <crate> -- …` or `nix develop --command cargo test -p <crate> <name>`
+  (harness Python as `nix develop --command uv run python …`). If the claim needs a database or another
   service, use your own throwaway instance or a local fake server, and drop it when done. Never
   hit live Easynews or the live LLM, and never with real credentials.
 - **Never print a secret.** Use obvious fakes (`ghp_FAKEFAKE…`).

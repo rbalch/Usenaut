@@ -66,9 +66,12 @@ project-specific and declared in `AGENTS.md`; the recurring shapes are:
 - **Import direction.** Layers flow one way. Flag anything backwards, and anything
   reaching into another module's internals rather than its public surface.
 - **Secrets across a boundary.** Does any credential, token, or key reach a response
-  model, an event payload, a log line, an exception message, or an error page? Check
-  `repr`/`str` on objects holding credentials, and check that exception handlers do not
-  echo request bodies.
+  model, an event payload, a log line, an error message, or an MCP response? Check, in
+  Rust: a `Debug` or `Display` (derived or hand-written) on any type holding a credential,
+  sig, sid, farm URL or the LLM host; error types whose `Display` or `source` chain embeds
+  a request or URL; `tracing` fields and `format!` into logs; `panic!` and `expect`/`unwrap` messages that could
+  carry a credential or URL; and values passed into LLM
+  prompts or MCP responses.
 - **Egress.** Does a network call originate from a layer that is not supposed to make
   one?
 - **Bypassed chokepoints.** A guarded path — auth, validation, a single writer — with a

@@ -157,14 +157,14 @@ Then confirm the starting state:
   Once the epic exists and the spec is on it or on `develop` (any case above but the last), **every run, make the epic worktree exist and be current**,
   whether or not `develop` moved; sections 8 and 9 gate in it. `<wt>` =
   `.claude/worktrees/epic-<slug>`: if it does not exist,
-  `git worktree add -B epic-<slug> <wt> origin/epic-<slug> && direnv exec <wt> uv sync --directory <wt>`;
+  `git worktree add -B epic-<slug> <wt> origin/epic-<slug> && nix develop <wt> --command bash -c 'cd <wt> && uv sync && cargo build --workspace'`;
   if it does, `git -C <wt> fetch && git -C <wt> merge --ff-only origin/epic-<slug>`. While
   a landing PR of this epic is ready for review (not a draft), skip the develop sync below: the epic is frozen
   (section 9), and the sync runs on the first run after the landing merges. If
   `develop` has moved since (`git rev-list --count origin/epic-<slug>..origin/develop` is
   not 0, say because another epic landed), **merge `develop` into the epic, never
   rebase**: the branch is shared and holds merge commits. In that worktree,
-  `git -C <wt> merge --no-ff origin/develop`, `direnv exec <wt> make -C <wt> check`, and
+  `git -C <wt> merge --no-ff origin/develop`, `nix develop <wt> --command make -C <wt> check`, and
   `git -C <wt> push origin HEAD:epic-<slug>`. A conflict in `docs/ledger/` (two files at one path
   that both sides added) or in `docs/preferences/` is yours: resolve it by taking
   both sides' entries and recounting sightings (above), run `make entries-check`, and give it the
@@ -250,7 +250,7 @@ untracked, so it is not in any worktree; every agent reads it from the root), pl
   suite, and record the failing output. Run the Try it steps and record that they fail
   too. Then implement until both are green. This commit is the red proof and the
   reviewer will check out that SHA.
-- **Environment facts**: everything happens in the worktree; every command as `nix develop --command <cmd>` (or `direnv exec <wt> <cmd>`);
+- **Environment facts**: everything happens in the worktree; every command as `nix develop --command <cmd>`;
   the task's `files` list is the expected footprint and anything beyond it is reported.
 - **A refused command is reported, never routed around**: the exact command goes in the return as a step not
   run, and is never wrapped in a script, renamed or re-quoted to get past the refusal. A plant or
@@ -581,7 +581,7 @@ drafting, skips nothing; your own PR's earlier ids only push the next free id hi
 On a collision: renumber the colliding definitions in your PR and every reference to
 them (a `DEC-N`'s file name, `id:` and pragmas).
 Do all of it in the PR's worktree `<wt>`, never the root checkout you sit in: edit by
-absolute path, and run every command as `git -C <wt> …` or `direnv exec <wt> make -C <wt> …`.
+absolute path, and run every command as `git -C <wt> …` or `nix develop <wt> --command make -C <wt> …`.
 Run `make -C <wt> views` if a `DEC-N` moved, then `git -C <wt> add -A`, then
 `git -C <wt> commit --amend` (still one commit, section 8; fix any id in the message), then rerun
 `make -C <wt> check`, then run this check again (its git commands via `git -C <wt>`) before
@@ -738,7 +738,7 @@ or reviews on it; a child still building squashes against `origin/epic-<slug>` (
 Siblings each green against an older epic can still be red together. CI does not run on a
 push to an epic branch (`ci.yml` pushes are `main` and `develop` only), so run the gate locally
 (`git fetch --prune` first, since `gh pr merge` does not move the local `origin/epic-<slug>`):
-`git -C <wt> fetch && git -C <wt> merge --ff-only origin/epic-<slug> && direnv exec <wt> make -C <wt> check`
+`git -C <wt> fetch && git -C <wt> merge --ff-only origin/epic-<slug> && nix develop <wt> --command make -C <wt> check`
 (section 0). The next PR into the epic and its landing PR then run CI on the merged state.
 
 **Waiting is a watcher, not a promise.** Nothing runs between turns, so never say you will check back. After opening a
@@ -776,7 +776,7 @@ closes nothing. A landing PR kept as a draft for live checks (below) is exempt f
 
 **The landing PR comes from the epic itself.** There is no second branch. Merge
 `origin/develop` into the epic if it moved (section 0), run
-`direnv exec <wt> make -C <wt> check` in the epic worktree (section 0), confirm the
+`nix develop <wt> --command make -C <wt> check` in the epic worktree (section 0), confirm the
 epic's tip is green as section 8 checks it, and open
 `gh pr create --base develop --head epic-<slug>` with step 3's reviewers (a landing with live checks still open is a draft with Copilot only: see the *Live checks* bullet below), titled
 `epic-<slug>: <what it delivers>` (not `<id>:`, which `make tasks` would read as a task).

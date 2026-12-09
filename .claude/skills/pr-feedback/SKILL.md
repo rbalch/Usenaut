@@ -48,7 +48,7 @@ git worktree list --porcelain
   re-squashed.
 - **Map each PR to its worktree**: find it by branch with `git worktree list --porcelain`. A PR whose
   branch has no worktree gets one: `git worktree add .claude/worktrees/<branch> <branch>`, then
-  `direnv exec <wt> uv sync` in it (or `nix develop --command uv sync`).
+  `nix develop <wt> --command bash -c 'cd <wt> && uv sync && cargo build --workspace'`.
 - **Find branches above the stack with no PR yet** (`git branch --contains <top-PR-tip>`
   and `worktree-agent-*` branches whose merge-base is a PR tip). These are another session's
   in-flight builds. **Never touch them.** Report that their base will move.
@@ -292,8 +292,8 @@ For each PR, from the bottom of the stack up:
    cited its SHA. If the folded edits touch a skill or a preference file, run
    `orchestrate` step 4.4's reviewer pass on them before this skill's 4.3 gate. Any other run ships its triage as a new
    chore PR (step 6).
-3. `make check` and the PR's Try it in that worktree. A renamed worktree needs
-   `uv sync --reinstall` first. A red gate here stops the stack. Report it. Do not
+3. `nix develop <wt> --command make -C <wt> check` and the PR's Try it in that worktree. A renamed worktree needs
+   `nix develop <wt> --command uv sync --reinstall --directory <wt>` first. A red gate here stops the stack. Report it. Do not
    push anything above it.
 4. If the PR wrote any id, run the id rule's check (the `orchestrate` skill's section 5,
    collision repair included), whatever the folded edits touch. Then `git -C <wt> push --force-with-lease`. Never a bare

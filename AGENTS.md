@@ -213,8 +213,8 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
 - **Easynews search API:** not officially documented. The members site's Global Search
   uses a JSON endpoint (the `solr-search` path under `members.easynews.com`) with basic
   auth. Its parameters are being reverse-engineered; record findings in
-  `docs/specs/easynews-api.md` and capture response fixtures under `tests/fixtures/`
-  with credentials and account details scrubbed.
+  `docs/specs/easynews-api.md`; captured response fixtures, with credentials and account
+  details scrubbed, live in `docs/specs/easynews-api/fixtures/`.
 - **LLM:** vLLM on the user's DGX Spark ("inkling"), OpenAI-compatible, at
   the `[llm] base_url` in the user's `config.toml` (a private LAN host; never commit it),
   model `inkling-2-mini`, **no auth header**
@@ -326,6 +326,8 @@ With direnv, `direnv allow` once and `.envrc` loads the flake's devShell on `cd`
 `nix develop`. An agent's shell does not run the direnv hook, so `cargo: command not found` or
 `uv: No such file or directory` means you are outside the devShell: run commands as
 `nix develop --command make check`.
+Where direnv is allowed on a worktree, `direnv exec <dir> <cmd>` is equivalent to
+`nix develop <dir> --command <cmd>`; the skills use the second form, which needs no allow.
 
 **The flake is kept current.** Whenever the Makefile, CI, `Cargo.toml` or `pyproject.toml`
 starts calling a tool, add it to `flake.nix` in the same change. Never install a tool any
