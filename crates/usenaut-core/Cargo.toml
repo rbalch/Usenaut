@@ -12,6 +12,7 @@ async-trait = { workspace = true }
 blake2 = { workspace = true }
 crc32fast = { workspace = true }
 regex = { workspace = true }
+rustix = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
