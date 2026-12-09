@@ -66,3 +66,6 @@ review.json
 # task files — local working notes; the PR carries each shipped brief verbatim
 tasks/*
 !tasks/README.md
+
+# Generated views of the ledger and preferences (make ledger / make preferences)
+build/
