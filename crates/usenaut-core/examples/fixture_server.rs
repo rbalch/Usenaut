@@ -8,7 +8,8 @@
 //! (lower-cased, trimmed) and `pno` in the routes file; an unknown query or page answers
 //! `search-empty.json`. A request without an `Authorization` header gets 401. `downURL` in
 //! every response is rewritten to this server's own address. Fixture paths in the routes
-//! file are relative to the repo root.
+//! file are relative to the repo root. `GET /v1/models` answers a minimal model list, so
+//! `usenaut doctor --live` can probe an LLM endpoint offline.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -120,6 +121,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Mock::given(method("GET"))
         .and(path("/2.0/search/solr-search/advanced"))
         .respond_with(fixtures)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{"id": "fixture-model", "object": "model"}]
+        })))
         .mount(&server)
         .await;
 

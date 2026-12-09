@@ -23,6 +23,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check that everything Usenaut depends on is healthy.
+    Doctor(cmd::doctor::Args),
     /// Search Easynews and print the raw result rows.
     Search(cmd::search::Args),
 }
@@ -46,6 +48,7 @@ pub fn run(args: &[String], env: EnvLookup<'_>, out: &mut dyn Write, err: &mut d
         }
     };
     match cli.command {
+        Command::Doctor(args) => cmd::doctor::run(&args, env, out, err),
         Command::Search(args) => cmd::search::run(&args, env, out, err),
     }
 }
