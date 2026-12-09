@@ -62,3 +62,7 @@ review.json
 
 # Claude Code worktrees, one per in-flight task
 .claude/worktrees/
+
+# task files — local working notes; the PR carries each shipped brief verbatim
+tasks/*
+!tasks/README.md
