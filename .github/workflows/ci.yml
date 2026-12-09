@@ -1,7 +1,7 @@
 name: CI
 
-# The same gate as `make check`, in the same order, as separate steps so a red build
-# names which stage failed:
+# The `make check` stages, in the same order, as separate steps so a red build names
+# which stage failed, plus the Nix package build:
 #
 #   controls      prove the rules bite (fitness controls, rustfmt, clippy, ruff, ty)
 #   views --check prove the generated view is current
