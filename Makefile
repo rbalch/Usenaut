@@ -54,6 +54,7 @@ fitness: ## Run every fitness control script
 		echo "control: $$c"; \
 		uv run python "$$c" || exit 1; \
 	done
+	cargo test --workspace control_
 
 lint-rust: ## rustfmt + clippy (warnings are errors)
 	cargo fmt --all --check
@@ -66,8 +67,9 @@ lint-py: ## ruff + ty over the harness
 
 lint: lint-rust lint-py ## All lint: Rust, then Python
 
-# What the CI `harness` job runs: everything that needs the Python harness, and none of the
-# Rust lint or tests (the `rust-lint` and `rust-test` jobs own those).
+# What the CI `harness` job runs: everything that needs the Python harness, plus the Rust
+# `control_` tests (through `fitness` and governance check 9); no Rust lint and not the full
+# Rust suite (the `rust-lint` and `rust-test` jobs own those).
 harness: ## The CI harness job's work, in order
 	$(MAKE) sync
 	$(MAKE) fitness

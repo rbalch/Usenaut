@@ -72,7 +72,7 @@ finding into the ledger instead of letting it evaporate.
   ├─ log sightings as new files under docs/ledger/ — orchestrator only, as its own PR on the chore chain
   ├─ a Bin 2 finding on its third sighting → control-author
   ├─ next task: dependencies merged, or stacked on their open PR's branch
-  ├─ reviewed, CI green, Copilot handled → you merge the PR into the epic branch
+  ├─ reviewed, CI green, review handled → you merge the PR into the epic branch
   └─ at spec end, or sooner if it grows (~4–10 merged PRs, a guide) → a landing PR, epic → develop, the human approves
 ```
 
@@ -113,8 +113,8 @@ Skipping triage means running the experiment while discarding the data.
 | `task-critic` (agent) | Reads one task file critically at plan and dispatch time, before a builder runs: do the symbols it names exist, does a criterion contradict its scope, can each criterion be a test. Reports; edits nothing. |
 | `boundary-reviewer` (agent) | Live rules and this project's architectural seams. Reports; never edits. |
 | `reviewer` (agent) | Red-then-green proof, correctness, tests, maintainability. Owns `review.md` / `review.json`. |
-| `pr-feedback` (skill) | Copilot threads on open PRs: judge, fix, restack the stack, reply, resolve, merge into the epic, triage. |
-| `thread-judge` (agent) | One PR's Copilot threads: reproduce each, recommend fix or decline. Edits nothing. |
+| `pr-feedback` (skill) | Outside review threads on open PRs: judge, fix, restack the stack, reply, resolve, merge into the epic, triage. |
+| `thread-judge` (agent) | One PR's outside review threads: reproduce each, recommend fix or decline. Edits nothing. |
 | `finding-triage` (skill) | Sort one dislike into a bin. Apply the rule of three. |
 | `control-author` (agent) | Turn a thrice-sighted Bin 2 finding into a decision plus control. |
 | `ledger-ops` (skill) | Harness mechanics: author, supersede, add a control, debug a red gate. |
@@ -213,8 +213,8 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
 - **Easynews search API:** not officially documented. The members site's Global Search
   uses a JSON endpoint (the `solr-search` path under `members.easynews.com`) with basic
   auth. Its parameters are being reverse-engineered; record findings in
-  `docs/specs/easynews-api.md` and capture response fixtures under `tests/fixtures/`
-  with credentials and account details scrubbed.
+  `docs/specs/easynews-api.md`; captured response fixtures, with credentials and account
+  details scrubbed, live in `docs/specs/easynews-api/fixtures/`.
 - **LLM:** vLLM on the user's DGX Spark ("inkling"), OpenAI-compatible, at
   the `[llm] base_url` in the user's `config.toml` (a private LAN host; never commit it),
   model `inkling-2-mini`, **no auth header**
@@ -326,6 +326,8 @@ With direnv, `direnv allow` once and `.envrc` loads the flake's devShell on `cd`
 `nix develop`. An agent's shell does not run the direnv hook, so `cargo: command not found` or
 `uv: No such file or directory` means you are outside the devShell: run commands as
 `nix develop --command make check`.
+Where direnv is allowed on a worktree, `direnv exec <dir> <cmd>` is equivalent to
+`nix develop <dir> --command <cmd>`; the skills use the second form, which needs no allow.
 
 **The flake is kept current.** Whenever the Makefile, CI, `Cargo.toml` or `pyproject.toml`
 starts calling a tool, add it to `flake.nix` in the same change. Never install a tool any

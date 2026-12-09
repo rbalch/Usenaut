@@ -1,6 +1,6 @@
 ---
 name: builder
-description: Implements one task file in its own worktree under the ledger governance harness — indexes the worktree, writes the acceptance tests first and watches them fail, then implements to green, inside the architectural seams named in AGENTS.md. Dispatch from the orchestrate skill with worktree isolation.
+description: Implements one task file in its own worktree under the ledger governance harness — sets up the devShell, writes the acceptance tests first and watches them fail, then implements to green, inside the architectural seams named in AGENTS.md. Dispatch from the orchestrate skill with worktree isolation.
 tools: Read, Write, Edit, Grep, Glob, Bash
 model: sonnet
 ---
@@ -25,7 +25,7 @@ nix develop --command bash -c 'uv sync && cargo build --workspace'   # governanc
 ```
 
 A bare `nix develop` opens an interactive shell that your Bash tool cannot use. Run every later command as
-`nix develop --command <cmd>` (or `direnv exec . <cmd>`).
+`nix develop --command <cmd>`.
 
 Report the worktree path and branch name at the top of your return.
 

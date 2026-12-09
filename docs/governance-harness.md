@@ -50,6 +50,13 @@ DEC-N-<slug>.md             fails CI when violated     GENERATED, live rules onl
 Decision frontmatter names its control paths. Each control carries a pragma naming its
 decision. `check_governance.py` refuses to pass unless both directions line up.
 
+A control can also be a Rust test: a function whose name contains `control_`, with the
+pragma in a `//` comment above or inside it. `make controls` and check 9 both run
+`cargo test --workspace control_`; with no such tests cargo reports zero passed and the
+command passes, so a mis-named control never runs. Check 4 reads the files git lists
+(tracked, plus untracked and not ignored), so build output and agents' scratch worktrees
+are not judged.
+
 **Agents read only the generated view.** `governance/decisions/` retains superseded
 records on purpose — history is for humans. A superseded rule in an agent's context
 steers it toward the exact pattern you abandoned, and the `superseded` label does not

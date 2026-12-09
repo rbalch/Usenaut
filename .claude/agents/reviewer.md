@@ -138,10 +138,18 @@ behaviours in one path · magic constants · temporal coupling where call order 
 but unenforced · leaky abstractions · unnecessary dependencies · tests that verify
 implementation details · mocks that hide broken integration behaviour
 
+## Testing (any language)
+
+- New behaviour without tests is at minimum `important`. For high-risk behaviour —
+  credentials, auth, anything writing to disk outside the repo — it is a **blocker**.
+- Tests that patch the unit under test rather than its collaborators are testing
+  implementation. Flag them.
+
 ## Python rubric
 
-Apply this alongside the general rules where the code is Python; it sharpens them and
-overrides nothing.
+Applies to the governance harness and `scripts/` only (the Python in this repo). Apply it
+alongside the general rules; it sharpens them and overrides nothing. Rust under `crates/` and
+`src/` is judged by the Rust section below.
 
 ### Default shape
 
@@ -191,6 +199,28 @@ at minimum `minor`; missing on a public interface is `important`).
 
 ### Error handling
 
+- Bare `except:` or `except Exception:` without re-raise or specific handling is at
+  minimum `important`.
+- Catch-to-log-and-continue without explaining why continuing is safe is a smell.
+- A custom exception nothing catches specifically is noise.
+
+### Testing
+
+- Prefer plain pytest functions and fixtures over `unittest.TestCase`.
+
+### Do NOT flag
+
+A single class that legitimately models a thing with state and behaviour · patterns the
+codebase already standardises on — local convention beats this rubric · functional style
+where it reads clearly · missing hints in untouched pre-existing code.
+
+## Rust rubric
+
+Applies to the code under `crates/` and `src/`. Apply it alongside the general rules; it
+sharpens them and overrides nothing.
+
+### Error handling
+
 - `.unwrap()` / `.expect()` / `panic!` outside tests and `main`'s top level is at
   minimum `important`. Errors propagate with `?` and carry context.
 - `panic!`, `unwrap_or_else(|e| panic!(..))` or similar used to get round an enabled lint
@@ -198,27 +228,12 @@ at minimum `minor`; missing on a public interface is `important`).
   rate it acceptable or taste because the comment is good: reviewers have rationalised
   exactly this before. Flag it `important` and ask for real error handling.
 - A `Result` discarded with `let _ =` or `.ok()` without a comment saying why is a smell.
-- (Python harness code) bare `except:` or `except Exception:` without re-raise or specific handling is at
-  minimum `important`.
-- Catch-to-log-and-continue without explaining why continuing is safe is a smell.
-- A custom exception nothing catches specifically is noise.
 
 ### Testing
 
-- New behaviour without tests is at minimum `important`. For high-risk behaviour —
-  credentials, auth, anything writing to disk outside the repo — it is a **blocker**.
-- Tests that patch the unit under test rather than its collaborators are testing
-  implementation. Flag them.
 - Heavy mocking where a small fake implementing the trait would do is a smell.
 - Network-touching tests (Easynews, the LLM endpoint) run against recorded fixtures or
   a local fake server, never the live service, and never with real credentials.
-- (Python harness tests) prefer plain pytest functions and fixtures over `unittest.TestCase`.
-
-### Do NOT flag
-
-A single class that legitimately models a thing with state and behaviour · patterns the
-codebase already standardises on — local convention beats this rubric · functional style
-where it reads clearly · missing hints in untouched pre-existing code.
 
 ## Severity
 

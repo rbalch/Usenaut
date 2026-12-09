@@ -57,9 +57,15 @@ SKIP_DIRS = frozenset(
         'node_modules',
         'dist',
         'build',
+        'target',
+        '.direnv',
+        '.claude',
     }
 )
 SKIP_SUFFIXES = frozenset({'.md'})
+
+# A Rust control is a test whose name contains `control_` (cargo's filter is a substring match).
+RUST_CONTROL_COMMAND = ['cargo', 'test', '--workspace', 'control_']
 
 # Set while the control suite is running, so a test that shells out to this script
 # cannot re-enter check 9 and recurse forever.
@@ -89,8 +95,42 @@ def live(decisions: list[Decision]) -> list[Decision]:
     return [decision for decision in decisions if decision.is_live]
 
 
+def git_listed_files() -> list[Path] | None:
+    """Tracked files plus untracked, un-ignored ones, or None when git cannot answer.
+
+    None sends the caller to the plain walk: git failed, or REPO_ROOT is not itself the
+    top of a work tree (a tmp tree inside some parent repo must never scan that parent).
+    """
+    try:
+        top = subprocess.run(
+            ['git', '-C', str(REPO_ROOT), 'rev-parse', '--show-toplevel'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != Path(REPO_ROOT).resolve():
+            return None
+        listing = subprocess.run(
+            ['git', '-C', str(REPO_ROOT), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if listing.returncode != 0:
+        return None
+    names = sorted({name for name in listing.stdout.decode('utf-8', 'surrogateescape').split('\0') if name})
+    return [REPO_ROOT / name for name in names]
+
+
 def scannable_files() -> list[Path]:
-    """Every file a pragma could meaningfully live in. Skips prose and vendored trees."""
+    """Every file a pragma could meaningfully live in: git's tracked and un-ignored files.
+
+    Falls back to a plain walk, skipping vendored and build trees, when git cannot say.
+    """
+    listed = git_listed_files()
+    if listed is not None:
+        return [path for path in listed if path.suffix.lower() not in SKIP_SUFFIXES and path.is_file()]
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
         dirnames[:] = sorted(name for name in dirnames if name not in SKIP_DIRS)
@@ -392,6 +432,8 @@ def check_8_ids_and_supersessions(decisions: list[Decision]) -> list[Failure]:
 def suite_commands() -> list[list[str]]:
     controls = sorted((REPO_ROOT / 'controls' / 'fitness').glob('*.py'))
     commands = [[sys.executable, str(path)] for path in controls]
+    # Rust controls: tests named `control_*` carrying the pragma. Zero matches passes.
+    commands.append(list(RUST_CONTROL_COMMAND))
     commands.append(['ruff', 'check', '.'])
     commands.append(['ruff', 'format', '--check', '.'])
     commands.append(['ty', 'check'])
