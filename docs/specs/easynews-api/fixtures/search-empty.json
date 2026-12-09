@@ -1,0 +1,71 @@
+{
+ "sid": "SCRUBBED-SID",
+ "results": 0,
+ "perPage": "100",
+ "numPages": 0,
+ "baseURL": "https://members.easynews.com",
+ "dlFarm": "auto",
+ "dlPort": 443,
+ "downURL": "https://members.easynews.com/dl",
+ "thumbURL": "https://th.easynews.com/thumbnails-",
+ "page": 0,
+ "groups": [],
+ "data": [],
+ "returned": 0,
+ "unfilteredResults": 0,
+ "hidden": 0,
+ "classicThumbs": 0,
+ "fields": {
+  "6": "Subject",
+  "4": "Size",
+  "9": "Group",
+  "5": "Post Date",
+  "7": "Poster",
+  "3": "Resolution",
+  "10": "Filename",
+  "2": "Extension",
+  "20": "Expire Date",
+  "12": "Video Codec",
+  "18": "Audio Codec",
+  "14": "Runtime",
+  "15": "BPS",
+  "16": "Sample Rate",
+  "17": "FPS",
+  "FullThumb": "Full Thumb"
+ },
+ "hthm": 0,
+ "hInfo": 0,
+ "st": "adv",
+ "sS": "3",
+ "stemmed": "true",
+ "largeThumb": 0,
+ "largeThumbSize": [
+  "268x206"
+ ],
+ "gsColumns": [
+  {
+   "num": 6,
+   "name": "subject"
+  },
+  {
+   "num": 4,
+   "name": "size"
+  },
+  {
+   "num": 9,
+   "name": "group"
+  },
+  {
+   "num": 5,
+   "name": "time"
+  },
+  {
+   "num": 7,
+   "name": "poster"
+  },
+  {
+   "num": -1,
+   "name": "set"
+  }
+ ]
+}
