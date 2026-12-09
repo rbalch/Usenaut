@@ -1,0 +1,16 @@
+[package]
+name = "usenaut-cli"
+description = "Usenaut CLI adapter: argument parsing and the terminal UI over the core library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+usenaut-core = { workspace = true }
+clap = { workspace = true }
+ratatui = { workspace = true }
+
+[lints]
+workspace = true

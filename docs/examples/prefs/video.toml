@@ -1,0 +1,77 @@
+# Example video preferences: copy to ~/.config/usenaut/prefs/video.toml and edit.
+#
+# These are the shipped defaults from docs/specs/first-slice.md ("Decisions"). They are
+# data, not code: Usenaut reads this file and never hard-codes a ranking. Ordered lists
+# are most-preferred first. Scores are additive; weights are in the [weights] table.
+
+[quality]
+strategy = "highest"                 # prefer the best available resolution
+resolutions = ["2160p", "1080p", "720p"]
+# AV1 first; x265/HEVC and x264/H.264 roughly tied (inner list = indifferent between them).
+# Known risk: older iPads make the Plex server transcode AV1.
+codecs = ["av1", ["x265", "hevc", "x264", "h264"]]
+codec_fallback = "deprioritise"      # unlisted codecs rank below every listed one
+
+[language]
+audio = ["en"]
+require = true                       # drop releases known to lack English audio
+# Points subtracted when English is only a secondary track (MULTI, or a dub plus eng).
+dual_audio_penalty = 15
+
+[limits]
+# Hard limits run before scoring and the LLM, which can never override them. Sizes in GB.
+# min_size_gb = 0.0
+# max_size_gb = 80.0
+
+[sources]
+# Never acceptable, whatever else they offer.
+block = ["cam", "telesync", "ts", "screener"]
+# Best first: Remux > BluRay > WEB-DL > WEBRip > HDTV.
+ladder = ["remux", "bluray", "web-dl", "webrip", "hdtv"]
+
+# Size sweet spot per source tier, in GB per hour of runtime, so a Remux competes inside
+# its own band rather than losing to a smaller encode. `max_size_gb` above stays a hard cap.
+[size_bands.remux]
+min_gb_per_hour = 15.0
+max_gb_per_hour = 40.0
+
+[size_bands.bluray]
+min_gb_per_hour = 5.0
+max_gb_per_hour = 15.0
+
+[size_bands.web-dl]
+min_gb_per_hour = 3.0
+max_gb_per_hour = 10.0
+
+[size_bands.webrip]
+min_gb_per_hour = 2.0
+max_gb_per_hour = 8.0
+
+[size_bands.hdtv]
+min_gb_per_hour = 1.0
+max_gb_per_hour = 6.0
+
+# HDR policy (Plex on every client). Positive is a bonus, negative a penalty.
+[hdr]
+hdr10 = 10
+hdr10_plus = 10
+dolby_vision_with_fallback = 10      # DV with an HDR10 fallback layer
+dolby_vision_only = -40              # DV-only (profile 5): garbled colour without DV support
+atmos = 3                            # small bonus
+
+# Additive scoring weights, one per dimension.
+[weights]
+resolution = 40
+source = 30
+codec = 20
+size = 20
+hdr = 10
+audio = 10
+
+[movies]
+# Overrides for movies only (min_size_gb, max_size_gb).
+
+[tv]
+# When a file for one episode is picked, look for sister episodes of the same release
+# (same group, resolution, codec, source) for the rest of the season.
+match_sister_episodes = true

@@ -1,0 +1,233 @@
+//! `prefs/video.toml` and `prefs/music.toml` loading.
+//!
+//! The defaults for video prefs are not written in code: they are the shipped example
+//! file `docs/examples/prefs/video.toml`, embedded at compile time. A user's file is
+//! deep-merged over it (tables merge key by key, so a partial `[size_bands]` keeps the
+//! other tiers), then deserialised. Unknown keys are an error that names the key.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::config::{describe_toml_error, load_toml_or_default};
+use crate::error::{Error, Result};
+
+/// The shipped example prefs, which are also the defaults.
+const EXAMPLE_VIDEO_PREFS: &str = include_str!("../../../docs/examples/prefs/video.toml");
+
+/// One codec preference tier: a single codec, or a group the user is indifferent between.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum CodecTier {
+    One(String),
+    Group(Vec<String>),
+}
+
+/// The whole of `prefs/video.toml`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoPrefs {
+    pub quality: Quality,
+    pub language: Language,
+    pub limits: Limits,
+    pub sources: Sources,
+    /// Size sweet spot per source tier, keyed by tier name (`remux`, `bluray`, ...).
+    pub size_bands: BTreeMap<String, SizeBand>,
+    pub hdr: HdrPolicy,
+    pub weights: Weights,
+    pub movies: MediaOverrides,
+    pub tv: TvPrefs,
+}
+
+impl VideoPrefs {
+    /// Parse the embedded example file.
+    pub fn defaults() -> Result<Self> {
+        let path = Path::new("docs/examples/prefs/video.toml");
+        let table = parse_table(path, EXAMPLE_VIDEO_PREFS)?;
+        finish(path, table)
+    }
+
+    /// Load `<config_dir>/prefs/video.toml`; a missing file gives the defaults.
+    pub fn load(config_dir: &Path) -> Result<Self> {
+        let path = config_dir.join("prefs").join("video.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::from_text(&path, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::defaults(),
+            Err(source) => Err(Error::Io { path, source }),
+        }
+    }
+
+    /// Parse prefs from TOML text, merged over the defaults.
+    pub fn from_toml_str(text: &str) -> Result<Self> {
+        Self::from_text(Path::new("prefs/video.toml"), text)
+    }
+
+    fn from_text(path: &Path, text: &str) -> Result<Self> {
+        let mut table = parse_table(
+            Path::new("docs/examples/prefs/video.toml"),
+            EXAMPLE_VIDEO_PREFS,
+        )?;
+        merge(&mut table, parse_table(path, text)?);
+        finish(path, table)
+    }
+}
+
+fn parse_table(path: &Path, text: &str) -> Result<toml::Table> {
+    toml::from_str(text).map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        message: describe_toml_error(text, &e),
+    })
+}
+
+/// Deep merge: tables merge key by key, anything else in `over` replaces `base`.
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(key, v);
+            }
+        }
+    }
+}
+
+fn finish(path: &Path, table: toml::Table) -> Result<VideoPrefs> {
+    let prefs: VideoPrefs = table.try_into().map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        message: describe_toml_error("", &e),
+    })?;
+    for (tier, band) in &prefs.size_bands {
+        let ok = band.min_gb_per_hour >= 0.0 && band.min_gb_per_hour <= band.max_gb_per_hour;
+        if !ok {
+            return Err(Error::Invalid {
+                path: path.to_path_buf(),
+                key: format!("size_bands.{tier}"),
+                reason: "needs 0 <= min_gb_per_hour <= max_gb_per_hour".to_owned(),
+            });
+        }
+    }
+    Ok(prefs)
+}
+
+/// `[quality]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    pub strategy: String,
+    /// Most preferred first.
+    pub resolutions: Vec<String>,
+    /// Most preferred first; an inner list means indifferent between its members.
+    pub codecs: Vec<CodecTier>,
+    pub codec_fallback: String,
+}
+
+/// `[language]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Language {
+    pub audio: Vec<String>,
+    /// Drop releases known to lack the wanted audio.
+    pub require: bool,
+    /// Points subtracted when the wanted language is only a secondary track.
+    pub dual_audio_penalty: u32,
+}
+
+/// `[limits]`: hard caps that run before scoring and the LLM. Sizes in GB.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub min_size_gb: Option<f64>,
+    pub max_size_gb: Option<f64>,
+}
+
+/// `[sources]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    /// Source tags that are never acceptable.
+    pub block: Vec<String>,
+    /// Best first.
+    pub ladder: Vec<String>,
+}
+
+/// A size sweet spot in GB per hour of runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeBand {
+    pub min_gb_per_hour: f64,
+    pub max_gb_per_hour: f64,
+}
+
+/// `[hdr]`: score adjustments (positive is a bonus, negative a penalty).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HdrPolicy {
+    pub hdr10: i32,
+    pub hdr10_plus: i32,
+    /// Dolby Vision with an HDR10 fallback layer.
+    pub dolby_vision_with_fallback: i32,
+    /// DV-only releases (profile 5) that fall back to garbled colour on non-DV clients.
+    pub dolby_vision_only: i32,
+    pub atmos: i32,
+}
+
+/// `[weights]`: the additive scoring weights, one per scoring dimension.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weights {
+    pub resolution: i32,
+    pub source: i32,
+    pub codec: i32,
+    pub size: i32,
+    pub hdr: i32,
+    pub audio: i32,
+}
+
+/// `[movies]`: overrides that apply to movies only.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaOverrides {
+    pub min_size_gb: Option<f64>,
+    pub max_size_gb: Option<f64>,
+}
+
+/// `[tv]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TvPrefs {
+    pub match_sister_episodes: bool,
+    pub min_size_gb: Option<f64>,
+    pub max_size_gb: Option<f64>,
+}
+
+/// `prefs/music.toml`. Parsed but unused in this plan.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicPrefs {
+    pub quality: MusicQuality,
+}
+
+impl MusicPrefs {
+    /// Load `<config_dir>/prefs/music.toml`; a missing file gives the defaults.
+    pub fn load(config_dir: &Path) -> Result<Self> {
+        load_toml_or_default(&config_dir.join("prefs").join("music.toml"))
+    }
+}
+
+/// `[quality]` in the music prefs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicQuality {
+    pub formats: Vec<String>,
+    pub bitrate: Vec<String>,
+}
+
+impl Default for MusicQuality {
+    fn default() -> Self {
+        Self {
+            formats: vec!["mp3".to_owned()],
+            bitrate: Vec::new(),
+        }
+    }
+}

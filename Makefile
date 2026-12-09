@@ -17,7 +17,7 @@ run: ## cargo run -- $(ARGS)
 	cargo run -- $(ARGS)
 
 fmt: ## Format Rust and Python
-	cargo fmt
+	cargo fmt --all
 	uv run ruff format .
 
 # --- Governance --------------------------------------------------------------
@@ -38,14 +38,14 @@ controls: lint ## Run every fitness control, then lint
 	done
 
 lint: ## rustfmt + clippy (warnings are errors), then ruff + ty over the harness
-	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run ty check
 
 test: ## cargo test, then the harness's own pytest suite
-	cargo test
+	cargo test --workspace
 	uv run pytest -q
 
 check: ## The single gate: controls -> views --check -> governance -> tests
