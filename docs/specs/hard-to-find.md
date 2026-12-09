@@ -53,16 +53,22 @@ request ─▶ rung 1: video rows for the literal title (includes Easynews's Aut
   choice is the same confirmation `get` already has.
 - **Facts come from TMDB, never from the LLM.** The LLM has no tools. G-08's TMDB client
   fetches the canonical title, year and runtime. This plan extends it to fetch the
-  movie's alternative titles (`/movie/{id}/alternative_titles`) and its IMDb id
-  (`/movie/{id}/external_ids`; both can come in one call through `append_to_response`).
+  movie's alternative titles (`/movie/{id}/alternative_titles`), its IMDb id
+  (`/movie/{id}/external_ids`; both can come in one call through `append_to_response`),
+  its original title and language, and its collection (`belongs_to_collection`, then
+  `/collection/{id}` for the films in it).
   These are *unverified* until a TMDB capture is recorded, like G-08's. The IMDb id is
   what the indexer is searched by. A year the human typed wins over TMDB's.
 - **Title variants come from TMDB, from rules and from the LLM.** TMDB's alternative
   titles and a short title plus year are built deterministically. The LLM adds the
-  phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). The
-  probe's good RAR sets turned up only for `transformers 2 2009`. The prompt holds only
-  the request's title and year and TMDB's alternatives, never a release name, so no
-  Easynews text reaches the model. The answer is strict JSON whose schema
+  phrases people actually post under (`transformers 2 2009`, `ROTF`, `Die Rache`). This
+  is the LLM's job here because those names cannot all be listed by rule: they are
+  nicknames, numbered sequels, abbreviations and foreign titles. The probe's good RAR
+  sets turned up only for `transformers 2 2009`. The prompt is seeded with facts so
+  the model generates variants rather than recalling them: the canonical title, the
+  year, the original title and language, TMDB's alternative titles, and the franchise
+  (TMDB's collection) with this film's place in it by release date. It never holds a
+  release name, so no Easynews text reaches the model. The answer is strict JSON whose schema
   holds only a list of phrase strings, capped at `behaviour.max_variant_queries`. There
   is no field for a year, title or id, so the model cannot supply a fact; a made-up
   phrase costs one wasted search. Each phrase is an accepted alias for the title check
