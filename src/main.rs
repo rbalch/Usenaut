@@ -1,8 +1,9 @@
 //! Usenaut: a preference-aware Easynews client.
 //!
-//! Entry point only. The CLI, the MCP server, the Easynews client, the preference store
-//! and the LLM selector arrive through planned tasks; see `tasks/` and `docs/specs/`.
+//! Entry point only: it hands off to the CLI adapter. The MCP server (`usenaut_mcp::serve`)
+//! is wired in by T-14.
 
 fn main() {
-    println!("usenaut {}", env!("CARGO_PKG_VERSION"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(usenaut_cli::run(&args));
 }
