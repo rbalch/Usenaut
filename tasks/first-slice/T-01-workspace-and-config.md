@@ -2,7 +2,7 @@
 id: T-01
 plan: first-slice
 title: Workspace layout and config, secrets, prefs loading
-status: todo
+status: in_review
 depends_on: []
 files:
   - Cargo.toml
