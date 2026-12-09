@@ -13,6 +13,10 @@ name: CI
 # tree whose rules were never executed. Every step runs inside the flake's devShell, so
 # CI uses exactly the toolchain a developer does.
 
+# Gitflow with epics: task PRs target epic-<slug> (or, stacked, the branch of the task they
+# depend on), each epic lands on develop by a landing PR, and develop -> main is a human's PR.
+# So every pull request runs the gate, whatever its base. Pushes run only on main and develop:
+# an epic's tip is already checked by the next task PR's run and by its landing PR's run.
 on:
   pull_request:
   push:

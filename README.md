@@ -47,6 +47,10 @@ make views       # regenerate governance/views/RULES.md + registry.json
 make governance  # integrity + drift check
 make controls    # every controls/fitness/*.py, plus rustfmt, clippy, ruff, ty
 make test        # cargo test, then the harness's pytest suite
+make entries-check  # ledger and preference files: names, ids, fields
+make tasks       # each plan's task status, derived from PR state
+make ledger      # sighting counts → build/ledger.md
+make preferences # standing preferences → build/preferences.md
 nix build        # build the package; ./result/bin/usenaut
 ```
 
@@ -58,11 +62,15 @@ The application is Rust. Python appears only as the governance harness's tooling
 ```
 /planner                 plan with the agent → docs/specs/, tasks/<slug>/, docs/adr/ if earned
 /orchestrate tasks/<slug>  each task: worktree → acceptance tests first → build → two reviews
-                         → one squashed commit → PR to develop → findings triaged into the ledger
+                         → one squashed commit → PR to the plan's epic branch → findings triaged
+                         into the ledger; the epic lands on develop by a landing PR
 ```
 
-Branches: `main` and `develop`. Agents open PRs to `develop`, one per task. `develop` to
-`main` is yours. The task file format is in `tasks/README.md`; the whole loop is in
+Branches: `main` and `develop`, plus one `epic-<slug>` branch per plan. Agents open task
+PRs to the epic (stacked when a task depends on an open one), and merge them there once
+reviewed. The epic lands on `develop` by a landing PR, which you approve. `develop` to
+`main` is yours. Task files are untracked; run `make tasks` for each plan's state, derived
+from PR state. The task file format is in `tasks/README.md`; the whole loop is in
 `AGENTS.md`.
 
 ## Governance
@@ -74,7 +82,8 @@ fails on any drift between them.
 - **Agents read `governance/views/RULES.md`** — generated, live rules only.
 - **`AGENTS.md`** is the hand-written contract.
 - **`docs/governance-harness.md`** explains why the harness exists.
-- **`docs/ledger-findings.md`** is the experiment log.
+- **`docs/ledger/`** is the experiment log, one file per entry. `docs/preferences/` holds
+  how you want agents to work.
 
 Change a rule by supersession, never by edit. See the `ledger-ops` skill.
 
