@@ -6,6 +6,7 @@ name: CI
 #   controls      prove the rules bite (fitness controls, rustfmt, clippy, ruff, ty)
 #   views --check prove the generated view is current
 #   governance    prove nothing drifted
+#   entries       prove the ledger and preferences entries are well formed
 #   test          prove the app and the harness work
 #
 # Do not reorder these. Running `governance` before `controls` would report drift in a
@@ -44,6 +45,9 @@ jobs:
 
       - name: Governance
         run: nix develop --command make governance
+
+      - name: Ledger entries
+        run: nix develop --command make entries-check
 
       - name: Tests
         run: nix develop --command make test
