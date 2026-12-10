@@ -32,6 +32,7 @@ fn request(url: String, dest: &Path, expected: u64) -> FetchRequest {
         expected_size: expected,
         dest_dir: dest.to_path_buf(),
         file_name: "Movie (2024).mkv".to_owned(),
+        hash: "rowhash".to_owned(),
     }
 }
 
