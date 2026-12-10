@@ -43,6 +43,8 @@ enum Command {
     Parse(cmd::parse::Args),
     /// Search, show a shortlist, ask, and download a movie.
     Get(cmd::get::Args),
+    /// Explain why a downloaded file was picked.
+    Why(cmd::why::Args),
 }
 
 /// Run the CLI with the given arguments (without the program name) and return the process
@@ -129,5 +131,6 @@ pub fn run_with_cancel(
         Command::Search(args) => cmd::search::run(&args, env, out, err),
         Command::Parse(args) => cmd::parse::run(&args, out, err),
         Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
+        Command::Why(args) => cmd::why::run(&args, env, out, err),
     }
 }

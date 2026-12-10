@@ -8,6 +8,7 @@ use std::error::Error;
 use std::io::Cursor;
 use std::path::PathBuf;
 
+use usenaut_core::history::{DownloadRecord, History, MediaKind};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -32,6 +33,8 @@ struct Outcome {
     movies: PathBuf,
     /// Requests that reached the first-hop `/dl/` path.
     dl_requests: usize,
+    /// Where the history database lives (it may not exist).
+    db: PathBuf,
     _tmp: tempfile::TempDir,
 }
 
@@ -43,6 +46,7 @@ struct Setup<'a> {
     /// The host in `easynews.base_url`; the mock server itself listens on 127.0.0.1.
     base_host: &'a str,
     output_is_tty: bool,
+    seed: Seed,
 }
 
 impl Outcome {
@@ -125,6 +129,7 @@ fn go_with_home(
         home,
         base_host: "127.0.0.1",
         output_is_tty: false,
+        seed: Seed::None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -204,8 +209,12 @@ fn run_setup(
         ),
     )?;
     let xdg = cfg.path().to_string_lossy().into_owned();
+    let data_home = cfg.path().join("data");
+    let db = data_home.join("usenaut/history.sqlite");
+    let data_home = seed_history(setup.seed, cfg.path(), &data_home, &movies)?;
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "XDG_DATA_HOME" => Some(data_home.clone()),
         "HOME" => home.clone(),
         "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
@@ -237,6 +246,7 @@ fn run_setup(
         err: String::from_utf8(err)?,
         movies,
         dl_requests,
+        db,
         _tmp: cfg,
     })
 }
@@ -374,6 +384,7 @@ fn run_delegates_with_empty_non_terminal_input() -> TestResult {
     let xdg = cfg.path().to_string_lossy().into_owned();
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "XDG_DATA_HOME" => Some(format!("{xdg}/data")),
         "HOME" => Some("/nonexistent-home".to_owned()),
         "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
@@ -747,6 +758,7 @@ fn a_download_url_off_the_configured_host_is_refused_without_a_request() -> Test
         home: Some("/nonexistent-home"),
         base_host: "localhost",
         output_is_tty: false,
+        seed: Seed::None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 1, "{}{}", o.out, o.err);
@@ -773,6 +785,7 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
         home: Some("/nonexistent-home"),
         base_host: "127.0.0.1",
         output_is_tty: true,
+        seed: Seed::None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -965,6 +978,7 @@ mod interrupt {
         let go = |cancel: CancelHandle| -> Run {
             let env = |k: &str| match k {
                 "XDG_CONFIG_HOME" => Some(xdg.clone()),
+                "XDG_DATA_HOME" => Some(format!("{xdg}/data")),
                 "HOME" => Some("/nonexistent-home".to_owned()),
                 "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
                 "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
@@ -1065,4 +1079,367 @@ mod interrupt {
         drop(server);
         Ok(())
     }
+}
+
+// ---- G-06: history ----
+
+/// What a run finds in its data directory before it starts.
+#[derive(Clone, Copy, PartialEq)]
+enum Seed {
+    /// A fresh data directory: nothing is recorded yet.
+    None,
+    /// An earlier download of Dune Part Two (2024) is recorded.
+    Dune,
+    /// `XDG_DATA_HOME` names a regular file, so no directory can be made under it.
+    DataHomeIsFile,
+    /// `history.sqlite` exists at `user_version` 1 with no tables.
+    EmptyV1Db,
+}
+
+const SEEDED_AT: &str = "2026-11-01 20:15";
+const SEEDED_RELEASE: &str = "Dune.Part.Two.old.mkv";
+
+/// Prepare the data directory for `seed`; returns the value for `XDG_DATA_HOME`.
+fn seed_history(
+    seed: Seed,
+    cfg: &std::path::Path,
+    data_home: &std::path::Path,
+    movies: &std::path::Path,
+) -> Result<String, Box<dyn Error>> {
+    let data = data_home.join("usenaut");
+    match seed {
+        Seed::None => {}
+        Seed::Dune => {
+            History::open_in(&data)?.record_download(&DownloadRecord {
+                at: SEEDED_AT.to_owned(),
+                choice: None,
+                kind: MediaKind::Movie,
+                title: "Dune Part Two".to_owned(),
+                year: Some(2024),
+                season: None,
+                episode: None,
+                path: seeded_path(movies),
+                size: 1,
+                release: SEEDED_RELEASE.to_owned(),
+                group: None,
+                score: 1,
+                breakdown: Vec::new(),
+            })?;
+        }
+        Seed::DataHomeIsFile => {
+            let file = cfg.join("not-a-directory");
+            std::fs::write(&file, b"")?;
+            return Ok(file.to_string_lossy().into_owned());
+        }
+        Seed::EmptyV1Db => {
+            std::fs::create_dir_all(&data)?;
+            let conn = rusqlite::Connection::open(data.join("history.sqlite"))?;
+            conn.execute_batch("PRAGMA user_version = 1")?;
+        }
+    }
+    Ok(data_home.to_string_lossy().into_owned())
+}
+
+/// Where the seeded download says it was saved (the file itself is not created).
+fn seeded_path(movies: &std::path::Path) -> PathBuf {
+    movies
+        .join("Dune Part Two (2024)")
+        .join("Dune Part Two (2024).mkv")
+}
+
+fn seeded(
+    extra: &str,
+    seed: Seed,
+    args: &[&str],
+    input: &str,
+    tty: bool,
+) -> Result<Outcome, Box<dyn Error>> {
+    let setup = Setup {
+        extra,
+        farm: Farm::Serves,
+        home: Some("/nonexistent-home"),
+        base_host: "127.0.0.1",
+        output_is_tty: false,
+        seed,
+    };
+    run_setup(&setup, args, input, tty)
+}
+
+fn hit_line(o: &Outcome) -> String {
+    format!(
+        "already downloaded on 2026-11-01: {} ({SEEDED_RELEASE})",
+        seeded_path(&o.movies).display()
+    )
+}
+
+fn db_text(o: &Outcome, column: &str, table: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let conn = rusqlite::Connection::open(&o.db)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT CAST({column} AS TEXT) FROM {table} ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[test]
+fn a_hit_with_pick_needs_redownload_and_fetches_nothing_without_it() -> TestResult {
+    let o = seeded(
+        "",
+        Seed::Dune,
+        &["get", "dune part two", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 3, "{}", o.err);
+    let line = format!("{}; pass --redownload to fetch again", hit_line(&o));
+    assert!(o.err.contains(&line), "{}", o.err);
+    assert_eq!(
+        o.err.matches("already downloaded").count(),
+        1,
+        "one line, not two: {}",
+        o.err
+    );
+    assert_eq!(o.dl_requests, 0);
+    assert!(o.files().is_empty());
+    assert!(!o.out.contains("saved"));
+    Ok(())
+}
+
+#[test]
+fn pick_with_redownload_fetches_again_and_says_what_it_found() -> TestResult {
+    let o = seeded(
+        "",
+        Seed::Dune,
+        &["get", "dune part two", "--pick", "1", "--redownload"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_saved_the_movie(&o)?;
+    assert!(o.err.contains(&hit_line(&o)), "{}", o.err);
+    assert!(!o.err.contains("pass --redownload"), "{}", o.err);
+    assert_eq!(db_text(&o, "kind", "downloads")?.len(), 2, "recorded again");
+    Ok(())
+}
+
+#[test]
+fn redownload_without_a_hit_changes_nothing() -> TestResult {
+    let o = seeded(
+        "",
+        Seed::None,
+        &["get", "dune part two", "--pick", "1", "--redownload"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_saved_the_movie(&o)?;
+    assert!(o.err.is_empty(), "{}", o.err);
+    Ok(())
+}
+
+#[test]
+fn at_a_prompt_y_asks_to_fetch_again_then_the_usual_pick_follows() -> TestResult {
+    let o = seeded("", Seed::Dune, &["get", "dune part two"], "y\n1\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_saved_the_movie(&o)?;
+    assert!(o.err.contains(&hit_line(&o)), "{}", o.err);
+    assert!(o.dl_requests > 0, "it fetched");
+    assert_eq!(
+        db_text(&o, "picked_by", "choices")?,
+        vec!["typed".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn at_a_prompt_anything_but_y_or_the_end_of_input_skips() -> TestResult {
+    for input in ["n\n", "\n", "1\n", "yes please\n", ""] {
+        let o = seeded("", Seed::Dune, &["get", "dune part two"], input, true)?;
+        assert_eq!(o.code, 0, "{input:?}: {}", o.err);
+        assert_eq!(o.dl_requests, 0, "{input:?}");
+        assert!(o.files().is_empty(), "{input:?}");
+        assert!(o.out.contains("skipped"), "{input:?}: {}", o.out);
+        assert!(!o.out.contains("saved"), "{input:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn yes_never_bypasses_the_warning_but_redownload_yes_does() -> TestResult {
+    let o = seeded(
+        AUTO_CLEAR,
+        Seed::Dune,
+        &["get", "dune part two", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert_eq!(o.dl_requests, 0);
+    assert!(o.files().is_empty());
+    assert!(
+        o.err
+            .contains("usenaut: --yes ignored: already downloaded (pass --redownload)"),
+        "{}",
+        o.err
+    );
+    assert!(o.err.contains(&hit_line(&o)), "{}", o.err);
+
+    let o = seeded(
+        AUTO_CLEAR,
+        Seed::Dune,
+        &["get", "dune part two", "--redownload", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_saved_the_movie(&o)?;
+    assert!(!o.err.contains("--yes ignored"), "{}", o.err);
+    let by = db_text(&o, "picked_by", "choices")?;
+    assert_eq!(by, vec!["auto".to_owned()], "fetched and recorded as Auto");
+    Ok(())
+}
+
+#[test]
+fn redownload_yes_without_auto_or_a_clear_winner_still_asks() -> TestResult {
+    // `ask`: the usual `--yes ignored` line, then the refusal without a terminal.
+    let o = seeded(
+        "[behaviour]\non_clear_winner = \"ask\"\nclear_winner_margin = 0.0\n",
+        Seed::Dune,
+        &["get", "dune part two", "--redownload", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(
+        o.err.contains("--yes ignored: on_clear_winner is \"ask\""),
+        "{}",
+        o.err
+    );
+    assert_eq!(o.dl_requests, 0);
+
+    // `auto` but no clear winner.
+    let o = seeded(
+        "[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 1000000.0\n",
+        Seed::Dune,
+        &["get", "dune part two", "--redownload", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(
+        o.err.contains("--yes ignored: there is no clear winner"),
+        "{}",
+        o.err
+    );
+    assert_eq!(o.dl_requests, 0);
+    Ok(())
+}
+
+#[test]
+fn without_a_terminal_a_hit_is_refused_naming_redownload() -> TestResult {
+    let o = seeded("", Seed::Dune, &["get", "dune part two"], "", false)?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(
+        o.err
+            .contains("refusing to choose without a terminal: pass --pick N --redownload"),
+        "{}",
+        o.err
+    );
+    assert_eq!(o.dl_requests, 0);
+    assert!(o.files().is_empty());
+    // Not a hit: the old wording.
+    let o = seeded("", Seed::None, &["get", "dune part two"], "", false)?;
+    assert!(
+        o.err
+            .contains("refusing to choose without a terminal: pass --pick N")
+            && !o.err.contains("--redownload"),
+        "{}",
+        o.err
+    );
+    Ok(())
+}
+
+#[test]
+fn the_history_records_how_each_pick_was_made_and_whether_it_overrode() -> TestResult {
+    let o = seeded(
+        "",
+        Seed::None,
+        &["get", "dune part two", "--pick", "2"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        db_text(&o, "picked_by", "choices")?,
+        vec!["pick_flag".to_owned()]
+    );
+    assert_eq!(db_text(&o, "picked_rank", "choices")?, vec!["1".to_owned()]);
+    assert_eq!(db_text(&o, "overrode", "choices")?, vec!["1".to_owned()]);
+
+    let o = seeded(CLEAR, Seed::None, &["get", "dune part two"], "\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        db_text(&o, "picked_by", "choices")?,
+        vec!["enter_on_preselected".to_owned()]
+    );
+    assert_eq!(db_text(&o, "overrode", "choices")?, vec!["0".to_owned()]);
+
+    let o = seeded(CLEAR, Seed::None, &["get", "dune part two"], "2\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        db_text(&o, "picked_by", "choices")?,
+        vec!["typed".to_owned()]
+    );
+    assert_eq!(db_text(&o, "overrode", "choices")?, vec!["1".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn an_unusable_history_is_reported_once_and_never_stops_the_download() -> TestResult {
+    for seed in [Seed::DataHomeIsFile, Seed::EmptyV1Db] {
+        let o = seeded(
+            "",
+            seed,
+            &["get", "dune part two", "--pick", "1"],
+            "",
+            false,
+        )?;
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert_saved_the_movie(&o)?;
+        assert_eq!(
+            o.err.matches("history unavailable:").count(),
+            1,
+            "{}",
+            o.err
+        );
+        assert!(
+            o.err.contains("usenaut: history unavailable: "),
+            "{}",
+            o.err
+        );
+        assert!(
+            !o.err.contains("SIGSENTINEL") && !o.err.contains(PASS),
+            "{}",
+            o.err
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_usable_history_prints_no_warning() -> TestResult {
+    let o = seeded(
+        "",
+        Seed::None,
+        &["get", "dune part two", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(!o.err.contains("history unavailable"), "{}", o.err);
+    assert!(
+        o.db.is_file(),
+        "opening creates the data directory and the file"
+    );
+    Ok(())
 }

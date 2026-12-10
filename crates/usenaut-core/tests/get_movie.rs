@@ -13,6 +13,7 @@ use usenaut_core::download::{ProgressEvent, ProgressSink};
 use usenaut_core::easynews::SearchPage;
 use usenaut_core::error::Error as CoreError;
 use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
+use usenaut_core::history::{DownloadRecord, History, MediaKind, PickedBy};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
 
@@ -774,5 +775,557 @@ async fn a_refusal_when_the_fresh_search_no_longer_lists_the_release_is_release_
     assert_eq!(search.calls(), 2);
     assert_eq!(transport.fetches(), 1, "nothing to retry with");
     assert_eq!(s.state, State::Failed(err.to_string()));
+    Ok(())
+}
+
+// ---- G-06: history ----
+
+/// `rig_with`, with a history on a temp database; returns the rig and the database's path.
+fn hist_rig(
+    extra: &str,
+    page: SearchPage,
+    failures: Vec<CoreError>,
+) -> Result<(Rig, PathBuf), Box<dyn Error>> {
+    let mut r = rig_with(extra, page, failures)?;
+    let db = r.tmp.path().join("history.sqlite");
+    r.app = r.app.with_history(History::open(&db)?);
+    Ok((r, db))
+}
+
+/// Seed `db` with an earlier download of Dune Part Two (2024).
+fn seed_dune(db: &Path) -> TestResult {
+    History::open(db)?.record_download(&DownloadRecord {
+        at: "2026-11-01 20:15".to_owned(),
+        choice: None,
+        kind: MediaKind::Movie,
+        title: "Dune Part Two".to_owned(),
+        year: Some(2024),
+        season: None,
+        episode: None,
+        path: PathBuf::from("/old/Dune Part Two (2024).mkv"),
+        size: 1,
+        release: "Dune.Part.Two.old.mkv".to_owned(),
+        group: None,
+        score: 1,
+        breakdown: Vec::new(),
+    })?;
+    Ok(())
+}
+
+fn count(db: &Path, table: &str) -> Result<i64, Box<dyn Error>> {
+    let conn = rusqlite::Connection::open(db)?;
+    Ok(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+}
+
+/// The one value `sql` selects from the database at `db`.
+fn cell<T: rusqlite::types::FromSql>(db: &Path, sql: &str) -> Result<T, Box<dyn Error>> {
+    let conn = rusqlite::Connection::open(db)?;
+    Ok(conn.query_row(sql, [], |r| r.get(0))?)
+}
+
+/// The shortlist on show as the names and scores history records.
+fn on_show(s: &Session) -> Vec<(String, i32)> {
+    s.shortlist
+        .iter()
+        .map(|c| (c.candidate.row.name.clone(), c.score))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_history_hit_sets_previous_and_a_pick_waits_for_the_confirmation() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    seed_dune(&db)?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    let previous = s.previous.clone().ok_or("no previous")?;
+    assert_eq!(
+        previous.path,
+        PathBuf::from("/old/Dune Part Two (2024).mkv")
+    );
+    assert_eq!(previous.release, "Dune.Part.Two.old.mkv");
+    assert_eq!(previous.at, "2026-11-01 20:15");
+    assert_eq!(s.history_warning, None);
+
+    for action in [Action::Pick(0), Action::PickVia(0, PickedBy::Typed)] {
+        r.app.act(&mut s, action, noop()).await?;
+        assert_eq!(s.state, State::Choosing);
+        assert_eq!(r.transport.fetches(), 0);
+    }
+    r.app.act(&mut s, Action::ConfirmRedownload, noop()).await?;
+    assert_eq!(s.state, State::Choosing, "confirming is not picking");
+    assert_eq!(r.transport.fetches(), 0);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    assert_eq!(r.transport.fetches(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hit_is_found_by_the_derived_title_and_year_not_the_request_text() -> TestResult {
+    // Seeded as "Dune Part Two" 2024; asked for in capitals, with the year of the request.
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    seed_dune(&db)?;
+    let s = r
+        .app
+        .start_get("DUNE PART TWO 2024", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.previous.is_some());
+
+    // A different year is a different film.
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    seed_dune(&db)?;
+    let s = r
+        .app
+        .start_get("dune part two 2023", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.previous.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hit_never_fetches_at_once_even_when_pre_authorised_auto_and_clear() -> TestResult {
+    let (r, db) = hist_rig(
+        "[behaviour]\non_clear_winner = \"auto\"\n",
+        dune_page()?,
+        Vec::new(),
+    )?;
+    seed_dune(&db)?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::PreAuthorised, noop())
+        .await?;
+    assert_eq!(s.state, State::Choosing);
+    assert!(s.previous.is_some());
+    assert_eq!(r.transport.fetches(), 0);
+    assert_eq!(count(&db, "choices")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_a_hit_or_without_history_nothing_changes() -> TestResult {
+    // History attached, nothing recorded earlier: no previous, and a pick fetches at once.
+    let (r, _db) = hist_rig("", dune_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.previous.is_none());
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(r.transport.fetches(), 1);
+
+    // No history at all behaves as before.
+    let r = rig("")?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.previous.is_none() && s.history_warning.is_none());
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(r.transport.fetches(), 1);
+    assert!(s.history_warning.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_pick_writes_one_choice_and_one_download_linked_to_it() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(
+        count(&db, "choices")?,
+        0,
+        "nothing is recorded before a pick"
+    );
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(count(&db, "choices")?, 1);
+    assert_eq!(count(&db, "downloads")?, 1);
+    assert_eq!(s.history_warning, None);
+
+    let h = History::open(&db)?;
+    let e = h.explain(&r.kebab_path())?.ok_or("no explanation")?;
+    assert_eq!(
+        e.request.as_deref(),
+        Some("dune part two"),
+        "linked to its choice"
+    );
+    assert_eq!(e.overrode, Some(false));
+    assert_eq!(
+        e.release,
+        format!("{KEBAB}.mkv"),
+        "the full file name, extension included"
+    );
+    let prev = h
+        .previous_download(MediaKind::Movie, "dune part two", Some(2024), None, None)?
+        .ok_or("not found by title and year")?;
+    assert_eq!(prev.path, r.kebab_path());
+
+    let get = |column: &str| format!("SELECT {column} FROM downloads");
+    assert_eq!(cell::<String>(&db, &get("kind"))?.to_lowercase(), "movie");
+    assert_eq!(cell::<String>(&db, &get("title"))?, "Dune Part Two");
+    assert_eq!(cell::<Option<i64>>(&db, &get("year"))?, Some(2024));
+    assert_eq!(
+        cell::<i64>(&db, &get("size"))?,
+        4,
+        "the fetched file's byte count, not the search row's size"
+    );
+    assert_eq!(
+        cell::<Option<String>>(&db, &get("grp"))?.as_deref(),
+        Some("kebab")
+    );
+    assert_eq!(cell::<Option<i64>>(&db, &get("season"))?, None);
+    assert_eq!(cell::<Option<i64>>(&db, &get("episode"))?, None);
+    assert_eq!(
+        cell::<i64>(&db, &get("score"))?,
+        i64::from(s.shortlist[0].score)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_recorded_breakdown_is_the_score_parts_and_total_and_nothing_else() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Explain(0), noop()).await?;
+    let lines = s.explanation.clone().ok_or("no explanation")?;
+    let total = format!("= {} total", s.shortlist[0].score);
+    let at = lines
+        .iter()
+        .position(|l| *l == total)
+        .ok_or("no total line")?;
+    let expected: Vec<String> = lines[..=at].to_vec();
+
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    let e = History::open(&db)?
+        .explain(&r.kebab_path())?
+        .ok_or("no explanation")?;
+    assert_eq!(e.breakdown, expected);
+    let joined = e.breakdown.join("\n");
+    assert!(!joined.contains("nearest dropped"), "{joined}");
+    for other in names(&s) {
+        assert!(!joined.contains(other), "{other} is in {joined}");
+    }
+    Ok(())
+}
+
+/// The Dune page with a fourth survivor, so two pages of two exist.
+fn four_survivors_page() -> Result<SearchPage, Box<dyn Error>> {
+    let mut page = dune_page()?;
+    let mut extra = page
+        .rows
+        .iter()
+        .find(|row| row.name.starts_with("Dune.Part.Two.English.HDTS"))
+        .ok_or("no template row")?
+        .clone();
+    extra.name = "Dune.Part.Two.2024.1080p.WEB-DL.H.264-Fourth".to_owned();
+    extra.hash = "fourthfourthfourthfourthfourthfo".to_owned();
+    page.rows.push(extra);
+    Ok(page)
+}
+
+#[tokio::test]
+async fn a_pick_on_the_second_page_records_its_absolute_rank_and_every_page_shown() -> TestResult {
+    let (r, db) = hist_rig(
+        "[behaviour]\nmax_choices = 2\n",
+        four_survivors_page()?,
+        Vec::new(),
+    )?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    let first_page = on_show(&s);
+    assert_eq!(first_page.len(), 2);
+    r.app.act(&mut s, Action::More, noop()).await?;
+    let second_page = on_show(&s);
+    assert_eq!(second_page.len(), 2, "the page has four survivors");
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)));
+
+    let overrides = History::open(&db)?.recent_overrides(5)?;
+    assert_eq!(overrides.len(), 1);
+    let c = &overrides[0];
+    assert_eq!(c.picked_rank, 3);
+    assert!(c.overrode);
+    assert_eq!(c.picked_by, PickedBy::Typed);
+    let both: Vec<(String, i32)> = first_page.iter().chain(&second_page).cloned().collect();
+    let shown: Vec<(String, i32)> = c.shown.iter().map(|r| (r.name.clone(), r.score)).collect();
+    assert_eq!(shown, both, "both pages, in rank order");
+    assert_eq!(
+        (c.top.name.as_str(), c.top.score),
+        (first_page[0].0.as_str(), first_page[0].1)
+    );
+    assert_eq!(c.margin, Some(first_page[0].1 - first_page[1].1));
+    assert_eq!(c.request, "dune part two");
+    assert_eq!(c.authorisation, Authorisation::Asked);
+    // The file that was fetched is the one picked, not the top.
+    assert_eq!(
+        r.transport.seen()[0].expected_size,
+        s.shortlist[1].candidate.row.raw_size
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pick_via_records_how_the_pick_was_made() -> TestResult {
+    for by in [
+        PickedBy::PickFlag,
+        PickedBy::EnterOnPreselected,
+        PickedBy::Typed,
+    ] {
+        let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+        let mut s = r
+            .app
+            .start_get("dune part two", Authorisation::Asked, noop())
+            .await?;
+        r.app.act(&mut s, Action::PickVia(1, by), noop()).await?;
+        assert!(matches!(s.state, State::Done(_)), "{by:?}");
+        let got = History::open(&db)?.recent_overrides(5)?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].picked_by, by);
+        assert_eq!(got[0].picked_rank, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_automatic_fetch_records_auto_the_authorisation_and_the_preference() -> TestResult {
+    let (r, db) = hist_rig(
+        "[behaviour]\non_clear_winner = \"auto\"\n",
+        dune_page()?,
+        Vec::new(),
+    )?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::PreAuthorised, noop())
+        .await?;
+    assert_eq!(done_path(&s)?, r.kebab_path());
+    assert_eq!(count(&db, "choices")?, 1);
+    assert_eq!(count(&db, "downloads")?, 1);
+    let ints = |column: &str| cell::<i64>(&db, &format!("SELECT {column} FROM choices"));
+    let texts = |column: &str| cell::<String>(&db, &format!("SELECT {column} FROM choices"));
+    assert_eq!(ints("picked_rank")?, 0);
+    assert_eq!(ints("overrode")?, 0);
+    assert_eq!(ints("clear_winner")?, 1);
+    assert_eq!(texts("picked_by")?, "auto");
+    assert_eq!(texts("authorisation")?, "pre_authorised");
+    assert_eq!(texts("on_clear_winner")?, "auto");
+    Ok(())
+}
+
+/// The bytes of the database file, and its write-ahead log if it has one.
+fn raw_bytes(db: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut bytes = std::fs::read(db)?;
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    if wal.exists() {
+        bytes.extend(std::fs::read(wal)?);
+    }
+    Ok(bytes)
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+#[tokio::test]
+async fn the_history_file_never_holds_a_sig_a_url_or_the_password() -> TestResult {
+    let mut page = dune_page()?;
+    for row in &mut page.rows {
+        row.sig = Secret::new("ROWSIG-SENTINEL");
+    }
+    let (r, db) = hist_rig("", page, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)));
+    assert_eq!(count(&db, "downloads")?, 1);
+
+    let bytes = raw_bytes(&db)?;
+    assert!(
+        contains(&bytes, KEBAB),
+        "the picked release's name is recorded"
+    );
+    for secret in [
+        "ROWSIG-SENTINEL",
+        "SIGSENTINEL",
+        "pw-SENTINEL",
+        "members.easynews.com",
+        "https://",
+    ] {
+        assert!(!contains(&bytes, secret), "{secret} is in the history file");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_or_interrupted_pick_records_nothing() -> TestResult {
+    for failure in [
+        CoreError::SizeMismatch {
+            expected: 5,
+            actual: 4,
+        },
+        CoreError::Interrupted {
+            bytes_done: 1,
+            total: 4,
+        },
+    ] {
+        let (r, db) = hist_rig("", dune_page()?, vec![failure])?;
+        let mut s = r
+            .app
+            .start_get("dune part two", Authorisation::Asked, noop())
+            .await?;
+        assert!(r.app.act(&mut s, Action::Pick(0), noop()).await.is_err());
+        assert_eq!(r.transport.fetches(), 1);
+        assert_eq!(count(&db, "choices")?, 0);
+        assert_eq!(count(&db, "downloads")?, 0);
+    }
+
+    // An automatic fetch that fails records nothing either.
+    let (r, db) = hist_rig(
+        "[behaviour]\non_clear_winner = \"auto\"\n",
+        dune_page()?,
+        vec![CoreError::SizeMismatch {
+            expected: 5,
+            actual: 4,
+        }],
+    )?;
+    assert!(
+        r.app
+            .start_get("dune part two", Authorisation::PreAuthorised, noop())
+            .await
+            .is_err()
+    );
+    assert_eq!(count(&db, "choices")?, 0);
+    assert_eq!(count(&db, "downloads")?, 0);
+    Ok(())
+}
+
+fn drop_tables(db: &Path, tables: &[&str]) -> TestResult {
+    let conn = rusqlite::Connection::open(db)?;
+    for t in tables {
+        conn.execute(&format!("DROP TABLE {t}"), [])?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_history_that_cannot_be_used_warns_but_never_fails_the_get() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    drop_tables(&db, &["downloads", "choices"])?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(s.state, State::Choosing, "the shortlist still shows");
+    assert_eq!(s.shortlist.len(), 3);
+    assert!(s.history_warning.is_some(), "the failed lookup is reported");
+    assert!(s.previous.is_none());
+
+    s.history_warning = None;
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    assert!(s.history_warning.is_some(), "the failed record is reported");
+    assert!(r.kebab_path().is_file());
+    let warning = s.history_warning.clone().unwrap_or_default();
+    assert!(
+        !warning.contains("SIGSENTINEL") && !warning.contains("pw-SENTINEL"),
+        "{warning}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_latest_history_failure_is_the_one_kept() -> TestResult {
+    // The lookup works (its table is there); recording the choice then fails on its own.
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    drop_tables(&db, &["choices"])?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(s.history_warning, None);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    let warning = s.history_warning.ok_or("no warning")?;
+    assert!(warning.contains("choices"), "{warning}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_shown_list_is_every_row_up_to_the_page_picked_from() -> TestResult {
+    // Pages of three over four survivors: a pick from the first page saw three rows, one
+    // from the second saw all four.
+    let extra = "[behaviour]\nmax_choices = 3\n";
+    let (r, db) = hist_rig(extra, four_survivors_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    let got = History::open(&db)?.recent_overrides(5)?;
+    assert_eq!((got[0].shown.len(), got[0].picked_rank), (3, 1));
+
+    let (r, db) = hist_rig(extra, four_survivors_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::More, noop()).await?;
+    assert_eq!(s.shortlist.len(), 1);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    let got = History::open(&db)?.recent_overrides(5)?;
+    assert_eq!((got[0].shown.len(), got[0].picked_rank), (4, 3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pick_is_stamped_with_the_current_utc_minute() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    let e = History::open(&db)?
+        .explain(&r.kebab_path())?
+        .ok_or("no explanation")?;
+    let shape: String =
+        e.at.chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect();
+    assert_eq!(shape, "9999-99-99 99:99", "{}", e.at);
+    assert!(e.at.as_str() >= "2026-12-10 00:00", "{}", e.at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn would_fetch_at_once_follows_the_authorisation_the_preference_and_the_winner() -> TestResult
+{
+    let auto = "[behaviour]\non_clear_winner = \"auto\"\n";
+    let ask = "[behaviour]\non_clear_winner = \"ask\"\n";
+    let unclear = "[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 1000000.0\n";
+    for (extra, auth, expected) in [
+        (auto, Authorisation::PreAuthorised, true),
+        (auto, Authorisation::Asked, false),
+        (ask, Authorisation::PreAuthorised, false),
+        (unclear, Authorisation::PreAuthorised, false),
+    ] {
+        // A hit, so `start_get` itself fetches nothing whatever the answer is.
+        let (r, db) = hist_rig(extra, dune_page()?, Vec::new())?;
+        seed_dune(&db)?;
+        let s = r.app.start_get("dune part two", auth, noop()).await?;
+        assert_eq!(s.state, State::Choosing);
+        assert_eq!(r.app.would_fetch_at_once(&s), expected, "{extra} {auth:?}");
+    }
     Ok(())
 }

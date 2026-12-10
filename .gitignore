@@ -69,3 +69,6 @@ tasks/*
 
 # Generated views of the ledger and preferences (make ledger / make preferences)
 build/
+
+# cargo-mutants run directly (make mutants writes under build/)
+mutants.out*/

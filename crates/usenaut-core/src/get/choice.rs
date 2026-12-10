@@ -5,15 +5,20 @@ use std::path::PathBuf;
 
 use super::Authorisation;
 use crate::config::OnClearWinner;
+use crate::history::PickedBy;
 use crate::rank::{Dropped, Scored};
 
 /// What the user asked for next.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Pick(usize),
+    /// As `Pick`, saying how the user chose.
+    PickVia(usize, PickedBy),
     More,
     Explain(usize),
     Skip,
+    /// Yes, fetch again what history says was already downloaded.
+    ConfirmRedownload,
 }
 
 /// Where a session stands.
@@ -42,16 +47,23 @@ pub(super) fn next_offset(offset: usize, page_size: usize, total: usize) -> Opti
     (next < total).then_some(next)
 }
 
-/// The breakdown of `scored`, then the three dropped rows nearest to it. Nearest means the
-/// rows that could have been alternatives first (a title mismatch is not one), then the
-/// fewest reasons for being dropped, then the closest size.
-pub(super) fn explain(scored: &Scored, dropped: &[Dropped]) -> Vec<String> {
+/// Where `scored`'s points came from, one line per part, then the total. This is what history
+/// keeps; it names no other release.
+pub(super) fn breakdown(scored: &Scored) -> Vec<String> {
     let mut lines: Vec<String> = scored
         .parts
         .iter()
         .map(|p| format!("{:+} {} {}", p.points, p.component, p.detail))
         .collect();
     lines.push(format!("= {} total", scored.score));
+    lines
+}
+
+/// The breakdown of `scored`, then the three dropped rows nearest to it. Nearest means the
+/// rows that could have been alternatives first (a title mismatch is not one), then the
+/// fewest reasons for being dropped, then the closest size.
+pub(super) fn explain(scored: &Scored, dropped: &[Dropped]) -> Vec<String> {
+    let mut lines = breakdown(scored);
     lines.push("nearest dropped:".to_owned());
     let size = scored.candidate.size_gib;
     let mut nearest: Vec<&Dropped> = dropped.iter().collect();
