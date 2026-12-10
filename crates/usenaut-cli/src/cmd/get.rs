@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use clap::Args as ClapArgs;
 use tokio::sync::mpsc::unbounded_channel;
-use usenaut_core::config::{Config, OnClearWinner};
-use usenaut_core::download::{ProgressEvent, ProgressSink};
-use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
+use usenaut_core::config::{Config, OnClearWinner, parse_rate};
+use usenaut_core::download::{CancelHandle, ProgressEvent, ProgressSink};
+use usenaut_core::error::Error;
+use usenaut_core::get::{Action, Authorisation, Deps, DownloadOverrides, Session, State, Usenaut};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::Secrets;
@@ -35,6 +36,9 @@ pub struct Args {
     /// Download #1 without asking, when `on_clear_winner = "auto"` and it is a clear winner.
     #[arg(long)]
     yes: bool,
+    /// Cap the download rate for this run, for example `5MB/s`; replaces `bandwidth_limit`.
+    #[arg(long, value_name = "RATE")]
+    limit_rate: Option<String>,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -74,6 +78,29 @@ impl Stop {
             line: line.into(),
         }
     }
+
+    /// An error from the core. A download stopped by Ctrl-C is not a failure: it says how far
+    /// it got and how to go on, and exits as a process killed by SIGINT does.
+    fn from_error(e: Error) -> Self {
+        match e {
+            Error::Interrupted { bytes_done, total } => Stop {
+                code: INTERRUPTED,
+                line: format!(
+                    "interrupted at {}% — run the same command again to resume",
+                    percent(bytes_done, total)
+                ),
+            },
+            other => Stop::failed(other),
+        }
+    }
+}
+
+/// The exit code of a download stopped by Ctrl-C: 128 + SIGINT.
+const INTERRUPTED: i32 = 130;
+
+/// `done` of `total` as a whole percent; 100 when there is nothing to fetch.
+fn percent(done: u64, total: u64) -> u64 {
+    done.saturating_mul(100).checked_div(total).unwrap_or(100)
 }
 
 pub fn run(
@@ -81,10 +108,11 @@ pub fn run(
     env: EnvLookup<'_>,
     input: &mut dyn BufRead,
     terminals: Terminals,
+    cancel: CancelHandle,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    match execute(args, env, input, terminals, out, err) {
+    match execute(args, env, input, terminals, cancel, out, err) {
         Ok(()) => 0,
         Err(stop) => {
             // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
@@ -99,9 +127,18 @@ fn execute(
     env: EnvLookup<'_>,
     input: &mut dyn BufRead,
     terminals: Terminals,
+    cancel: CancelHandle,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let bytes_per_sec = match &args.limit_rate {
+        Some(text) => Some(parse_rate(text).ok_or_else(|| {
+            Stop::usage(format!(
+                "usenaut: --limit-rate {text:?} is not a rate such as 20MB/s"
+            ))
+        })?),
+        None => None,
+    };
     let dir = paths::config_dir(env).map_err(Stop::failed)?;
     let config = Config::load(&dir).map_err(Stop::failed)?;
     let prefs = VideoPrefs::load(&dir).map_err(Stop::failed)?;
@@ -119,7 +156,16 @@ fn execute(
         None => PathBuf::new(),
     };
     let on_clear_winner = config.behaviour.on_clear_winner;
-    let deps = Deps::production(&config, &secrets.easynews, home).map_err(Stop::failed)?;
+    let deps = Deps::production(
+        &config,
+        &secrets.easynews,
+        home,
+        DownloadOverrides {
+            bytes_per_sec,
+            cancel: cancel.clone(),
+        },
+    )
+    .map_err(Stop::failed)?;
     let app = Usenaut::new(config, secrets, prefs, deps);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -151,7 +197,7 @@ async fn drive(
     };
     let mut session = with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink))
         .await
-        .map_err(Stop::failed)?;
+        .map_err(Stop::from_error)?;
 
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
@@ -176,13 +222,13 @@ async fn drive(
                 "usenaut: --pick must be between 1 and {shown}"
             )));
         }
-        pick(app, &mut session, n - 1, ctx.live, out).await?;
+        pick(app, &mut session, n - 1, ctx, out).await?;
         return finish(&session, out);
     }
     if !input_is_tty {
         return Err(Stop::usage(REFUSAL));
     }
-    prompt_loop(app, &mut session, input, ctx.live, out, err).await?;
+    prompt_loop(app, &mut session, input, ctx, out, err).await?;
     finish(&session, out)
 }
 
@@ -191,7 +237,7 @@ async fn prompt_loop(
     app: &Usenaut,
     session: &mut Session,
     input: &mut dyn BufRead,
-    live: bool,
+    ctx: &Ctx,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
@@ -233,7 +279,7 @@ async fn prompt_loop(
         };
 
         match action {
-            Action::Pick(i) => pick(app, session, i, live, out).await?,
+            Action::Pick(i) => pick(app, session, i, ctx, out).await?,
             Action::More => {
                 let before = session
                     .shortlist
@@ -275,14 +321,14 @@ async fn pick(
     app: &Usenaut,
     session: &mut Session,
     index: usize,
-    live: bool,
+    ctx: &Ctx,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
-    with_progress(out, live, |sink| {
+    with_progress(out, ctx.live, |sink| {
         app.act(session, Action::Pick(index), sink)
     })
     .await
-    .map_err(Stop::failed)
+    .map_err(Stop::from_error)
 }
 
 /// Report where the session ended. A fetch that failed already came back as an error; a
@@ -350,6 +396,14 @@ where
         let mut last_drawn: Option<Instant> = None;
         let mut latest: Option<ProgressEvent> = None;
         while let Some(event) = rx.recv().await {
+            if latest.is_none() && resumed(&event) {
+                // Its own line, before any progress is drawn.
+                let _ = writeln!(
+                    out,
+                    "resuming from {}%",
+                    percent(event.bytes_done, event.total)
+                );
+            }
             latest = Some(event);
             if live && redraw_due(last_drawn.map(|t| t.elapsed()), &event) {
                 let _ = write!(out, "\r{}\x1b[K", progress_line(&event));
@@ -368,6 +422,11 @@ where
     result
 }
 
+/// Does the first event of a fetch say some of the file was already on disk?
+fn resumed(first: &ProgressEvent) -> bool {
+    0 < first.bytes_done && first.bytes_done < first.total
+}
+
 /// Is `event` drawn? The first one, any that comes `REDRAW` after the last drawn, and the
 /// final one.
 fn redraw_due(since_last_drawn: Option<Duration>, event: &ProgressEvent) -> bool {
@@ -376,11 +435,7 @@ fn redraw_due(since_last_drawn: Option<Duration>, event: &ProgressEvent) -> bool
 
 /// `12.3 MiB / 23.6 MiB (52%)  4.1 MiB/s`.
 fn progress_line(event: &ProgressEvent) -> String {
-    let percent = event
-        .bytes_done
-        .saturating_mul(100)
-        .checked_div(event.total)
-        .unwrap_or(100);
+    let percent = percent(event.bytes_done, event.total);
     format!(
         "{} / {} ({percent}%)  {}/s",
         human(event.bytes_done as f64),
@@ -486,5 +541,59 @@ mod tests {
         assert_eq!(drawn(false, Vec::new())?, "");
         assert_eq!(drawn(true, Vec::new())?, "");
         Ok(())
+    }
+
+    #[test]
+    fn a_first_event_part_way_in_prints_one_resuming_line_before_any_progress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let line = progress_line(&event(100, 400));
+        let plain = drawn(
+            false,
+            vec![event(100, 400), event(250, 400), event(400, 400)],
+        )?;
+        assert_eq!(
+            plain,
+            format!("resuming from 25%\n{}\n", progress_line(&event(400, 400)))
+        );
+        let live = drawn(true, vec![event(100, 400), event(400, 400)])?;
+        assert!(
+            live.starts_with(&format!("resuming from 25%\n\r{line}\x1b[K")),
+            "{live:?}"
+        );
+        assert_eq!(live.matches("resuming").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_event_at_the_start_or_the_end_is_not_a_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for first in [event(0, 400), event(400, 400), event(0, 0)] {
+            assert!(!drawn(false, vec![first])?.contains("resuming"));
+        }
+        // Only the first event counts: a later one part way in is just progress.
+        assert!(!drawn(false, vec![event(0, 400), event(100, 400)])?.contains("resuming"));
+        assert!(resumed(&event(1, 400)) && resumed(&event(399, 400)));
+        assert!(!resumed(&event(0, 400)) && !resumed(&event(400, 400)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupt_exits_130_with_the_percent_reached_and_any_other_error_exits_1() {
+        let stop = Stop::from_error(Error::Interrupted {
+            bytes_done: 3,
+            total: 8,
+        });
+        assert_eq!(stop.code, 130);
+        assert_eq!(
+            stop.line,
+            "interrupted at 37% — run the same command again to resume"
+        );
+        let stop = Stop::from_error(Error::AuthExpired);
+        assert_eq!(stop.code, 1);
+        assert!(stop.line.starts_with("usenaut: "), "{}", stop.line);
+        assert_eq!(percent(0, 0), 100);
+        assert_eq!(percent(1, 3), 33);
+        // Huge numbers saturate instead of wrapping.
+        assert_eq!(percent(u64::MAX, 1), u64::MAX);
     }
 }
