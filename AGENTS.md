@@ -77,7 +77,8 @@ finding into the ledger instead of letting it evaporate.
 ```
 
 **Tests at the acceptance boundary come first.** The task file's acceptance criteria
-become tests, committed alone, watched failing, before any implementation. The reviewer
+become tests, committed with stubs of the task's Interface so each compiles and fails on
+its own (`make red-proof` checks it), watched failing, before any implementation. The reviewer
 checks out that commit and confirms the red. Unit tests below the boundary are the
 builder's call. A criterion that turns out wrong is a planning finding for the human,
 never a test to quietly rewrite.

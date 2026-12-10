@@ -245,9 +245,10 @@ untracked, so it is not in any worktree; every agent reads it from the root), pl
   run `nix develop --command bash -c 'uv sync && cargo build --workspace'`. Report the worktree path in the return; you need it for the
   reviewers.
 - **Acceptance tests first.** Turn every runnable acceptance criterion in the task into
-  a test, lint and type-check them, commit those tests alone as
-  `test(<id>): acceptance for <title>`, run the
-  suite, and record the failing output. Run the Try it steps and record that they fail
+  a test, stub the task's **Interface** beside them (`todo!()` bodies) so every test
+  compiles and fails on its own, lint and type-check them, commit tests and stubs as
+  `test(<id>): acceptance for <title>`, run the suite and `make red-proof SHA=<that
+  commit>`, and record the failing output. Run the Try it steps and record that they fail
   too. Then implement until both are green. This commit is the red proof and the
   reviewer will check out that SHA.
 - **Environment facts**: everything happens in the worktree; every command as `nix develop --command <cmd>`;

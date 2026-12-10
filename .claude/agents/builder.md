@@ -59,14 +59,23 @@ Before any implementation:
    Test the behaviour at the task's boundary as the criterion states it, not the
    internals you plan to build. A criterion that cannot become a test is reported as
    such, not skipped silently.
-2. Run `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings` on the new tests and fix them first, so
-   lint cannot force edits after the red commit. Then commit
-   the tests alone: `test(<id>): acceptance for <title>`.
+2. Stub the task's **Interface** beside them: each listed type and signature, with
+   `todo!()` bodies (or a wrong constant where a `todo!()` cannot type-check), so the
+   tests compile and each fails on its own. Rust will not run any test in a file that
+   calls a missing function, so a compile error hides a test that would already pass.
+   Where a stub is not possible, say why in your report. Run `cargo fmt` and
+   `cargo clippy --workspace --all-targets -- -D warnings` on the tests and stubs and fix
+   them first, so lint cannot force edits after the red commit. Then commit them:
+   `test(<id>): acceptance for <title>`. Right after, run `make red-proof SHA=<that
+   commit>`. A test it lists passes before the feature exists, so it proves nothing:
+   either give it a stronger assertion (amend the test commit, before any implementation
+   commit, and report the new SHA as the acceptance-test commit) or report it as a
+   non-regression guard, with one line of why.
 3. Run the suite (`cargo test --workspace`, or `-p <crate> --test <name>`). Record the failing output, including cargo's
    `test result:` lines, and the commit SHA. **This is the proof the
    reviewer checks**: the tests exist and fail before the implementation does.
 4. Run the task's **Try it** steps too, and record that they fail (command not found,
-   import error, empty table). Try it is the other half of the contract: the tests prove
+   unknown subcommand, empty table). Try it is the other half of the contract: the tests prove
    the boundary, Try it proves the thing a person runs.
 5. Now implement, however you like, until the tests pass **and** every Try it step
    produces what the task says it should. Run Try it as you go; it is the fastest way to
@@ -114,13 +123,6 @@ a command returns, and never wait on one from a later command: an agent waiting 
 reporting, and its result never reaches the orchestrator. A server a Try it needs may be started and
 stopped inside one command (`<server command> & pid=$!; trap 'kill $pid; wait $pid' EXIT; curl --retry 5 ...`), under
 `timeout -k 10 <seconds>` so cleanup stays bounded.
-
-Commit the acceptance tests with signature stubs (empty bodies, `todo!()` or a wrong constant) so
-they compile and fail one by one; where that is not possible, say so in your report. Right after the
-`test(<id>):` commit, run `make red-proof SHA=<that commit>`. A test it lists passes before the feature
-exists, so it proves nothing: either give it a stronger assertion (amend the test commit, before any
-implementation commit, and report the new SHA as the acceptance-test commit) or report it as a
-non-regression guard, with one line of why.
 
 Before returning, run `make mutants BASE=<the base your brief gave you>`. It mutates only the
 Rust your branch changed. Add tests that kill each missed mutant, or list the survivors you

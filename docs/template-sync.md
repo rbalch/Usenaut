@@ -16,16 +16,16 @@ carried out by HS-03, not by the task that wrote this file.
 | Template path | Treatment | Notes |
 |---|---|---|
 | `assets/.claude/agents/boundary-reviewer.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; Usenaut's architectural seams; HF-02 names the Rust secret-leak paths |
-| `assets/.claude/agents/builder.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph (`nix develop` for `direnv exec`, no `codegraph init`; HF-02: the devShell description and one shell convention; `P-1209-codegraph-deferred-for-usenaut`); G-12 adds a step to run `make mutants` before returning, so survivors are killed or justified; G-13 adds a step to commit signature stubs with the acceptance tests and run `make red-proof` on that commit, so a test that already passes is strengthened or reported (`P-1209-record-template-divergences`) |
+| `assets/.claude/agents/builder.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph (`nix develop` for `direnv exec`, no `codegraph init`; HF-02: the devShell description and one shell convention; `P-1209-codegraph-deferred-for-usenaut`); G-12 adds a step to run `make mutants` before returning, so survivors are killed or justified; G-13 adds a step to commit signature stubs with the acceptance tests and run `make red-proof` on that commit, so a test that already passes is strengthened or reported (`P-1209-record-template-divergences`); the TDD change (`P-1209-test-first-loop-fits-rust-interface-first-then-stubs`) moves the stub and `make red-proof` steps into the red proof, stubbing the task's Interface |
 | `assets/.claude/agents/control-author.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; ledger paths become `docs/ledger/`; HF-01 adds where a Rust control lives and how it is named, and "parse rather than regex" for Rust |
-| `assets/.claude/agents/reviewer.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; HF-02 splits a Rust rubric from the Python one; G-12 adds `make mutants` to the required checks, so missed mutants become findings; G-13 adds `make red-proof` to the required checks, so an acceptance test that already passes at its test commit becomes a finding (`P-1209-record-template-divergences`) |
-| `assets/.claude/agents/task-critic.md` | adopted | identical to the template |
+| `assets/.claude/agents/reviewer.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; HF-02 splits a Rust rubric from the Python one; G-12 adds `make mutants` to the required checks, so missed mutants become findings; G-13 adds `make red-proof` to the required checks, so an acceptance test that already passes at its test commit becomes a finding (`P-1209-record-template-divergences`); the TDD change makes a compile-error-only red without a stated reason an `important` finding (`P-1209-test-first-loop-fits-rust-interface-first-then-stubs`) |
+| `assets/.claude/agents/task-critic.md` | adapted | the TDD change adds check 5, Interface is complete, and renumbers Footprint to 6 (`P-1209-test-first-loop-fits-rust-interface-first-then-stubs`) |
 | `assets/.claude/agents/thread-judge.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new agent; Copilot removed (the repo owner has no Copilot; HF-03), re-scoped to outside review threads; HF-02 uses `nix develop --command` |
 | `assets/.claude/settings.json` | adapted | HS-03 adapts it: the `mcp__codegraph__*` permission is dropped (`P-1209-codegraph-deferred-for-usenaut`) |
 | `assets/.claude/skills/finding-triage/SKILL.md` | adopted | identical to the template |
 | `assets/.claude/skills/ledger-ops/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; HF-01 adds a section on Rust controls (`control_` tests run by `cargo test --workspace control_`) |
 | `assets/.claude/skills/orchestrate/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; epic branch per plan, stacked PRs, Try it, task-critic; HF-02 uses `nix develop <wt> --command` and builds the epic worktree; HF-03 removes every Copilot step and merge condition (the repo owner has no Copilot) |
-| `assets/.claude/skills/planner/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph |
+| `assets/.claude/skills/planner/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; the TDD change adds the Interface bullet (`P-1209-test-first-loop-fits-rust-interface-first-then-stubs`) |
 | `assets/.claude/skills/pr-feedback/SKILL.md` | adapted | HS-03 adapts it: Rust/Nix commands, no codegraph; new skill; Copilot removed (the repo owner has no Copilot; HF-03), re-scoped to outside review threads, round cap counts our fix rounds; HF-02 uses `nix develop <wt> --command` |
 | `assets/.devcontainer/devcontainer.json` | skipped | container layer; `P-1209-nix-only-no-containers` |
 | `assets/.editorconfig` | adopted | identical to the template |
@@ -59,7 +59,7 @@ carried out by HS-03, not by the task that wrote this file.
 | `assets/pyproject.toml` | adapted | `package = false`, no hatchling `[build-system]`, no `src` package: the app is Rust and Python only pins the harness's dev tools |
 | `assets/scripts/task-status.py` | adopted | identical to the template; backs `make tasks` |
 | `assets/src/{package_name}/__init__.py` | skipped | Python package skeleton; the app is Rust (`src/main.rs`, `crates/`) |
-| `assets/tasks/README.md` | adapted | examples use Rust paths and `cargo` commands in place of Python ones |
+| `assets/tasks/README.md` | adapted | examples use Rust paths and `cargo` commands in place of Python ones; the TDD change adds the Interface section and per-test red (`P-1209-test-first-loop-fits-rust-interface-first-then-stubs`) |
 | `assets/tests/__init__.py` | adopted | identical to the template |
 | `assets/tests/governance/__init__.py` | adopted | identical to the template |
 | `assets/tests/governance/conftest.py` | adopted | identical to the template |

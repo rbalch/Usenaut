@@ -236,7 +236,8 @@ so this is a fresh one. Its brief:
 - The numbered list of agreed threads: the reviewer's claim in its own words, your
   reproduction command and its output, the required fix shape, and how to re-verify.
 - **A failing test first, per thread**, the same discipline as acceptance tests: commit
-  the tests alone as `test(<id>): reproduce review findings`, run them, record the red.
+  the tests as `test(<id>): reproduce review findings` (with a `todo!()` stub of any
+  new signature they call, so each fails on its own), run them, record the red.
   Then fix to green. A thread that cannot be tested (a doc comment) says so instead.
 - `make check` exit 0 with its cargo `test result:` lines quoted, and the PR's Try it (from its body) still producing what it says.
 - Scope is the threads. Anything else it notices is reported, not fixed.

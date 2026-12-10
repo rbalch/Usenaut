@@ -90,7 +90,10 @@ anything not run.
 tests that passed before the implementation, or acceptance tests edited after the red
 commit, is a `blocker`: the tests were fitted to the code rather than the code to the
 task. The one legitimate reason for an edited acceptance test is a criterion the builder
-reported as wrong — and that is `NEEDS_HUMAN`, not a fix.
+reported as wrong — and that is `NEEDS_HUMAN`, not a fix. The red should be per test: the
+tests compile against stubs of the task's **Interface** and each fails by a panic or a
+failed assert. A red that is only a compile error, with no reason from the builder why
+stubs were not possible, is `important`: it hides any test that would already pass.
 
 **Try it is a required check, and it is strict.** It is the agreement with the human
 about what this task built; they will run the same steps on this branch. A step that
@@ -347,7 +350,7 @@ Write `None.` under any empty category.
   "summary": "Ready for human review.",
   "worktree": "/path/to/Usenaut/.claude/worktrees/T-02-orders-repo",
   "required_checks": [
-    { "name": "red proof", "result": "pass", "notes": "3 acceptance tests fail at a1b2c3d (test result: FAILED. 0 passed; 3 failed), unresolved import of the module under test" },
+    { "name": "red proof", "result": "pass", "notes": "3 acceptance tests fail at a1b2c3d (test result: FAILED. 0 passed; 3 failed), each on a todo!() in the Interface stubs; make red-proof: all fail" },
     { "name": "green at HEAD", "result": "pass", "notes": "same 3 pass (test result: ok. 3 passed; 0 failed); tests/ unchanged since a1b2c3d" },
     { "name": "try it", "result": "pass", "notes": "3 steps from clean state; output matches task and builder transcript" },
     { "name": "make check", "result": "pass", "notes": "exit 0; every cargo test result: line ok" }
