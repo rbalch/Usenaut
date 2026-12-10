@@ -19,17 +19,21 @@ require = true                       # drop releases known to lack English audio
 dual_audio_penalty = 15
 
 [limits]
-# Hard limits run before scoring and the LLM, which can never override them. Sizes in GB.
+# Hard limits run before scoring and the LLM, which can never override them. Sizes are in
+# GiB (1024^3 bytes), the unit `usenaut search` prints.
 # min_size_gb = 0.0
 # max_size_gb = 80.0
+# A file shorter than this is a sample (or a trailer), whatever its name says.
+min_runtime_mins = 10
 
 [sources]
-# Never acceptable, whatever else they offer.
-block = ["cam", "telesync", "ts", "screener"]
+# Never acceptable, whatever else they offer. Names are the parser's: `ts` is TS and HDTS,
+# `telecine` is TC.
+block = ["cam", "telesync", "ts", "telecine", "screener"]
 # Best first: Remux > BluRay > WEB-DL > WEBRip > HDTV.
 ladder = ["remux", "bluray", "web-dl", "webrip", "hdtv"]
 
-# Size sweet spot per source tier, in GB per hour of runtime, so a Remux competes inside
+# Size sweet spot per source tier, in GiB per hour of runtime, so a Remux competes inside
 # its own band rather than losing to a smaller encode. `max_size_gb` above stays a hard cap.
 [size_bands.remux]
 min_gb_per_hour = 15.0
@@ -59,7 +63,14 @@ dolby_vision_with_fallback = 10      # DV with an HDR10 fallback layer
 dolby_vision_only = -40              # DV-only (profile 5): garbled colour without DV support
 atmos = 3                            # small bonus
 
-# Additive scoring weights, one per dimension.
+# Additive scoring weights, one per dimension. Every score component is a whole number of
+# points, shown by `usenaut search --why`.
+#
+# resolution, source and codec are ladders: the first entry of its list earns the whole
+# weight, and entry i of n earns weight * (n - i) / n, rounded. An unlisted value (or one
+# the name does not give) earns nothing. `hdr` caps the positive HDR points; the DV-only
+# penalty is not capped. `size` is earned in full inside the size band for the release's
+# source and shrinks in proportion outside it. `audio` caps the Atmos bonus.
 [weights]
 resolution = 40
 source = 30
@@ -67,6 +78,11 @@ codec = 20
 size = 20
 hdr = 10
 audio = 10
+
+# A PROPER or REPACK release replaces a flawed original, so it earns a few points.
+[releases]
+proper_bonus = 5
+repack_bonus = 5
 
 [movies]
 # Overrides for movies only (min_size_gb, max_size_gb).

@@ -28,6 +28,17 @@ struct Outcome {
 /// Start a mock Easynews that answers every search with `status` and `body`, then run the
 /// CLI in-process against a temp config dir pointing at it.
 fn run_search(status: u16, body: String, args: &[&str]) -> Result<Outcome, Box<dyn Error>> {
+    run_search_with(status, body, args, "", None)
+}
+
+/// As `run_search`, with extra `config.toml` text and an optional `prefs/video.toml`.
+fn run_search_with(
+    status: u16,
+    body: String,
+    args: &[&str],
+    extra_config: &str,
+    video_prefs: Option<&str>,
+) -> Result<Outcome, Box<dyn Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     let server = rt.block_on(async {
         let server = MockServer::start().await;
@@ -42,8 +53,15 @@ fn run_search(status: u16, body: String, args: &[&str]) -> Result<Outcome, Box<d
     std::fs::create_dir_all(cfg.path().join("usenaut"))?;
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
-        format!("[easynews]\nbase_url = \"{}\"\n", server.uri()),
+        format!(
+            "[easynews]\nbase_url = \"{}\"\n{extra_config}",
+            server.uri()
+        ),
     )?;
+    if let Some(prefs) = video_prefs {
+        std::fs::create_dir_all(cfg.path().join("usenaut/prefs"))?;
+        std::fs::write(cfg.path().join("usenaut/prefs/video.toml"), prefs)?;
+    }
     let xdg = cfg.path().to_string_lossy().into_owned();
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
@@ -68,7 +86,7 @@ fn search_prints_46_numbered_rows_and_a_footer() -> TestResult {
     let o = run_search(
         200,
         fixture("movie-dune-part-two.json")?,
-        &["search", "dune part two"],
+        &["search", "dune part two", "--raw"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     let lines: Vec<&str> = o.out.lines().collect();
@@ -159,7 +177,7 @@ fn the_kebab_row_shows_its_parsed_columns_and_a_blank_season_episode() -> TestRe
     let o = run_search(
         200,
         fixture("movie-dune-part-two.json")?,
-        &["search", "dune part two"],
+        &["search", "dune part two", "--raw"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     let kebab = o
@@ -187,7 +205,7 @@ fn a_tv_row_shows_season_episode_and_parsed_tags() -> TestResult {
     let o = run_search(
         200,
         fixture("tv-babylon5-s03e01.json")?,
-        &["search", "babylon 5 s03e01"],
+        &["search", "babylon 5 s03e01", "--raw"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     let row = o
@@ -209,7 +227,7 @@ fn a_bare_name_still_prints_with_dashes_and_its_season_episode() -> TestResult {
     let o = run_search(
         200,
         fixture("tv-babylon5-s03e01.json")?,
-        &["search", "babylon 5 s03e01"],
+        &["search", "babylon 5 s03e01", "--raw"],
     )?;
     let bare = o
         .out
@@ -228,7 +246,7 @@ fn season_packs_and_lone_episodes_fill_the_season_episode_column() -> TestResult
     let o = run_search(
         200,
         fixture("season-babylon5-s05-p1.json")?,
-        &["search", "babylon 5 s05"],
+        &["search", "babylon 5 s05", "--raw"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     let pack = o
@@ -249,5 +267,201 @@ fn season_packs_and_lone_episodes_fill_the_season_episode_column() -> TestResult
         lone.contains("E01.Preview.avi  -  -  -  -  -  -  E01  "),
         "{lone}"
     );
+    Ok(())
+}
+
+// --- G-03: ranked output --------------------------------------------------------------------
+
+/// The ranked rows of `out`: each starts with its rank number and is followed by its
+/// breakdown lines (indented, signed) when `--why` was given.
+fn ranked_rows(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|l| {
+            !l.contains(" ranked, ")
+                && l.split_whitespace()
+                    .next()
+                    .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect()
+}
+
+/// The score column of a ranked row: after the rank number and an optional `★`.
+fn row_score(line: &str) -> Result<i32, Box<dyn Error>> {
+    let mut words = line.split_whitespace();
+    words.next();
+    let mut next = words.next().ok_or("score column")?;
+    if next == "★" {
+        next = words.next().ok_or("score column")?;
+    }
+    Ok(next.parse()?)
+}
+
+fn dune(args: &[&str]) -> Result<Outcome, Box<dyn Error>> {
+    run_search(200, fixture("movie-dune-part-two.json")?, args)
+}
+
+#[test]
+fn search_ranks_and_lists_kebab_first_with_a_star_and_a_score() -> TestResult {
+    let o = dune(&["search", "dune part two"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let rows = ranked_rows(&o.out);
+    assert_eq!(rows.len(), 3, "{}", o.out);
+    assert!(rows[0].starts_with("  1"), "{}", rows[0]);
+    assert!(rows[0].contains(KEBAB), "{}", rows[0]);
+    assert!(rows[0].contains('★'), "{}", rows[0]);
+    assert!(row_score(rows[0])? > row_score(rows[1])?, "{}", o.out);
+    assert!(
+        rows[1..].iter().all(|r| !r.contains('★')),
+        "only #1 gets a star: {}",
+        o.out
+    );
+    // Nothing the filter dropped is listed without --dropped.
+    assert!(!o.out.contains("sample"), "{}", o.out);
+    assert!(
+        o.out
+            .trim_end()
+            .ends_with("3 ranked, 43 dropped (page 1 of 1)"),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn no_star_when_the_winner_is_not_clear() -> TestResult {
+    let o = run_search_with(
+        200,
+        fixture("movie-dune-part-two.json")?,
+        &["search", "dune part two"],
+        "[behaviour]\nclear_winner_margin = 1000.0\n",
+        None,
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(!o.out.contains('★'), "{}", o.out);
+    assert!(ranked_rows(&o.out)[0].contains(KEBAB), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn why_prints_a_breakdown_whose_numbers_sum_to_the_score() -> TestResult {
+    let o = dune(&["search", "dune part two", "--why"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    let mut checked = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if !ranked_rows(line).is_empty() {
+            let score = row_score(line)?;
+            let parts: Vec<&&str> = lines[i + 1..]
+                .iter()
+                .take_while(|l| l.starts_with(' ') && l.trim_start().starts_with(['+', '-', '=']))
+                .collect();
+            let sum: i32 = parts
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('='))
+                .map(|l| {
+                    l.split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<i32>().ok())
+                        .ok_or("signed number")
+                })
+                .sum::<Result<i32, _>>()?;
+            assert_eq!(sum, score, "{line}\n{parts:?}");
+            let total = parts.last().ok_or("a total line")?.trim_start();
+            assert!(total.starts_with(&format!("= {score}")), "{total}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3, "{}", o.out);
+    assert!(o.out.contains("+40 resolution 2160p"), "{}", o.out);
+    assert!(o.out.contains("-40 hdr DV, no fallback"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn dropped_lists_the_filtered_rows_with_comma_joined_reasons() -> TestResult {
+    let o = dune(&["search", "dune part two", "--dropped"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let (ranked, dropped) = o
+        .out
+        .split_once("dropped")
+        .ok_or("a dropped section after the ranked rows")?;
+    assert!(ranked.contains(KEBAB), "{}", o.out);
+    assert!(!ranked.contains("sample"), "{ranked}");
+    assert!(dropped.contains("sample, no English audio"), "{dropped}");
+    assert!(dropped.contains("blocked source ts"), "{dropped}");
+    assert!(dropped.contains("title mismatch"), "{dropped}");
+    assert!(!dropped.contains(KEBAB), "{dropped}");
+    Ok(())
+}
+
+#[test]
+fn raw_keeps_the_unranked_output_and_so_does_type_audio() -> TestResult {
+    let raw = dune(&["search", "dune part two", "--raw"])?;
+    assert!(raw.out.contains("46 rows (page 1 of 1)"), "{}", raw.out);
+    assert!(!raw.out.contains('★'), "{}", raw.out);
+    let audio = run_search(
+        200,
+        fixture("audio-radiohead.json")?,
+        &["search", "radiohead", "--type", "audio"],
+    )?;
+    assert_eq!(audio.code, 0, "stderr: {}", audio.err);
+    assert!(audio.out.contains(" rows (page 1 of "), "{}", audio.out);
+    assert!(!audio.out.contains("ranked"), "{}", audio.out);
+    Ok(())
+}
+
+#[test]
+fn the_users_prefs_file_drives_the_ranking() -> TestResult {
+    let o = run_search_with(
+        200,
+        fixture("movie-dune-part-two.json")?,
+        &["search", "dune part two"],
+        "",
+        Some("[quality]\nresolutions = [\"1080p\", \"2160p\", \"720p\"]\n"),
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(ranked_rows(&o.out)[0].contains("ildragonero2"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn a_season_request_ranks_the_season_and_a_bad_prefs_file_is_one_error_line() -> TestResult {
+    let o = run_search(
+        200,
+        fixture("season-babylon5-s05-p1.json")?,
+        &["search", "babylon 5 s05"],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let rows = ranked_rows(&o.out);
+    assert!(!rows.is_empty(), "{}", o.out);
+    assert!(rows.iter().all(|r| r.contains("S05")), "{}", o.out);
+    assert!(
+        rows.iter().any(|r| r.contains("RARBG")),
+        "the S05 pack: {}",
+        o.out
+    );
+    let bad = run_search_with(
+        200,
+        fixture("movie-dune-part-two.json")?,
+        &["search", "dune part two"],
+        "",
+        Some("[weights]\nbitrate = 1\n"),
+    )?;
+    assert_eq!(bad.code, 1);
+    assert_eq!(bad.err.trim_end().lines().count(), 1, "{}", bad.err);
+    assert!(bad.err.contains("bitrate"), "{}", bad.err);
+    Ok(())
+}
+
+#[test]
+fn ranked_rows_show_the_merged_resolution_like_why_does() -> TestResult {
+    let o = dune(&["search", "dune part two", "--why"])?;
+    let avi = o
+        .out
+        .lines()
+        .find(|l| l.contains("Dune - Part two.avi"))
+        .ok_or("the avi row")?;
+    assert!(avi.contains("  720p  "), "{avi}");
+    assert!(o.out.contains("+13 resolution 720p"), "{}", o.out);
     Ok(())
 }

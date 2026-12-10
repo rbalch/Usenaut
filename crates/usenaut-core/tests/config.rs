@@ -347,7 +347,7 @@ fn the_shipped_example_prefs_file_parses_with_the_spec_defaults() -> TestResult 
         prefs.sources.ladder,
         ["remux", "bluray", "web-dl", "webrip", "hdtv"]
     );
-    for blocked in ["cam", "ts", "screener"] {
+    for blocked in ["cam", "ts", "screener", "telecine"] {
         assert!(
             prefs.sources.block.iter().any(|b| b == blocked),
             "{blocked}"
