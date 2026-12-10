@@ -1,11 +1,12 @@
 name: CI
 
-# Four jobs run in parallel and each reports on its own, so a red PR names what broke:
+# Three jobs run in parallel and each reports on its own, so a red PR names what broke:
 #
 #   rust-lint    rustfmt and clippy
 #   rust-test    build every target, then cargo test
 #   harness      fitness controls, ruff, ty, generated views, governance, ledger entries, pytest
-#   nix-build    the flake's package builds
+#
+# The Nix build runs only in release.yml, on pushes to main (the human's decision, 2026-12-09).
 #
 # `make check` runs the same work serially for a developer. Inside `harness` the order
 # still matters: controls and lint run before `views-check` and `governance`, because
@@ -70,15 +71,3 @@ jobs:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
       - run: nix develop --command make harness
-
-  nix-build:
-    name: nix-build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-      - run: nix build -L

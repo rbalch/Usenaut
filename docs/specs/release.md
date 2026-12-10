@@ -21,8 +21,7 @@ develop ──PR──▶ main ──push──▶ release.yml
                                       new: gh release create vX --target <sha> --generate-notes
                                       existing: no-op (a re-run never double-releases)
 
-pull_request touching release files ──▶ release.yml in dry-run: same builds, prints
-                                         "dry run: would tag vX", creates nothing
+(one-off, RL-02 PR only) dry run proved the pipeline; release builds now run on main only
 ```
 
 - **The version comes from the commit, not from a file.** Nothing commits back to `main`.
@@ -34,11 +33,12 @@ pull_request touching release files ──▶ release.yml in dry-run: same build
   releases differ in the tag's `.N` suffix and in the binary's rev.
 - **No binary cache, no release assets.** The release is a tag, generated notes, and proof
   that both architectures build. The boxes build from source. That takes minutes:
-  CI's `nix-build` job took about 3.5 minutes on 2026-12-09. Cachix can be added later
+  the former CI `nix-build` job took about 3.5 minutes on 2026-12-09. Cachix can be added later
   with one CI step, one secret and two lines of NixOS config, with no other changes.
-- **Why the dry run rides on `pull_request`.** `workflow_dispatch` works only once the
-  workflow is on the default branch, and `main` holds only the scaffold. A PR that touches
-  the release files therefore runs the whole pipeline in dry-run mode.
+- **The dry run was a one-off proof.** `workflow_dispatch` works only once the workflow is
+  on the default branch, and `main` holds only the scaffold, so the RL-02 PR proved the
+  pipeline with a dry run on `pull_request`. By the human's decision (2026-12-09) release
+  builds now run only on `main`; the trigger and dry-run mode were removed.
 - Two tasks with disjoint files, so they can run in parallel.
 
 ## Out of scope
@@ -75,7 +75,7 @@ pull_request touching release files ──▶ release.yml in dry-run: same build
 | ID | Title | Depends on | After it merges |
 |---|---|---|---|
 | RL-01 | CalVer stamping, overlay and NixOS module | none | `nix build && ./result/bin/usenaut --version` → `usenaut 2026.12.9 (abc1234)`. `nix flake check` passes a check that the module puts the package on PATH. The README has a paste-able snippet for the boxes' flake. |
-| RL-02 | Release workflow and tag script | none | `python scripts/release-tag.py` prints the next tag for HEAD. The RL-02 PR's own checks include the dry-run release jobs on both architectures, ending `dry run: would tag v…`. |
+| RL-02 | Release workflow and tag script | none | `python scripts/release-tag.py` prints the next tag for HEAD. The RL-02 PR's one-off dry run passed the build and release jobs on both architectures (`dry run: would tag v…`); the workflow then runs only on `main`. |
 
 RL-01 and RL-02 have disjoint `files` and can run in parallel. RL-02's build job runs
 `nix flake check` and the version check, and these pass with or without RL-01: before
