@@ -93,6 +93,8 @@ pub struct Seen {
 pub struct FakeTransport {
     seen: Mutex<Vec<Seen>>,
     failures: Mutex<VecDeque<Error>>,
+    /// The `bytes_done` of each progress event (of 1000 bytes); one event of 1000 by default.
+    reports: Vec<u64>,
 }
 
 impl FakeTransport {
@@ -100,7 +102,14 @@ impl FakeTransport {
         Self {
             seen: Mutex::new(Vec::new()),
             failures: Mutex::new(errors.into()),
+            reports: vec![1000],
         }
+    }
+
+    /// Report these `bytes_done` values (of 1000 bytes) instead of one event of 1000.
+    pub fn reporting(mut self, bytes_done: Vec<u64>) -> Self {
+        self.reports = bytes_done;
+        self
     }
 
     pub fn seen(&self) -> Vec<Seen> {
@@ -128,11 +137,13 @@ impl Transport for FakeTransport {
         if let Some(e) = next {
             return Err(e);
         }
-        progress(ProgressEvent {
-            bytes_done: 1000,
-            total: 1000,
-            bytes_per_sec: 0.0,
-        });
+        for bytes_done in &self.reports {
+            progress(ProgressEvent {
+                bytes_done: *bytes_done,
+                total: 1000,
+                bytes_per_sec: 0.0,
+            });
+        }
         std::fs::create_dir_all(&req.dest_dir).map_err(|source| Error::Io {
             path: req.dest_dir.clone(),
             source,

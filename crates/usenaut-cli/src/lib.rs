@@ -8,7 +8,10 @@ pub mod cmd;
 use std::io::{BufRead, Write};
 
 use clap::{Parser, Subcommand, error::ErrorKind};
+use usenaut_core::download::CancelHandle;
 use usenaut_core::paths::EnvLookup;
+
+pub use cmd::get::Terminals;
 
 /// The version string: the `USENAUT_VERSION` stamped in by the Nix build, or
 /// `<CARGO_PKG_VERSION>-dev` for a plain cargo build.
@@ -62,6 +65,14 @@ pub fn run_with_input(
     run_with_terminals(args, env, input, input_is_tty, false, out, err)
 }
 
+/// The streams a run reads and writes, and which of them are terminals.
+pub struct Console<'a> {
+    pub input: &'a mut dyn BufRead,
+    pub terminals: Terminals,
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+}
+
 /// As [`run_with_input`], also saying whether `out` is a terminal, which decides whether the
 /// progress line is redrawn in place.
 pub fn run_with_terminals(
@@ -73,6 +84,32 @@ pub fn run_with_terminals(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let console = Console {
+        input,
+        terminals: Terminals {
+            input: input_is_tty,
+            output: output_is_tty,
+        },
+        out,
+        err,
+    };
+    run_with_cancel(args, env, console, CancelHandle::new())
+}
+
+/// As [`run_with_terminals`], with the handle a Ctrl-C handler cancels: while a download
+/// runs, cancelling it stops the download and keeps what it fetched.
+pub fn run_with_cancel(
+    args: &[String],
+    env: EnvLookup<'_>,
+    console: Console<'_>,
+    cancel: CancelHandle,
+) -> i32 {
+    let Console {
+        input,
+        terminals,
+        out,
+        err,
+    } = console;
     let parsed =
         Cli::try_parse_from(std::iter::once("usenaut").chain(args.iter().map(String::as_str)));
     let cli = match parsed {
@@ -91,16 +128,6 @@ pub fn run_with_terminals(
         Command::Doctor(args) => cmd::doctor::run(&args, env, out, err),
         Command::Search(args) => cmd::search::run(&args, env, out, err),
         Command::Parse(args) => cmd::parse::run(&args, out, err),
-        Command::Get(args) => cmd::get::run(
-            &args,
-            env,
-            input,
-            cmd::get::Terminals {
-                input: input_is_tty,
-                output: output_is_tty,
-            },
-            out,
-            err,
-        ),
+        Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
     }
 }

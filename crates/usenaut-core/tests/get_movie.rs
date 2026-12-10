@@ -636,6 +636,60 @@ async fn the_rate_is_bytes_over_the_clocks_elapsed_time_and_zero_when_none_passe
     Ok(())
 }
 
+/// The rates reported for a fake transport that reports `bytes_done` (of 1000), with a clock
+/// ticking one second per reading: the fetch begins at reading 0, event `i` is stamped `i + 1`.
+async fn rates_for_reports(bytes_done: Vec<u64>) -> Result<Vec<f64>, Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::from_toml_str(&format!(
+        "[downloads]\nmovies = \"{}/movies\"\n",
+        tmp.path().display()
+    ))?;
+    let secrets = Secrets {
+        easynews: EasynewsCredentials {
+            username: "tester".to_owned(),
+            password: Secret::new("pw-SENTINEL"),
+        },
+        tmdb_api_key: None,
+    };
+    let app = Usenaut::new(
+        config,
+        secrets,
+        VideoPrefs::defaults()?,
+        Deps {
+            search: Arc::new(FakeSearch::with_page(dune_page()?)),
+            transport: Arc::new(FakeTransport::failing(Vec::new()).reporting(bytes_done)),
+            clock: Arc::new(FakeClock::new(1)),
+            home: tmp.path().join("home"),
+        },
+    );
+    let mut s = app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::default();
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut v) = events.lock() {
+                v.push(e);
+            }
+        })
+    };
+    app.act(&mut s, Action::Pick(0), sink).await?;
+    let got = events.lock().map(|v| v.clone()).unwrap_or_default();
+    Ok(got.iter().map(|e| e.bytes_per_sec).collect())
+}
+
+#[tokio::test]
+async fn bytes_already_on_disk_when_a_fetch_resumes_are_not_counted_in_its_rate() -> TestResult {
+    // First event at 0: a fresh fetch, so all bytes count. Events are stamped 1 s and 2 s.
+    assert_eq!(rates_for_reports(vec![0, 1000]).await?, vec![0.0, 500.0]);
+    // First event part way in: those 250 bytes were there already, 750 came in 2 s.
+    assert_eq!(rates_for_reports(vec![250, 1000]).await?, vec![0.0, 375.0]);
+    // A first event that is the whole file fetched nothing new in the baseline's sense.
+    assert_eq!(rates_for_reports(vec![1000]).await?, vec![1000.0]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn more_with_exactly_one_page_of_candidates_has_nothing_more() -> TestResult {
     let r = rig("[behaviour]\nmax_choices = 3\n")?;
