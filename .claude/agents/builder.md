@@ -115,6 +115,13 @@ reporting, and its result never reaches the orchestrator. A server a Try it need
 stopped inside one command (`<server command> & pid=$!; trap 'kill $pid; wait $pid' EXIT; curl --retry 5 ...`), under
 `timeout -k 10 <seconds>` so cleanup stays bounded.
 
+Commit the acceptance tests with signature stubs (empty bodies, `todo!()` or a wrong constant) so
+they compile and fail one by one; where that is not possible, say so in your report. Right after the
+`test(<id>):` commit, run `make red-proof SHA=<that commit>`. A test it lists passes before the feature
+exists, so it proves nothing: either give it a stronger assertion (amend the test commit, before any
+implementation commit, and report the new SHA as the acceptance-test commit) or report it as a
+non-regression guard, with one line of why.
+
 Before returning, run `make mutants BASE=<the base your brief gave you>`. It mutates only the
 Rust your branch changed. Add tests that kill each missed mutant, or list the survivors you
 judge equivalent (a mutant that cannot change behaviour), one line of why each. It is not part
@@ -151,6 +158,7 @@ Structured, and evidence rather than claims:
 - The acceptance-test commit SHA and the failing test output from that commit.
 - Subsequent commit SHAs and messages.
 - Per-item verification: the exact command run and its actual output.
+- `make red-proof` output for the acceptance-test commit, and each listed test's fix or guard line.
 - `make mutants` summary line, and each survivor you judged equivalent with one line of why.
 - `make check` exit code, stated explicitly, and every cargo `test result:` line from that run (an exit
   code alone does not prove tests ran).
