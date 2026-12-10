@@ -98,8 +98,12 @@ prefix, and the PR titles will too. Per task:
   spec section by heading.
 - **Acceptance as runnable checks**, each with the command and expected result. These
   become the tests the builder writes first, so they must describe behaviour at the
-  boundary of the task, not internals. "Returns the order or raises `OrderNotFound`" is
+  boundary of the task, not internals. "Returns the order, or `Err(OrderError::NotFound(id))`" is
   acceptance. "Uses a dataclass" is not.
+- **Interface named.** The task's Interface section lists the public types and
+  signatures its acceptance tests call, so the builder stubs them and every test
+  compiles and fails on its own (`tasks/README.md`). Pin shapes the tests rely on (a
+  reason as an enum with a `Display` form, a field's type); leave internals out.
 - **`depends_on` only for merge dependencies.** Ask: can this be built and tested with
   the dependency's code absent? If yes, it is not a dependency. Dependent tasks stack:
   they branch off the predecessor's branch, and their PR targets it.

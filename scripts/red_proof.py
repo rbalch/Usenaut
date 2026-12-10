@@ -1,7 +1,8 @@
 """List the Rust tests a commit adds that already pass there (`make red-proof SHA=<test commit>`).
 
 Not part of `make check` and not run in CI: the squash removes the test commit it inspects.
-It checks only tests that compile; a commit whose tests do not compile is a valid red.
+It checks only tests that compile; a commit whose tests do not compile is reported as a red
+by compile error with no single test checked (stub the task's Interface so each compiles).
 """
 
 from __future__ import annotations
