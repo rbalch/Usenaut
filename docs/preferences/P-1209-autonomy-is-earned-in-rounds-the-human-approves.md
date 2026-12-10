@@ -1,0 +1,6 @@
+---
+id: P-1209-autonomy-is-earned-in-rounds-the-human-approves
+title: "Autonomy is earned in rounds the human approves."
+date: '2026-12-09'
+---
+- **P-1209-autonomy-is-earned-in-rounds-the-human-approves: Autonomy is earned in rounds the human approves.** When Usenaut could act with lasting effect that the user did not approve for that run — starting a download on its own, writing a prefs file, skipping a download confirmation — it starts gated, and the gate loosens only after rounds the human has reviewed and said they are convinced by. Not covered: the user's own `--yes` or `on_clear_winner = "auto"` (the user's approval), and corrections Usenaut shows with a note. From the human's answers on G-04 (2026-12-09), asked how the core should know a download is pre-approved: "maybe we learn over time? i feel like it's a score or history thing?", then, to the proposal of an explicit gate now and a held task that learns from history later, "i agree. let's do rounds with me approving. once i'm convinced we have it, we'll dial back controls." How the rounds run (a shadow or report-only mode, the switch) is held task G-14's to settle with the human; the explicit `Authorisation` argument with no default is G-04's.

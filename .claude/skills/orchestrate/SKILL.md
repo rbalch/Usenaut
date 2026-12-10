@@ -361,7 +361,7 @@ while verdict != APPROVE or score < 4 or blocking/important findings remain
       or any Try it step fails:
     read both reports; for each finding decide: agree / disagree with evidence / needs human
     send the findings you agree with → builder (SendMessage), ONE numbered list,
-        each with the required fix shape and how to re-verify
+        each with the required fix shape, the existing behaviour it changes, and how to re-verify both
     builder fixes and returns evidence, including a fresh Try it transcript
     reviewers re-review the DELTAS (git show <fix-shas>) in the worktree, re-run what
         they can, mark findings resolved with SHAs

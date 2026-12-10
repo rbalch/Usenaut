@@ -234,7 +234,8 @@ so this is a fresh one. Its brief:
 
 - First command: `git reset --hard <pr-branch>`, then `nix develop --command bash -c 'uv sync && cargo build --workspace'`. Report the worktree path and branch.
 - The numbered list of agreed threads: the reviewer's claim in its own words, your
-  reproduction command and its output, the required fix shape, and how to re-verify.
+  reproduction command and its output, the required fix shape, the existing
+  behaviour it changes, and how to re-verify both.
 - **A failing test first, per thread**, the same discipline as acceptance tests: commit
   the tests as `test(<id>): reproduce review findings` (with a `todo!()` stub of any
   new signature they call, so each fails on its own), run them, record the red.
