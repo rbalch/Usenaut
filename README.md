@@ -2,91 +2,273 @@
 
 <img src="docs/assets/usenaut.jpg" alt="Usenaut mascot: an astronaut reaching into a wall of glowing green data panels" align="right" width="240">
 
-A preference-aware client for [Easynews](https://www.easynews.com/). Tell it what you
-want; it searches Easynews, ranks the results against your stored preferences (size,
-resolution, codec, source, and so on) with help from a local LLM, asks when the choice
-is genuinely ambiguous, and downloads over HTTPS. It runs as a plain CLI and as an MCP
-server, so the same engine works from a terminal or from Claude.
+**Find the release you would have picked yourself, and see why.**
+
+Coming next: ask for a film or a whole season in plain words, confirm the pick, and it
+downloads.
+
+Usenaut is a single-user [Easynews](https://www.easynews.com/) client that runs on your
+own machine. It searches Easynews over HTTPS, throws out what breaks your hard limits,
+ranks the rest against a taste you keep in plain TOML files, and shows exactly where every
+point came from. It is written in Rust, as one core library behind a CLI today and, planned, an MCP
+server, so the same engine will answer from Claude too.
 
 <br clear="right">
 
-## Configuration
+## What it does for you
 
-Everything user-specific lives outside the repo, under `~/.config/usenaut/`
-(`$XDG_CONFIG_HOME/usenaut/` if set):
+- **Searches and ranks by your taste.** `usenaut search "dune part two"` ranks every
+  video row by resolution, source, codec, size per hour of runtime, HDR and audio,
+  weighted as your prefs say, and stars a clear winner.
+- **Shows why.** `--why` prints each release's score, part by part. `--dropped` lists
+  what was thrown out, with every reason.
+- **Asks before it downloads.** *(planned, G-04)* `usenaut get` shows a numbered
+  shortlist with the winner preselected, waits for your pick, downloads over HTTPS and
+  names the file the way Plex expects.
+- **Keeps a season together.** *(planned, G-10, G-11)* `usenaut get "babylon 5 s05"`
+  resolves the show through TVmaze, takes the whole season from one release (same group,
+  resolution, codec, source), fills gaps from the ranking, and tells you which episodes
+  diverged and which are missing.
+
+```
+$ usenaut search --why "dune part two"
+  1 ★   51  Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv  2160p  hevc  web-dl  dv  ...  23.0 GiB
+      +40 resolution 2160p
+      +18 source web-dl
+      +10 codec hevc
+      +20 size 8.3 GiB/h, web-dl band 3-10
+      -40 hdr DV, no fallback
+      +3 audio Atmos
+      = 51 total
+  2     37  Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv  1080p  h264  ...  3.0 GiB
+      +27 resolution 1080p
+      +0 source none
+      +10 codec h264
+      = 37 total
+  ...
+3 ranked, 43 dropped (page 1 of 1)
+```
+
+(Output from the offline fixture server; see [Try it without an account](#try-it-without-an-account).
+Lines are shortened here.)
+
+## Principles
+
+- **Your taste is data you own.** Resolutions, codecs, sources, size bands, HDR policy and
+  every weight live in `~/.config/usenaut/prefs/video.toml`, never as constants in code.
+  Edit it by hand; Usenaut updating it when you state a new preference ("I've gone off
+  2160p") is planned in [`tui-and-mcp`](docs/specs/tui-and-mcp.md).
+- **Every pick is explained.** Scoring is additive, so the breakdown is the reason. If you
+  disagree, you can see which preference to change.
+- **Hard limits are never overridden.** Blocked sources, size caps, required English
+  audio and the rest run first, as a deterministic filter. Nothing later, the LLM
+  included, can bring a dropped release back.
+- **The local LLM advises; it never decides or supplies facts.** *(planned, G-07)* It may
+  re-order near-ties and say why. Titles, years and runtimes will come from TMDB and TVmaze
+  *(planned, G-08, G-10)*, never from the model. When it is unreachable, Usenaut says so and ranks by rules alone.
+- **Nothing downloads without your yes.** Auto-download is off by default. Autonomy is
+  earned in rounds you approve, and controls are dialled back only once you are
+  convinced. The learning that proposes those rounds is planned; its policy is not yet
+  decided.
+- **Credentials stay in one place.** They are read by one loader and never reach logs,
+  errors, CLI output, MCP responses or LLM prompts.
+- **Release names are data, not instructions.** Easynews metadata is untrusted input,
+  including when it is shown to the LLM.
+- **Single-user, on your machine.** No service, no accounts beyond your own Easynews (and
+  optional TMDB) credentials, and an LLM on your own hardware.
+
+The design behind this is [ADR-0001](docs/adr/0001-use-additive-scoring-with-advisory-llm.md).
+
+## Status
+
+The current plan is [`docs/specs/get.md`](docs/specs/get.md), built task by task.
+
+**Works today**
+
+| Command | What it does |
+|---|---|
+| `usenaut search <text>` | Searches, filters and ranks video rows. `--why` score breakdowns, `--dropped` filtered rows with reasons, `--raw` unranked rows, `--pages N` more pages, `--type audio` audio rows (always raw) |
+| `usenaut parse <name>...` | What the release-name parser finds: title, year, season and episodes, resolution, codec, source, HDR, audio, edition, group, sample and extras flags |
+| `usenaut doctor [--live]` | Checks secrets, config, prefs, download directories and the optional TMDB key; `--live` also runs one Easynews search and probes the LLM. Exits non-zero on any failure |
+
+**In progress and planned** (task ids refer to the get plan; the last row is not yet in the spec)
+
+| Task | What it adds |
+|---|---|
+| G-04 (next) | `usenaut get` for a movie: numbered prompt or `--pick N`, download, Plex-style name |
+| G-05 | Segmented, resumable downloads with a bandwidth cap |
+| G-06 | History: a warning before re-downloading, and `usenaut why <file>` |
+| G-07 | LLM advice on near-ties, natural-language requests, an "LLM offline" banner |
+| G-08 | TMDB: canonical movie title and year, runtime check against fakes |
+| G-10 | Single TV episodes through TVmaze |
+| G-11 | Whole seasons from one release, with gaps reported |
+| (planned) | Learning when to download without asking, approved in rounds; policy not yet decided |
+
+After that, two outlined plans: [`hard-to-find`](docs/specs/hard-to-find.md) (a widening
+search, RAR sets, an indexer for obfuscated posts; see
+[ADR-0002](docs/adr/0002-use-an-indexer-for-lookup-and-easynews-https-for-download.md))
+and [`tui-and-mcp`](docs/specs/tui-and-mcp.md) (a ratatui TUI, prefs editing and override
+learning, the MCP server, which is a stub today).
+
+## Setup
+
+Build from the tracked Nix flake (no containers):
+
+```bash
+nix build                                   # ./result/bin/usenaut
+nix develop --command cargo build           # or build in the devShell
+```
+
+Everything user-specific lives outside the repo, in `~/.config/usenaut/`
+(`$XDG_CONFIG_HOME/usenaut/` when that is set):
 
 ```
 ~/.config/usenaut/
-├── secrets.toml      # Easynews credentials; must be mode 0600 or Usenaut refuses to start
-├── config.toml       # LLM endpoint, download directory, defaults
-└── prefs/            # one file per domain of taste, e.g. video.toml
+├── secrets.toml        # credentials; must be mode 0600 or Usenaut refuses to start
+├── config.toml         # endpoints, download directories, behaviour
+└── prefs/
+    ├── video.toml      # your taste in video
+    └── music.toml      # your taste in music
 ```
 
-Draft files were created on 2026-12-09. To start:
+### `secrets.toml`
 
-1. Fill in `secrets.toml` with your Easynews username and password. Keep it `chmod 600`,
-   or set `USENAUT_EASYNEWS_USER` / `USENAUT_EASYNEWS_PASS` instead.
-2. Check the `[llm]` endpoint and the `[downloads]` folders in `config.toml`.
-3. Edit `prefs/video.toml` and `prefs/music.toml` to taste. Ordered lists are
-   most-preferred first. Hard limits (sizes, blocked sources) are applied before the LLM
-   and the LLM cannot override them.
+`[easynews] username` and `password`, and optionally `[tmdb] api_key`. Keep it
+`chmod 600`. `USENAUT_EASYNEWS_USER` and `USENAUT_EASYNEWS_PASS` override the file; with
+both set, the file may be absent.
 
-Usenaut may also update `prefs/` itself when you tell it about a new preference.
+### `config.toml`
 
-The schema is a draft until the config-loading task lands; see `docs/specs/`.
+Every key has a default, so a missing file or section is fine; an unknown key is an error
+that names it.
+
+| Section | Keys | Purpose |
+|---|---|---|
+| `[easynews]` | `base_url` | The members site |
+| `[llm]` | `base_url`, `model`, `max_tokens`, `timeout_secs`, `connect_timeout_secs` | An OpenAI-compatible endpoint; no auth header is ever sent |
+| `[downloads]` | `tv`, `movies`, `music`, `segments`, `concurrent_files`, `bandwidth_limit` | Destinations per kind (default `~/Downloads/<kind>`) and downloader tuning |
+| `[downloads.templates]` | `movie`, `tv` | Plex-style naming templates |
+| `[behaviour]` | `on_clear_winner` (`"ask"` or `"auto"`), `max_choices`, `clear_winner_margin` | How far #1 must lead #2 to be a clear winner, and what to do then |
+
+The downloader keys (`segments`, `concurrent_files`, `bandwidth_limit`, the templates) and
+`on_clear_winner` / `max_choices` are accepted and validated today; they take effect with
+`get` and segmented downloads (planned, G-04, G-05).
+
+### `prefs/video.toml`
+
+Start from [`docs/examples/prefs/video.toml`](docs/examples/prefs/video.toml). It is also
+the built-in default: your file is deep-merged over it, so you only write what differs.
+
+```bash
+mkdir -p ~/.config/usenaut/prefs
+cp docs/examples/prefs/video.toml ~/.config/usenaut/prefs/video.toml
+```
+
+| Table | What it sets |
+|---|---|
+| `[quality]` | Resolution and codec order, most preferred first; an inner list means "indifferent between these" |
+| `[language]` | Wanted audio, whether it is required, the dual-audio penalty |
+| `[limits]` | Hard min and max size in GiB, minimum runtime (shorter is a sample) |
+| `[sources]` | Blocked sources and the source ladder |
+| `[size_bands.<source>]` | The GiB-per-hour sweet spot per source tier |
+| `[hdr]` | HDR bonuses and the Dolby Vision-only penalty |
+| `[weights]` | Points per dimension: resolution, source, codec, size, hdr, audio |
+| `[releases]` | PROPER and REPACK bonuses |
+| `[movies]`, `[tv]` | Per-kind size overrides; sister-episode matching for TV |
+
+Then run `usenaut doctor` to see what is missing.
+
+## How ranking works
+
+1. **Parse.** The request (`title`, `title 2024`, `title s02`, `title s02e03`,
+   `title s02e01-e03`) and each release name, by plain deterministic code.
+2. **Filter.** Every rule runs on every row and each failure is recorded: password
+   protected, virus, sample, blocked source, too large or too small, no wanted audio,
+   title mismatch, and, for TV requests, extras, wrong season or wrong episode.
+3. **Score.** Resolution, source and codec are ladders (the first entry earns the full
+   weight); size earns its weight inside the source tier's band; HDR, Atmos and
+   PROPER/REPACK add points; dual audio and DV-only subtract.
+4. **Clear winner.** #1 is starred when it leads #2 by at least `clear_winner_margin`.
+5. **Advise** *(planned, G-07)*. One batched LLM call may re-order only the near-tie set.
+
+## Usage
+
+### Try it without an account
+
+`tryit/` replays recorded Easynews responses from a local fixture server, so you can run
+every command in Usage with no account and no network. From the repo root, in the devShell:
+
+```bash
+cargo build -q -p usenaut-core --example fixture_server && cargo build -q
+./target/debug/examples/fixture_server --routes tryit/routes.toml --port 8765 &
+export XDG_CONFIG_HOME=$PWD/tryit/config USENAUT_EASYNEWS_USER=tryit USENAUT_EASYNEWS_PASS=tryit
+mkdir -p /tmp/usenaut-tryit/{movies,tv,music}
+```
+
+Routed queries are `dune part two`, `babylon 5 s03e01`, `babylon 5 s03e02` and
+`babylon 5 s05` (`tryit/routes.toml`); anything else returns no results. Stop the server
+with `kill $!`. For the live service, unset those variables and use your own files.
+
+### Rank, and see what was dropped
+
+```
+$ usenaut search "dune part two"
+  1 ★   51  Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv  2160p  hevc  web-dl  dv  -  kebab    23.0 GiB  3840×1608  HEVC  eng
+  2     37  Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv  1080p  h264  -  -  english  ildragonero2    3.0 GiB  1920×802  H264  eng
+  3     13  Dune - Part two.avi  720p  -  -  -  -  -    4.2 GiB  1280×720  XVID  -
+3 ranked, 43 dropped (page 1 of 1)
+
+$ usenaut search --dropped "dune part two"
+...
+dropped:
+    Maspalomas - Two for wife in the dunes.flv  [sample, title mismatch]
+    Dune.Part.Two.English.HDTS.1080p-CxN-Will1869.mkv  [blocked source ts]
+    dune.part.two.2024.italian.1080p.web.h264-neurosis-sample.mkv  [sample, no English audio]
+    ...
+```
+
+Columns: rank, score, name, the parsed resolution, codec, source, HDR, language and
+group, then size and Easynews's own resolution, codec and audio languages.
+
+### Parse a release name
+
+```
+$ usenaut parse "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.Atmos.7.1-FGT"
+title: dune part two
+year: 2024
+resolution: 2160p
+codec: hevc
+source: remux
+hdr: dv,hdr
+audio: truehd,atmos
+group: fgt
+```
+
+### Check the setup
+
+```
+$ usenaut doctor --live
+ok   secrets  credentials from the environment
+ok   config  config.toml is valid
+ok   prefs  no prefs files: using defaults
+ok   downloads tv  /tmp/usenaut-tryit/tv, ... GB free
+...
+warn tmdb key  not set: movie names come from the request
+    hint: add [tmdb] api_key to .../secrets.toml
+ok   easynews  search answered
+ok   llm  configured, answers
+```
 
 ## Development
 
-The toolchain comes from the Nix flake. With direnv, `cd` in and run `direnv allow`
-once; otherwise run `nix develop`.
+Tools come from the tracked `flake.nix`: `direnv allow` once, or prefix commands with
+`nix develop --command`. `make check` is the single gate (lint, governance, tests) and CI
+runs the same flake. The fixture server above is how every change is tried offline; tests
+never touch the live Easynews or LLM. `make help` lists the other targets.
 
-```bash
-make check       # the single gate: controls → views --check → governance → tests
-make run ARGS="--help"
-make views       # regenerate governance/views/RULES.md + registry.json
-make governance  # integrity + drift check
-make controls    # every controls/fitness/*.py, plus rustfmt, clippy, ruff, ty
-make test        # cargo test, then the harness's pytest suite
-make entries-check  # ledger and preference files: names, ids, fields
-make tasks       # each plan's task status, derived from PR state
-make ledger      # sighting counts → build/ledger.md
-make preferences # standing preferences → build/preferences.md
-nix build        # build the package; ./result/bin/usenaut
-```
+How work gets done here (the planner and orchestrate skills, task files, review agents,
+the ledger and the governance rules CI enforces) is in [AGENTS.md](AGENTS.md).
 
-The application is Rust. Python appears only as the governance harness's tooling
-(`governance/`, `controls/`, `tests/governance/`), with `uv` pinning its dev tools.
-
-## How work gets done
-
-```
-/planner                 plan with the agent → docs/specs/, tasks/<slug>/, docs/adr/ if earned
-/orchestrate tasks/<slug>  each task: worktree → acceptance tests first → build → two reviews
-                         → one squashed commit → PR to the plan's epic branch → findings triaged
-                         into the ledger; the epic lands on develop by a landing PR
-```
-
-Branches: `main` and `develop`, plus one `epic-<slug>` branch per plan. Agents open task
-PRs to the epic (stacked when a task depends on an open one), and merge them there once
-reviewed. The epic lands on `develop` by a landing PR, which you approve. `develop` to
-`main` is yours. Task files are untracked; run `make tasks` for each plan's state, derived
-from PR state. The task file format is in `tasks/README.md`; the whole loop is in
-`AGENTS.md`.
-
-## Governance
-
-This repo runs a ledger governance harness. Architectural rules live as decisions under
-`governance/decisions/`, each backed by an executable control under `controls/`, and CI
-fails on any drift between them.
-
-- **Agents read `governance/views/RULES.md`** — generated, live rules only.
-- **`AGENTS.md`** is the hand-written contract.
-- **`docs/governance-harness.md`** explains why the harness exists.
-- **`docs/ledger/`** is the experiment log, one file per entry. `docs/preferences/` holds
-  how you want agents to work.
-
-Change a rule by supersession, never by edit. See the `ledger-ops` skill.
-
-## License
+## Licence
 
 Apache License 2.0. See [LICENSE](LICENSE).
