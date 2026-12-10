@@ -4,8 +4,8 @@
 
 **Find the release you would have picked yourself, and see why.**
 
-Coming next: ask for a film or a whole season in plain words, confirm the pick, and it
-downloads.
+Ask for a film, confirm the pick, and it downloads. Coming next: whole seasons and
+requests in plain words.
 
 Usenaut is a single-user [Easynews](https://www.easynews.com/) client that runs on your
 own machine. It searches Easynews over HTTPS, throws out what breaks your hard limits,
@@ -22,7 +22,7 @@ server, so the same engine will answer from Claude too.
   weighted as your prefs say, and stars a clear winner.
 - **Shows why.** `--why` prints each release's score, part by part. `--dropped` lists
   what was thrown out, with every reason.
-- **Asks before it downloads.** *(planned, G-04)* `usenaut get` shows a numbered
+- **Asks before it downloads.** `usenaut get` shows a numbered
   shortlist with the winner preselected, waits for your pick, downloads over HTTPS and
   names the file the way Plex expects.
 - **Keeps a season together.** *(planned, G-10, G-11)* `usenaut get "babylon 5 s05"`
@@ -89,13 +89,13 @@ The current plan is [`docs/specs/get.md`](docs/specs/get.md), built task by task
 |---|---|
 | `usenaut search <text>` | Searches, filters and ranks video rows. `--why` score breakdowns, `--dropped` filtered rows with reasons, `--raw` unranked rows, `--pages N` more pages, `--type audio` audio rows (always raw) |
 | `usenaut parse <name>...` | What the release-name parser finds: title, year, season and episodes, resolution, codec, source, HDR, audio, edition, group, sample and extras flags |
+| `usenaut get <text> [--pick N] [--yes]` | Searches, shows the shortlist with a clear winner preselected, asks, downloads in one stream and saves the movie at its Plex path; never overwrites, refuses without a terminal unless `--pick` is given. Movies only for now |
 | `usenaut doctor [--live]` | Checks secrets, config, prefs, download directories and the optional TMDB key; `--live` also runs one Easynews search and probes the LLM. Exits non-zero on any failure |
 
 **In progress and planned** (task ids refer to the get plan; the last row is not yet in the spec)
 
 | Task | What it adds |
 |---|---|
-| G-04 (next) | `usenaut get` for a movie: numbered prompt or `--pick N`, download, Plex-style name |
 | G-05 | Segmented, resumable downloads with a bandwidth cap |
 | G-06 | History: a warning before re-downloading, and `usenaut why <file>` |
 | G-07 | LLM advice on near-ties, natural-language requests, an "LLM offline" banner |
@@ -150,9 +150,9 @@ that names it.
 | `[downloads.templates]` | `movie`, `tv` | Plex-style naming templates |
 | `[behaviour]` | `on_clear_winner` (`"ask"` or `"auto"`), `max_choices`, `clear_winner_margin` | How far #1 must lead #2 to be a clear winner, and what to do then |
 
-The downloader keys (`segments`, `concurrent_files`, `bandwidth_limit`, the templates) and
-`on_clear_winner` / `max_choices` are accepted and validated today; they take effect with
-`get` and segmented downloads (planned, G-04, G-05).
+`get` uses the templates, `on_clear_winner` and `max_choices`. The downloader keys
+(`segments`, `concurrent_files`, `bandwidth_limit`) are accepted and validated today; they
+take effect with segmented downloads (planned, G-05).
 
 ### `prefs/video.toml`
 
