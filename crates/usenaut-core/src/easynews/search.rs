@@ -31,8 +31,17 @@ pub trait Clock: Send + Sync {
     async fn sleep(&self, d: Duration);
 }
 
-struct SystemClock {
+/// The real clock, shared by the search throttle and the download rate.
+pub(crate) struct SystemClock {
     origin: Instant,
+}
+
+impl SystemClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
 }
 
 #[async_trait]
@@ -59,9 +68,7 @@ pub struct HttpsSearch {
 impl HttpsSearch {
     /// A client against `base_url` that throttles on the real clock.
     pub fn new(base_url: &str, creds: &EasynewsCredentials) -> Result<Self> {
-        let clock = Arc::new(SystemClock {
-            origin: Instant::now(),
-        });
+        let clock = Arc::new(SystemClock::new());
         Self::with_clock(base_url, creds, clock)
     }
 
@@ -110,7 +117,7 @@ impl HttpsSearch {
     }
 }
 
-fn request_error(e: reqwest::Error) -> Error {
+pub(crate) fn request_error(e: reqwest::Error) -> Error {
     // `without_url` strips the request URL (and its query string) from the error, so the
     // message can never carry one. The cause chain is appended because the top-level text
     // alone ("error sending request") hides why, such as a refused connection.
