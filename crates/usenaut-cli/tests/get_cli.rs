@@ -784,3 +784,285 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
     assert!(o.out.contains("(100%)"));
     Ok(())
 }
+
+#[test]
+fn limit_rate_nonsense_is_a_usage_error_before_anything_is_fetched() -> TestResult {
+    let o = go(
+        "",
+        Farm::Serves,
+        &[
+            "get",
+            "dune part two",
+            "--pick",
+            "1",
+            "--limit-rate",
+            "nonsense",
+        ],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(o.err.contains("nonsense"), "{:?}", o.err);
+    assert_eq!(o.dl_requests, 0);
+    assert!(o.files().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_valid_limit_rate_overrides_the_config_for_one_run() -> TestResult {
+    let o = go(
+        "bandwidth_limit = \"1KB/s\"\n",
+        Farm::Serves,
+        &[
+            "get",
+            "dune part two",
+            "--pick",
+            "1",
+            "--limit-rate",
+            "100MB/s",
+        ],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_saved_the_movie(&o)
+}
+
+mod interrupt {
+    //! The cancel flow: `run_with_cancel` in-process against wiremock, the handle cancelled the
+    //! way the Ctrl-C handler cancels it. Per-`Range` delays hold the later chunks back.
+
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use usenaut_cli::{Console, Terminals, run_with_cancel};
+    use usenaut_core::download::CancelHandle;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::{PASS, SIG, TestResult, USER, auth_present, body};
+
+    const MIB: u64 = 1024 * 1024;
+    const TOTAL: u64 = 5 * MIB;
+    const NAME: &str = "Dune Part Two (2024).mkv";
+
+    struct Run {
+        code: i32,
+        out: String,
+        err: String,
+    }
+
+    fn one_row_page(uri: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs/easynews-api/fixtures/movie-dune-part-two.json");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+        json["downURL"] = format!("{uri}/dl").into();
+        let rows = json["data"].as_array().ok_or("no rows")?;
+        let mut row = rows
+            .iter()
+            .find(|r| {
+                r["hash"]
+                    .as_str()
+                    .is_some_and(|h| h.starts_with("5c77e142"))
+            })
+            .ok_or("the row is not in the fixture")?
+            .clone();
+        row["rawSize"] = TOTAL.into();
+        // The year names the file; the request does not carry one.
+        row["fn"] = "Dune.Part.Two.2024.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab".into();
+        json["data"] = serde_json::Value::Array(vec![row]);
+        Ok(json.to_string())
+    }
+
+    /// Bytes of the sidecar's `done` ranges, 0 while it is absent or unreadable.
+    fn done_bytes(state: &std::path::Path) -> u64 {
+        std::fs::read_to_string(state)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|j| {
+                j["done"].as_array().map(|d| {
+                    d.iter()
+                        .map(|r| r[1].as_u64().unwrap_or(0) - r[0].as_u64().unwrap_or(0))
+                        .sum()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_cancelled_get_exits_130_keeps_its_part_and_a_second_run_resumes_and_saves() -> TestResult {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let uri = server.uri();
+        let page = one_row_page(&uri)?;
+        let stall = Arc::new(AtomicBool::new(true));
+        let ranged_bytes = Arc::new(AtomicU64::new(0));
+        let base = uri.clone();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex("^/dl/"))
+                .respond_with(move |r: &Request| {
+                    if !auth_present(r) {
+                        return ResponseTemplate::new(401);
+                    }
+                    let rest = r.url.path().trim_start_matches("/dl");
+                    ResponseTemplate::new(302)
+                        .insert_header("Location", format!("{base}/farm{rest}?sig={SIG}").as_str())
+                })
+                .mount(&server)
+                .await;
+            let (stall, counted) = (stall.clone(), ranged_bytes.clone());
+            Mock::given(method("GET"))
+                .and(path_regex("^/farm/"))
+                .respond_with(move |r: &Request| {
+                    let range = r
+                        .headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("bytes="))
+                        .and_then(|v| v.split_once('-'))
+                        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
+                    let Some((a, b)) = range else {
+                        return ResponseTemplate::new(200).set_body_bytes(body(TOTAL));
+                    };
+                    let b = b.min(TOTAL - 1);
+                    counted.fetch_add(b - a + 1, Ordering::SeqCst);
+                    let held = stall.load(Ordering::SeqCst) && a >= 2 * MIB;
+                    ResponseTemplate::new(206)
+                        .insert_header("Content-Range", format!("bytes {a}-{b}/{TOTAL}").as_str())
+                        .set_body_bytes(body(TOTAL)[a as usize..=b as usize].to_vec())
+                        .set_delay(if held {
+                            Duration::from_secs(30)
+                        } else {
+                            Duration::ZERO
+                        })
+                })
+                .mount(&server)
+                .await;
+        });
+
+        let cfg = tempfile::tempdir()?;
+        let movies = cfg.path().join("movies");
+        std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+        std::fs::write(
+            cfg.path().join("usenaut/config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{uri}\"\n[downloads]\nmovies = \"{}\"\n",
+                movies.display()
+            ),
+        )?;
+        let xdg = cfg.path().to_string_lossy().into_owned();
+        let dir = movies.join("Dune Part Two (2024)");
+        let state = dir.join(format!("{NAME}.part.state"));
+
+        let go = |cancel: CancelHandle| -> Run {
+            let env = |k: &str| match k {
+                "XDG_CONFIG_HOME" => Some(xdg.clone()),
+                "HOME" => Some("/nonexistent-home".to_owned()),
+                "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+                "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+                _ => None,
+            };
+            let args: Vec<String> = ["get", "dune part two", "--pick", "1"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Cursor::new(Vec::new());
+            let code = run_with_cancel(
+                &args,
+                &env,
+                Console {
+                    input: &mut input,
+                    terminals: Terminals {
+                        input: false,
+                        output: false,
+                    },
+                    out: &mut out,
+                    err: &mut err,
+                },
+                cancel,
+            );
+            Run {
+                code,
+                out: String::from_utf8_lossy(&out).into_owned(),
+                err: String::from_utf8_lossy(&err).into_owned(),
+            }
+        };
+
+        // First run: cancelled once the first two chunks are on disk.
+        let cancel = CancelHandle::new();
+        let first = std::thread::scope(|s| -> Result<Run, Box<dyn std::error::Error>> {
+            let runner = s.spawn(|| go(cancel.clone()));
+            let began = Instant::now();
+            while done_bytes(&state) < 2 * MIB {
+                if began.elapsed() > Duration::from_secs(20) || runner.is_finished() {
+                    cancel.cancel();
+                    let run = runner.join().map_err(|_| "the run panicked")?;
+                    return Err(format!(
+                        "the first chunks never landed (exit {}): {}{}",
+                        run.code, run.out, run.err
+                    )
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+            Ok(runner.join().map_err(|_| "the run panicked")?)
+        })?;
+        assert_eq!(first.code, 130, "{}", first.err);
+        assert!(first.err.contains("interrupted at "), "{:?}", first.err);
+        assert!(
+            first
+                .err
+                .contains("% — run the same command again to resume"),
+            "{:?}",
+            first.err
+        );
+        assert!(!first.err.contains("SIGSENTINEL"), "{:?}", first.err);
+        assert!(dir.join(format!("{NAME}.part")).exists());
+        assert!(state.exists());
+        assert!(!dir.join(NAME).exists());
+        let before = ranged_bytes.load(Ordering::SeqCst);
+
+        // Second run, same command, nothing held back.
+        stall.store(false, Ordering::SeqCst);
+        let second = go(CancelHandle::new());
+        assert_eq!(second.code, 0, "{}", second.err);
+        let lines: Vec<&str> = second.out.lines().collect();
+        let resuming: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("resuming from "))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(resuming.len(), 1, "{:?}", second.out);
+        let at = resuming[0];
+        assert!(
+            lines[at].ends_with('%') && lines[at].len() > "resuming from %".len(),
+            "{:?}",
+            lines[at]
+        );
+        assert!(
+            lines.get(at + 1).is_some_and(|l| l.contains(" / ")),
+            "the progress line follows: {lines:?}"
+        );
+        assert!(
+            lines.last().is_some_and(|l| l.starts_with("saved ")),
+            "{lines:?}"
+        );
+        assert_eq!(std::fs::read(dir.join(NAME))?, body(TOTAL));
+        assert!(!state.exists() && !dir.join(format!("{NAME}.part")).exists());
+        let resumed_run = ranged_bytes.load(Ordering::SeqCst) - before;
+        assert!(resumed_run < TOTAL, "refetched {resumed_run} of {TOTAL}");
+        drop(server);
+        Ok(())
+    }
+}
