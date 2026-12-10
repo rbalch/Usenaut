@@ -67,4 +67,33 @@ pub enum Error {
     /// The request itself failed (connection, timeout, ...). The message has no URL.
     #[error("easynews request failed: {message}")]
     EasynewsRequest { message: String },
+
+    /// Easynews refused a download (401/403 on either hop): the login, or the link's
+    /// signature, is no longer accepted. Never carries the URL.
+    #[error("easynews refused the download (the login or the link signature was not accepted)")]
+    AuthOrStaleSig,
+
+    /// A second refusal after a fresh search and one retry.
+    #[error(
+        "the Easynews login was rejected or has expired: check secrets.toml or run `usenaut doctor`"
+    )]
+    AuthExpired,
+
+    /// The body's length is not the size the search row promised; the `.part` file stays.
+    #[error(
+        "downloaded {actual} bytes but the search promised {expected}; the partial file was kept"
+    )]
+    SizeMismatch { expected: u64, actual: u64 },
+
+    /// A request this version cannot serve yet.
+    #[error("{what}")]
+    Unsupported { what: String },
+
+    /// A choice number outside the shortlist on show.
+    #[error("there is no choice {number} in this shortlist")]
+    NoSuchChoice { number: usize },
+
+    /// A refused download's row was missing from the fresh search.
+    #[error("the release is no longer listed on Easynews")]
+    ReleaseGone,
 }

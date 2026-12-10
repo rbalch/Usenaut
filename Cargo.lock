@@ -3167,6 +3167,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ratatui",
+ "serde_json",
  "tempfile",
  "tokio",
  "usenaut-core",

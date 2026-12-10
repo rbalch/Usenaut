@@ -1,0 +1,490 @@
+//! `usenaut get`: search, rank, show a numbered shortlist, ask, download.
+//!
+//! This only prints and reads: the choice model, the download and the naming live in
+//! `usenaut-core`. Nothing downloads without a `--pick`, a typed choice, or a `--yes` that
+//! the user's `on_clear_winner = "auto"` preference honours.
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::Args as ClapArgs;
+use tokio::sync::mpsc::unbounded_channel;
+use usenaut_core::config::{Config, OnClearWinner};
+use usenaut_core::download::{ProgressEvent, ProgressSink};
+use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
+use usenaut_core::paths::{self, EnvLookup};
+use usenaut_core::prefs::VideoPrefs;
+use usenaut_core::secrets::Secrets;
+
+use super::search::{format_row, printable};
+
+const REFUSAL: &str = "refusing to choose without a terminal: pass --pick N";
+/// The progress line is redrawn at most this often (the last event always draws).
+const REDRAW: Duration = Duration::from_millis(100);
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    /// What to get, for example `dune part two`.
+    #[arg(required = true, num_args = 1..)]
+    text: Vec<String>,
+    /// Download this row of the shortlist without asking.
+    #[arg(long, value_name = "N")]
+    pick: Option<usize>,
+    /// Download #1 without asking, when `on_clear_winner = "auto"` and it is a clear winner.
+    #[arg(long)]
+    yes: bool,
+}
+
+/// Settings `drive` reads: what the user's config says, and how to draw progress.
+struct Ctx {
+    on_clear_winner: OnClearWinner,
+    live: bool,
+}
+
+/// Which of the standard streams are terminals. Named, so the two cannot be swapped.
+#[derive(Debug, Clone, Copy)]
+pub struct Terminals {
+    /// Input is a terminal: a prompt can be answered.
+    pub input: bool,
+    /// Output is a terminal: the progress line can be redrawn in place.
+    pub output: bool,
+}
+
+/// What ends the command early: the exit code, and the line for stderr.
+struct Stop {
+    code: i32,
+    line: String,
+}
+
+impl Stop {
+    /// An error from the app or the setup: `usenaut: <message>`, exit 1.
+    fn failed(message: impl std::fmt::Display) -> Self {
+        Stop {
+            code: 1,
+            line: format!("usenaut: {message}"),
+        }
+    }
+
+    /// A usage error: exit 2.
+    fn usage(line: impl Into<String>) -> Self {
+        Stop {
+            code: 2,
+            line: line.into(),
+        }
+    }
+}
+
+pub fn run(
+    args: &Args,
+    env: EnvLookup<'_>,
+    input: &mut dyn BufRead,
+    terminals: Terminals,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match execute(args, env, input, terminals, out, err) {
+        Ok(()) => 0,
+        Err(stop) => {
+            // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
+            let _ = writeln!(err, "{}", stop.line);
+            stop.code
+        }
+    }
+}
+
+fn execute(
+    args: &Args,
+    env: EnvLookup<'_>,
+    input: &mut dyn BufRead,
+    terminals: Terminals,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    let dir = paths::config_dir(env).map_err(Stop::failed)?;
+    let config = Config::load(&dir).map_err(Stop::failed)?;
+    let prefs = VideoPrefs::load(&dir).map_err(Stop::failed)?;
+    let secrets = Secrets::load(&dir, env).map_err(Stop::failed)?;
+    // HOME matters only where the directory this command uses starts with `~`. (Movies
+    // only, for now; the TV directory joins when `get` serves TV.)
+    let needs_home = config.downloads.movies.starts_with('~');
+    let home = match env("HOME").filter(|h| !h.is_empty()) {
+        Some(h) => PathBuf::from(h),
+        None if needs_home => {
+            return Err(Stop::failed(
+                "cannot find your home directory: HOME is not set",
+            ));
+        }
+        None => PathBuf::new(),
+    };
+    let on_clear_winner = config.behaviour.on_clear_winner;
+    let deps = Deps::production(&config, &secrets.easynews, home).map_err(Stop::failed)?;
+    let app = Usenaut::new(config, secrets, prefs, deps);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
+    let ctx = Ctx {
+        on_clear_winner,
+        // The in-place progress line is for a person watching a terminal.
+        live: terminals.output,
+    };
+    runtime.block_on(drive(&app, args, &ctx, input, terminals.input, out, err))
+}
+
+async fn drive(
+    app: &Usenaut,
+    args: &Args,
+    ctx: &Ctx,
+    input: &mut dyn BufRead,
+    input_is_tty: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    let text = args.text.join(" ");
+    // `--pick` is the explicit choice: it wins over `--yes`.
+    let auth = if args.yes && args.pick.is_none() {
+        Authorisation::PreAuthorised
+    } else {
+        Authorisation::Asked
+    };
+    let mut session = with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink))
+        .await
+        .map_err(Stop::failed)?;
+
+    if session.state != State::Choosing {
+        // Fetched at once, or nothing to choose from.
+        write_banners(&session, out);
+        return finish(&session, out);
+    }
+    if args.yes && args.pick.is_none() {
+        let why = match ctx.on_clear_winner {
+            OnClearWinner::Ask => "on_clear_winner is \"ask\"",
+            OnClearWinner::Auto => "there is no clear winner",
+        };
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "usenaut: --yes ignored: {why}");
+    }
+    write_banners(&session, out);
+    write_shortlist(&session, out);
+
+    if let Some(n) = args.pick {
+        let shown = session.shortlist.len();
+        if !(1..=shown).contains(&n) {
+            return Err(Stop::usage(format!(
+                "usenaut: --pick must be between 1 and {shown}"
+            )));
+        }
+        pick(app, &mut session, n - 1, ctx.live, out).await?;
+        return finish(&session, out);
+    }
+    if !input_is_tty {
+        return Err(Stop::usage(REFUSAL));
+    }
+    prompt_loop(app, &mut session, input, ctx.live, out, err).await?;
+    finish(&session, out)
+}
+
+/// Ask until the user picks, skips or the input ends (which skips).
+async fn prompt_loop(
+    app: &Usenaut,
+    session: &mut Session,
+    input: &mut dyn BufRead,
+    live: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    while session.state == State::Choosing {
+        let shown = session.shortlist.len();
+        let enter = session
+            .preselected
+            .map_or(String::new(), |i| format!(" (Enter = {})", i + 1));
+        let _ = write!(
+            out,
+            "Pick 1-{shown}{enter}, x N to explain, m for more, s to skip: "
+        );
+        let _ = out.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+        let answer = line.trim();
+        let valid = |n: usize| (1..=shown).contains(&n);
+
+        let action = if read == 0 || answer == "s" {
+            Action::Skip
+        } else if answer.is_empty() {
+            match session.preselected {
+                Some(i) => Action::Pick(i),
+                None => continue,
+            }
+        } else if answer == "m" {
+            Action::More
+        } else if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
+            && valid(n)
+        {
+            Action::Explain(n - 1)
+        } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
+            Action::Pick(n - 1)
+        } else {
+            let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
+            continue;
+        };
+
+        match action {
+            Action::Pick(i) => pick(app, session, i, live, out).await?,
+            Action::More => {
+                let before = session
+                    .shortlist
+                    .first()
+                    .map(|s| s.candidate.row.hash.clone());
+                act(app, session, Action::More).await?;
+                if session
+                    .shortlist
+                    .first()
+                    .map(|s| s.candidate.row.hash.clone())
+                    == before
+                {
+                    let _ = writeln!(out, "no more candidates");
+                } else {
+                    write_shortlist(session, out);
+                }
+            }
+            Action::Explain(i) => {
+                act(app, session, Action::Explain(i)).await?;
+                for line in session.explanation.iter().flatten() {
+                    let _ = writeln!(out, "  {}", printable(line));
+                }
+            }
+            Action::Skip => act(app, session, Action::Skip).await?,
+        }
+    }
+    Ok(())
+}
+
+/// An action with no progress to show.
+async fn act(app: &Usenaut, session: &mut Session, action: Action) -> Result<(), Stop> {
+    app.act(session, action, Arc::new(|_| {}))
+        .await
+        .map_err(Stop::failed)
+}
+
+/// Download row `index`, drawing the progress line.
+async fn pick(
+    app: &Usenaut,
+    session: &mut Session,
+    index: usize,
+    live: bool,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
+    with_progress(out, live, |sink| {
+        app.act(session, Action::Pick(index), sink)
+    })
+    .await
+    .map_err(Stop::failed)
+}
+
+/// Report where the session ended. A fetch that failed already came back as an error; a
+/// `Failed` state here means there was nothing to choose from.
+fn finish(session: &Session, out: &mut dyn Write) -> Result<(), Stop> {
+    match &session.state {
+        State::Done(path) => {
+            let bytes = std::fs::metadata(path)
+                .map_err(|e| Stop::failed(format!("cannot read {}: {e}", path.display())))?
+                .len();
+            let _ = writeln!(out, "saved {} ({bytes} bytes)", path.display());
+            Ok(())
+        }
+        State::Skipped => {
+            let _ = writeln!(out, "skipped");
+            Ok(())
+        }
+        State::Failed(reason) => Err(Stop::failed(reason)),
+        State::Choosing => Ok(()),
+    }
+}
+
+fn write_banners(session: &Session, out: &mut dyn Write) {
+    for banner in &session.banners {
+        let _ = writeln!(out, "{}", printable(banner));
+    }
+}
+
+/// The page on show as `search` prints its rows, with `▶` on the preselected one.
+fn write_shortlist(session: &Session, out: &mut dyn Write) {
+    for (i, scored) in session.shortlist.iter().enumerate() {
+        let mark = if session.preselected == Some(i) {
+            '▶'
+        } else {
+            ' '
+        };
+        let lead = format!("{:>3} {mark} {:>4}", i + 1, scored.score);
+        let _ = writeln!(
+            out,
+            "{}",
+            format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
+        );
+    }
+}
+
+/// Run `work` with a progress sink. When `live`, one line is redrawn in place on `out` as
+/// events arrive; otherwise only the final state is printed, as one plain line.
+async fn with_progress<T, F>(
+    out: &mut dyn Write,
+    live: bool,
+    work: impl FnOnce(ProgressSink) -> F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let (tx, mut rx) = unbounded_channel::<ProgressEvent>();
+    // The only sender lives in the sink, which `work` owns: when it finishes the channel
+    // closes and the drawing loop ends.
+    let sink: ProgressSink = Arc::new(move |event| {
+        // Ignored on purpose: the receiver only goes away once the work is over.
+        let _ = tx.send(event);
+    });
+    let drawing = async {
+        let mut drawn = false;
+        let mut last_drawn: Option<Instant> = None;
+        let mut latest: Option<ProgressEvent> = None;
+        while let Some(event) = rx.recv().await {
+            latest = Some(event);
+            if live && redraw_due(last_drawn.map(|t| t.elapsed()), &event) {
+                let _ = write!(out, "\r{}\x1b[K", progress_line(&event));
+                let _ = out.flush();
+                drawn = true;
+                last_drawn = Some(Instant::now());
+            }
+        }
+        if drawn {
+            let _ = writeln!(out);
+        } else if let (false, Some(event)) = (live, latest) {
+            let _ = writeln!(out, "{}", progress_line(&event));
+        }
+    };
+    let (result, ()) = tokio::join!(work(sink), drawing);
+    result
+}
+
+/// Is `event` drawn? The first one, any that comes `REDRAW` after the last drawn, and the
+/// final one.
+fn redraw_due(since_last_drawn: Option<Duration>, event: &ProgressEvent) -> bool {
+    since_last_drawn.is_none_or(|t| t >= REDRAW) || event.bytes_done >= event.total
+}
+
+/// `12.3 MiB / 23.6 MiB (52%)  4.1 MiB/s`.
+fn progress_line(event: &ProgressEvent) -> String {
+    let percent = event
+        .bytes_done
+        .saturating_mul(100)
+        .checked_div(event.total)
+        .unwrap_or(100);
+    format!(
+        "{} / {} ({percent}%)  {}/s",
+        human(event.bytes_done as f64),
+        human(event.total as f64),
+        human(event.bytes_per_sec)
+    )
+}
+
+fn human(bytes: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(done: u64, total: u64) -> ProgressEvent {
+        ProgressEvent {
+            bytes_done: done,
+            total,
+            bytes_per_sec: 2048.0,
+        }
+    }
+
+    #[test]
+    fn human_sizes_pick_the_largest_unit_under_1024() {
+        assert_eq!(human(0.0), "0 B");
+        assert_eq!(human(1023.0), "1023 B");
+        assert_eq!(human(1024.0), "1.0 KiB");
+        assert_eq!(human(1536.0), "1.5 KiB");
+        assert_eq!(human(3.0 * 1024.0 * 1024.0), "3.0 MiB");
+        assert_eq!(human(5.0 * 1024.0 * 1024.0 * 1024.0), "5.0 GiB");
+        // TiB is the last unit: bigger numbers stay in it.
+        assert_eq!(
+            human(5000.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+            "5000.0 TiB"
+        );
+    }
+
+    #[test]
+    fn the_progress_line_shows_done_total_percent_and_rate() {
+        assert_eq!(
+            progress_line(&event(1024, 4096)),
+            "1.0 KiB / 4.0 KiB (25%)  2.0 KiB/s"
+        );
+        assert!(progress_line(&event(0, 0)).contains("(100%)"));
+        assert!(progress_line(&event(7, 7)).contains("(100%)"));
+    }
+
+    #[test]
+    fn redraws_are_throttled_but_the_first_and_last_always_draw() {
+        let mid = event(10, 100);
+        assert!(redraw_due(None, &mid));
+        assert!(!redraw_due(Some(Duration::from_millis(99)), &mid));
+        assert!(redraw_due(Some(REDRAW), &mid));
+        assert!(redraw_due(Some(Duration::ZERO), &event(100, 100)));
+        assert!(!redraw_due(Some(Duration::ZERO), &event(99, 100)));
+    }
+
+    /// What `with_progress` writes when the work reports `events`.
+    fn drawn(live: bool, events: Vec<ProgressEvent>) -> Result<String, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut out = Vec::new();
+        runtime.block_on(with_progress(&mut out, live, |sink| async move {
+            for e in events {
+                sink(e);
+            }
+        }));
+        Ok(String::from_utf8(out)?)
+    }
+
+    #[test]
+    fn a_live_line_is_redrawn_in_place_and_ended_with_a_newline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text = drawn(true, vec![event(0, 100), event(100, 100)])?;
+        assert_eq!(
+            text,
+            format!(
+                "\r{}\x1b[K\r{}\x1b[K\n",
+                progress_line(&event(0, 100)),
+                progress_line(&event(100, 100))
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_terminal_only_the_final_state_is_one_plain_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text = drawn(false, vec![event(0, 100), event(50, 100), event(100, 100)])?;
+        assert_eq!(text, format!("{}\n", progress_line(&event(100, 100))));
+        assert_eq!(drawn(false, Vec::new())?, "");
+        assert_eq!(drawn(true, Vec::new())?, "");
+        Ok(())
+    }
+}

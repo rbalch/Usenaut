@@ -168,7 +168,7 @@ pub(super) fn printable(text: &str) -> String {
 
 /// One result row after `lead`: the rank, and the score when ranked. `resolution` is the
 /// merged candidate's (name tag, else width) when ranked; raw rows show the name's tag.
-fn format_row(lead: &str, row: &Row, resolution: Option<u16>) -> String {
+pub(super) fn format_row(lead: &str, row: &Row, resolution: Option<u16>) -> String {
     let gib = row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0);
     let res = match (row.xres, row.yres) {
         (Some(x), Some(y)) => format!("{x}×{y}"),
