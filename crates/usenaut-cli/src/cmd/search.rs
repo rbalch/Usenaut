@@ -2,16 +2,21 @@
 //! `--raw`, and always for audio, the rows are printed as found.
 
 use std::io::Write;
+use std::sync::Arc;
 
 use clap::{Args as ClapArgs, ValueEnum};
 use usenaut_core::config::Config;
 use usenaut_core::easynews::{FileType, HttpsSearch, Row, SearchQuery, search_all};
+use usenaut_core::get::advised;
+use usenaut_core::llm::{self, Advice, LlmClient, Tripping};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::rank::{Ranking, Scored, rank};
 use usenaut_core::release::{ParsedName, parse};
-use usenaut_core::request::parse_request;
+use usenaut_core::request::{parse_request_llm, search_text};
 use usenaut_core::secrets::Secrets;
+
+use super::llm as ask_llm;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Kind {
@@ -39,10 +44,13 @@ pub struct Args {
     /// Print the raw, unranked rows (audio searches are always raw).
     #[arg(long)]
     raw: bool,
+    /// Do not ask the LLM: parse the request and rank by the rules alone.
+    #[arg(long)]
+    no_llm: bool,
 }
 
 pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    match execute(args, env, out) {
+    match execute(args, env, out, err) {
         Ok(()) => 0,
         Err(message) => {
             // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
@@ -52,7 +60,12 @@ pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn W
     }
 }
 
-fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), String> {
+fn execute(
+    args: &Args,
+    env: EnvLookup<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), String> {
     let dir = paths::config_dir(env).map_err(|e| e.to_string())?;
     let config = Config::load(&dir).map_err(|e| e.to_string())?;
     let raw = args.raw || matches!(args.kind, Kind::Audio);
@@ -69,17 +82,41 @@ fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), S
         Kind::Video => FileType::Video,
         Kind::Audio => FileType::Audio,
     };
-    let query = SearchQuery::new(args.text.join(" "), file_type);
+    let text = args.text.join(" ");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the async runtime: {e}"))?;
+    // `--raw` (and audio) searches the text as typed and asks no LLM.
+    let (llm, ask) = ask_llm::client(&config.llm, raw || args.no_llm);
+    let llm: Option<Arc<dyn LlmClient>> =
+        llm.map(|inner| Arc::new(Tripping::new(inner)) as Arc<dyn LlmClient>);
+    let parsed = if raw {
+        None
+    } else {
+        Some(runtime.block_on(ask.during(err, parse_request_llm(&text, llm.as_deref()))))
+    };
+    if args.no_llm
+        && let Some(clause) = parsed.as_ref().and_then(|p| p.ignored_clause.as_ref())
+    {
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
+    let query = SearchQuery::new(
+        parsed
+            .as_ref()
+            .map_or_else(|| text.clone(), |p| search_text(&p.request)),
+        file_type,
+    );
     let page = runtime
         .block_on(search_all(&backend, &query, args.pages.max(1)))
         .map_err(|e| e.to_string())?;
 
     let io_err = |e: std::io::Error| format!("cannot write output: {e}");
     if page.rows.is_empty() {
+        if let Some(parsed) = &parsed {
+            write_banners(&llm::banners(parsed, None), out).map_err(io_err)?;
+        }
         writeln!(out, "no results").map_err(io_err)?;
         return Ok(());
     }
@@ -97,10 +134,30 @@ fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), S
         .map_err(io_err);
     };
 
-    // The search text goes to Easynews unchanged; the parsed request only filters and scores.
-    let request = parse_request(&query.text);
-    let ranking = rank(&page.rows, &request, &prefs, &config.behaviour);
-    print_ranking(args, &ranking, (page.page, page.num_pages), out).map_err(io_err)
+    // What Easynews was sent is the title words; the parsed request filters and scores.
+    let Some(parsed) = parsed else {
+        return Ok(());
+    };
+    let ranking = rank(&page.rows, &parsed.request, &prefs, &config.behaviour);
+    let (ranking, advice) =
+        runtime.block_on(ask.during(err, advised(llm.as_deref(), ranking, &config.behaviour)));
+    write_banners(&llm::banners(&parsed, advice.as_ref()), out).map_err(io_err)?;
+    print_ranking(
+        args,
+        &ranking,
+        advice.as_ref(),
+        (page.page, page.num_pages),
+        out,
+    )
+    .map_err(io_err)
+}
+
+/// Notices about the LLM, before the rows.
+fn write_banners(lines: &[String], out: &mut dyn Write) -> std::io::Result<()> {
+    for line in lines {
+        writeln!(out, "{}", printable(line))?;
+    }
+    Ok(())
 }
 
 /// The ranked rows best first (`★` on a clear winner), then, as asked, each row's breakdown
@@ -108,6 +165,7 @@ fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), S
 fn print_ranking(
     args: &Args,
     ranking: &Ranking,
+    advice: Option<&Advice>,
     (page, pages): (u32, u32),
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
@@ -126,6 +184,10 @@ fn print_ranking(
             "{}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution,)
         )?;
+        // Model output: shown as data, with control characters replaced.
+        if let Some(reason) = advice.and_then(|a| a.reason_for(i)) {
+            writeln!(out, "      LLM: {}", printable(reason))?;
+        }
         if args.why {
             write_breakdown(scored, out)?;
         }

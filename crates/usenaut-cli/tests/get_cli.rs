@@ -26,6 +26,21 @@ enum Farm {
     Refuses,
 }
 
+/// What a run's `[llm]` is.
+#[derive(Clone)]
+enum Llm {
+    /// Not what the test is about: `--no-llm` is added, so nothing asks one.
+    Off,
+    /// `[llm] base_url` names a port nothing listens on.
+    Closed,
+    /// A canned LLM on the mock server: the answers to a `request` and an `advice` call
+    /// (`None` answers 500).
+    Serves {
+        request: Option<serde_json::Value>,
+        advice: Option<serde_json::Value>,
+    },
+}
+
 struct Outcome {
     code: i32,
     out: String,
@@ -33,6 +48,8 @@ struct Outcome {
     movies: PathBuf,
     /// Requests that reached the first-hop `/dl/` path.
     dl_requests: usize,
+    /// Requests that reached the LLM's `/v1/chat/completions`.
+    llm_requests: usize,
     /// Where the history database lives (it may not exist).
     db: PathBuf,
     _tmp: tempfile::TempDir,
@@ -47,6 +64,7 @@ struct Setup<'a> {
     base_host: &'a str,
     output_is_tty: bool,
     seed: Seed,
+    llm: Llm,
 }
 
 impl Outcome {
@@ -130,6 +148,7 @@ fn go_with_home(
         base_host: "127.0.0.1",
         output_is_tty: false,
         seed: Seed::None,
+        llm: Llm::Off,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -153,6 +172,28 @@ fn run_setup(
             .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
             .mount(&server)
             .await;
+        if let Llm::Serves { request, advice } = setup.llm.clone() {
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(move |r: &Request| {
+                    let sent: serde_json::Value =
+                        serde_json::from_slice(&r.body).unwrap_or_default();
+                    let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
+                        Some("request") => request.clone(),
+                        Some("advice") => advice.clone(),
+                        _ => None,
+                    };
+                    match canned {
+                        Some(content) => ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": content.to_string()}}]}),
+                        ),
+                        None => ResponseTemplate::new(500),
+                    }
+                })
+                .mount(&server)
+                .await;
+        }
         // First hop: needs Basic auth, answers 302 to the "farm" path.
         Mock::given(method("GET"))
             .and(path_regex("^/dl/"))
@@ -192,13 +233,20 @@ fn run_setup(
             .await;
     });
 
+    let llm_url = match &setup.llm {
+        Llm::Serves { .. } => format!("{uri}/v1"),
+        Llm::Off | Llm::Closed => {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+            format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port())
+        }
+    };
     let cfg = tempfile::tempdir()?;
     let movies = cfg.path().join("movies");
     std::fs::create_dir_all(cfg.path().join("usenaut"))?;
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n[downloads]\n{}{extra_config}",
+            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n[downloads]\n{}{extra_config}",
             uri.replace("127.0.0.1", setup.base_host),
             // An `extra_config` that sets `movies` itself replaces the temp directory.
             if extra_config.starts_with("movies") {
@@ -220,7 +268,10 @@ fn run_setup(
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
         _ => None,
     };
-    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    if matches!(setup.llm, Llm::Off) {
+        args.push("--no-llm".to_owned());
+    }
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut input = Cursor::new(input.as_bytes().to_vec());
     let code = usenaut_cli::run_with_terminals(
@@ -232,11 +283,14 @@ fn run_setup(
         &mut out,
         &mut err,
     );
-    let dl_requests = rt
-        .block_on(server.received_requests())
-        .unwrap_or_default()
+    let received = rt.block_on(server.received_requests()).unwrap_or_default();
+    let dl_requests = received
         .iter()
         .filter(|r| r.url.path().starts_with("/dl/"))
+        .count();
+    let llm_requests = received
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
         .count();
     drop(server);
     drop(rt);
@@ -246,6 +300,7 @@ fn run_setup(
         err: String::from_utf8(err)?,
         movies,
         dl_requests,
+        llm_requests,
         db,
         _tmp: cfg,
     })
@@ -390,7 +445,9 @@ fn run_delegates_with_empty_non_terminal_input() -> TestResult {
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
         _ => None,
     };
-    let args: Vec<String> = ["get", "dune part two"].map(str::to_owned).to_vec();
+    let args: Vec<String> = ["get", "dune part two", "--no-llm"]
+        .map(str::to_owned)
+        .to_vec();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = usenaut_cli::run(&args, &env, &mut out, &mut err);
     let err = String::from_utf8(err)?;
@@ -759,6 +816,7 @@ fn a_download_url_off_the_configured_host_is_refused_without_a_request() -> Test
         base_host: "localhost",
         output_is_tty: false,
         seed: Seed::None,
+        llm: Llm::Off,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 1, "{}{}", o.out, o.err);
@@ -786,6 +844,7 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
         base_host: "127.0.0.1",
         output_is_tty: true,
         seed: Seed::None,
+        llm: Llm::Off,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -984,7 +1043,7 @@ mod interrupt {
                 "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
                 _ => None,
             };
-            let args: Vec<String> = ["get", "dune part two", "--pick", "1"]
+            let args: Vec<String> = ["get", "dune part two", "--pick", "1", "--no-llm"]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
@@ -1161,6 +1220,7 @@ fn seeded(
         base_host: "127.0.0.1",
         output_is_tty: false,
         seed,
+        llm: Llm::Off,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1441,5 +1501,213 @@ fn a_usable_history_prints_no_warning() -> TestResult {
         o.db.is_file(),
         "opening creates the data directory and the file"
     );
+    Ok(())
+}
+
+// ---- G-07: the LLM as an adviser ----
+
+fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, Box<dyn Error>> {
+    let setup = Setup {
+        extra: "",
+        farm: Farm::Serves,
+        home: Some("/nonexistent-home"),
+        base_host: "127.0.0.1",
+        output_is_tty: false,
+        seed: Seed::None,
+        llm,
+    };
+    run_setup(&setup, args, input, tty)
+}
+
+const ASKING: &str = "asking the LLM…";
+
+/// Under `--scale 1000` ildragonero2 (37) is `c1` and Kebab (31) is `c2`: the one near-tie.
+fn kebab_first() -> serde_json::Value {
+    serde_json::json!({"picks": [
+        {"id": "c2", "reason": "B reason"},
+        {"id": "c1", "reason": "A reason\u{1b}[2J"}
+    ]})
+}
+
+fn saved_bytes(o: &Outcome) -> Result<u64, Box<dyn Error>> {
+    let line = o.saved_line().ok_or("no saved line")?;
+    let (_, tail) = line.rsplit_once(" (").ok_or("no size")?;
+    Ok(tail.strip_suffix(" bytes)").ok_or("tail")?.parse()?)
+}
+
+#[test]
+fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() -> TestResult {
+    let o = llm_run(
+        Llm::Closed,
+        &["get", "dune part two but not 4k", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        o.out.lines().next(),
+        Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")"),
+        "{}",
+        o.out
+    );
+    assert_eq!(
+        o.err.lines().filter(|l| *l == ASKING).count(),
+        1,
+        "a down LLM costs one call: {}",
+        o.err
+    );
+    assert!(!o.out.contains(ASKING));
+    assert!(
+        !o.out.contains("LLM:"),
+        "no reason without advice: {}",
+        o.out
+    );
+    assert_eq!(o.out.matches("LLM offline").count(), 1);
+    assert!(o.saved_line().is_some(), "{}", o.out);
+    assert_eq!(o.files().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_first() -> TestResult
+{
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(kebab_first()),
+    };
+    let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.llm_requests, 1);
+    assert!(o.err.contains(ASKING), "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
+    let kebab = at("MAX.WEB-DL").ok_or("no Kebab row")?;
+    let ild = at("ildragonero2").ok_or("no ildragonero2 row")?;
+    let avi = at("Dune - Part two").ok_or("no avi row")?;
+    assert!(kebab < ild && ild < avi, "the advised order: {lines:?}");
+    assert_eq!(lines[kebab + 1], "      LLM: B reason");
+    assert_eq!(
+        lines[ild + 1],
+        "      LLM: A reason?[2J",
+        "model output goes through printable"
+    );
+    assert!(!lines[avi + 1].contains("LLM:"), "{lines:?}");
+    assert!(!o.out.contains('\u{1b}'), "{:?}", o.out);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_start().starts_with("1 "))
+    );
+    // `--pick 1` is the advised #1: Kebab, not the rule order's ildragonero2.
+    assert_eq!(saved_bytes(&o)?, 24_700_140);
+    Ok(())
+}
+
+#[test]
+fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResult {
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(kebab_first()),
+    };
+    let o = llm_run(
+        llm,
+        &["get", "dune part two", "--no-llm", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.llm_requests, 0);
+    assert!(!o.out.contains("LLM"), "{}", o.out);
+    assert!(
+        !o.err.contains("LLM") && !o.err.contains(ASKING),
+        "{}",
+        o.err
+    );
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("ildragonero2"))
+    );
+    // The rule order: ildragonero2 first.
+    assert_eq!(saved_bytes(&o)?, 3_197_457);
+    Ok(())
+}
+
+#[test]
+fn no_llm_still_reports_a_clause_the_rules_left_out_on_stderr() -> TestResult {
+    let o = llm_run(
+        Llm::Closed,
+        &["get", "dune part two but not 4k", "--no-llm", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.err.lines().any(|l| l == "ignored: but not 4k"),
+        "{}",
+        o.err
+    );
+    assert!(!o.out.contains("LLM offline"), "{}", o.out);
+    assert!(!o.err.contains(ASKING));
+    Ok(())
+}
+
+#[test]
+fn r_text_at_the_prompt_refines_and_prints_the_banners_and_shortlist_again() -> TestResult {
+    let o = llm_run(Llm::Off, &["get", "dune part two"], "r no 4k\n1\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.out.matches("Pick 1-").count(), 2, "{}", o.out);
+    let hint = o.out.find("r TEXT narrows").ok_or("no hint")?;
+    assert!(
+        hint < o.out.find("Pick 1-").ok_or("no prompt")?,
+        "{}",
+        o.out
+    );
+    assert_eq!(
+        o.out.matches("r TEXT narrows").count(),
+        1,
+        "the hint is shown once"
+    );
+    assert!(o.out.contains("Pick 1-3"), "{}", o.out);
+    assert!(
+        o.out.contains("Pick 1-2"),
+        "the 2160p row is gone: {}",
+        o.out
+    );
+    assert_eq!(
+        o.out.matches("MAX.WEB-DL").count(),
+        1,
+        "Kebab is listed once, before the refine: {}",
+        o.out
+    );
+    assert_eq!(saved_bytes(&o)?, 3_197_457, "row 1 of the refined list");
+    Ok(())
+}
+
+#[test]
+fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() -> TestResult {
+    let llm = Llm::Serves {
+        request: Some(
+            serde_json::json!({"kind": "Movie", "title": "dune part two",
+            "latest_season": false, "overrides": {"exclude_resolutions": [],
+            "max_resolution": null, "max_size_gb": 20}}),
+        ),
+        advice: Some(kebab_first()),
+    };
+    let o = llm_run(llm, &["get", "dune part two"], "r nothing huge\ns\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    // At a real terminal the user's Enter ends the prompt line; the scripted input does not.
+    let out = o.out.replace("s to skip: ", "s to skip: \n");
+    assert!(
+        out.lines()
+            .any(|l| l == "LLM size limit 20 GB dropped: not in your request"),
+        "{}",
+        o.out
+    );
+    assert_eq!(o.llm_requests, 3, "advice, the Refine parse, advice again");
+    assert_eq!(o.out.matches("      LLM: B reason").count(), 2, "{}", o.out);
+    assert!(o.out.ends_with("skipped\n"), "{}", o.out);
     Ok(())
 }

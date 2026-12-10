@@ -101,6 +101,19 @@ pub enum Error {
     #[error("interrupted")]
     Interrupted { bytes_done: u64, total: u64 },
 
+    /// The LLM did not answer: refused, reset, timed out or answered with an error status.
+    /// The message never carries the URL.
+    #[error("the LLM is unreachable: {message}")]
+    LlmUnreachable { message: String },
+
+    /// The LLM ran out of tokens before it answered: null content or `finish_reason` `length`.
+    #[error("the LLM ran out of tokens before it answered")]
+    LlmTruncated,
+
+    /// The LLM answered, but not with JSON of the shape its schema asked for.
+    #[error("the LLM's answer is not usable: {detail}")]
+    LlmInvalid { detail: String },
+
     /// The history database could not be opened, read or written.
     #[error("{message}")]
     History { message: String },

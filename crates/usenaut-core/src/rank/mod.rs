@@ -6,6 +6,7 @@ mod score;
 
 use crate::config::BehaviourConfig;
 use crate::easynews::Row;
+use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
@@ -75,5 +76,55 @@ pub fn rank(
         candidates: kept,
         dropped,
         clear_winner,
+    }
+}
+
+/// #1 and the candidates after it whose gap to #1 is less than `margin`, at most
+/// `max_choices` of them; empty when #1 is a clear winner.
+pub fn near_ties(ranking: &Ranking, margin: f64, max_choices: usize) -> Vec<Scored> {
+    let [first, second, ..] = ranking.candidates.as_slice() else {
+        return Vec::new();
+    };
+    let gap = |s: &Scored| f64::from(first.score - s.score);
+    // A gap exactly equal to the margin is a clear winner, as in `rank`.
+    if gap(second) >= margin {
+        return Vec::new();
+    }
+    ranking
+        .candidates
+        .iter()
+        .take_while(|s| gap(s) < margin)
+        .take(max_choices)
+        .cloned()
+        .collect()
+}
+
+/// The advised candidates first, in `advice.order`, then the rest in rule order; `ranking`
+/// unchanged when `advice.source` is `RulesOnly`. Scores are not changed.
+pub fn apply_advice(ranking: Ranking, advice: &Advice) -> Ranking {
+    if advice.source != AdviceSource::Llm {
+        return ranking;
+    }
+    // The advised rows are the leading rows of the ranking: `order` indexes into them.
+    let mut taken = vec![false; ranking.candidates.len()];
+    let mut advised = Vec::new();
+    for &i in &advice.order {
+        if let Some(flag) = taken.get_mut(i)
+            && !*flag
+        {
+            *flag = true;
+            advised.push(ranking.candidates[i].clone());
+        }
+    }
+    let rest = ranking
+        .candidates
+        .iter()
+        .zip(&taken)
+        .filter(|(_, taken)| !**taken)
+        .map(|(s, _)| s.clone());
+    let candidates = advised.into_iter().chain(rest).collect();
+    Ranking {
+        candidates,
+        ..ranking
     }
 }

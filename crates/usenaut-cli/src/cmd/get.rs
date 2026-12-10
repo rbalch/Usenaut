@@ -21,6 +21,7 @@ use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::Secrets;
 
+use super::llm::{self, Ask};
 use super::search::{format_row, printable};
 
 const REFUSAL: &str = "refusing to choose without a terminal: pass --pick N";
@@ -48,12 +49,17 @@ pub struct Args {
     /// Fetch again something history says was already downloaded.
     #[arg(long)]
     redownload: bool,
+    /// Do not ask the LLM: parse the request and rank by the rules alone.
+    #[arg(long)]
+    no_llm: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
 struct Ctx {
     on_clear_winner: OnClearWinner,
     live: bool,
+    /// Shows `asking the LLM…` while the LLM is asked.
+    ask: Ask,
     /// Has the "history unavailable" line been printed? It is, at most once per run.
     history_noted: Cell<bool>,
 }
@@ -184,6 +190,7 @@ fn execute(
         None => PathBuf::new(),
     };
     let on_clear_winner = config.behaviour.on_clear_winner;
+    let (llm, ask) = llm::client(&config.llm, args.no_llm);
     let deps = Deps::production(
         &config,
         &secrets.easynews,
@@ -192,6 +199,7 @@ fn execute(
             bytes_per_sec,
             cancel: cancel.clone(),
         },
+        llm,
     )
     .map_err(Stop::failed)?;
     let app = Usenaut::new(config, secrets, prefs, deps);
@@ -199,6 +207,7 @@ fn execute(
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
         live: terminals.output,
+        ask,
         history_noted: Cell::new(false),
     };
     // History is a convenience: without it `get` carries on, saying so once.
@@ -233,10 +242,21 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let mut session = with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink))
-        .await
-        .map_err(Stop::from_error)?;
+    let started = ctx
+        .ask
+        .during(
+            err,
+            with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink)),
+        )
+        .await;
+    let mut session = started.map_err(Stop::from_error)?;
     ctx.note_session(&session, err);
+    if args.no_llm
+        && let Some(clause) = &session.ignored_clause
+    {
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
 
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
@@ -339,6 +359,16 @@ async fn confirmed_again(
     }
 }
 
+/// What `r` at the prompt offers; shown once, before the first prompt.
+const REFINE_HINT: &str = "(r TEXT narrows the list, for example: r no 4k, r under 10gb)";
+
+/// The words after `r`, when the answer is `r` followed by some.
+fn refine_text(answer: &str) -> Option<&str> {
+    let rest = answer.strip_prefix('r')?;
+    let text = rest.strip_prefix(char::is_whitespace)?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Ask until the user picks, skips or the input ends (which skips).
 async fn prompt_loop(
     app: &Usenaut,
@@ -348,8 +378,12 @@ async fn prompt_loop(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let mut hinted = false;
     while session.state == State::Choosing {
         let shown = session.shortlist.len();
+        if !std::mem::replace(&mut hinted, true) {
+            let _ = writeln!(out, "{REFINE_HINT}");
+        }
         let enter = session
             .preselected
             .map_or(String::new(), |i| format!(" (Enter = {})", i + 1));
@@ -374,6 +408,8 @@ async fn prompt_loop(
             }
         } else if answer == "m" {
             Action::More
+        } else if let Some(text) = refine_text(answer) {
+            Action::Refine(text.to_owned())
         } else if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
             && valid(n)
         {
@@ -413,6 +449,15 @@ async fn prompt_loop(
             }
             Action::Skip => act(app, session, Action::Skip).await?,
             Action::ConfirmRedownload => act(app, session, Action::ConfirmRedownload).await?,
+            Action::Refine(text) => {
+                ctx.ask
+                    .during(err, act(app, session, Action::Refine(text)))
+                    .await?;
+                if session.state == State::Choosing {
+                    write_banners(session, out);
+                    write_shortlist(session, out);
+                }
+            }
         }
         ctx.note_session(session, err);
     }
@@ -482,6 +527,10 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
             "{}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
         );
+        // Model output: shown as data, with control characters replaced.
+        if let Some(reason) = session.reason(i) {
+            let _ = writeln!(out, "      LLM: {}", printable(reason));
+        }
     }
 }
 
