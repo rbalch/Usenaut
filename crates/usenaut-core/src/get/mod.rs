@@ -10,13 +10,10 @@ mod choice;
 mod naming;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::config::Config;
-use crate::download::{
-    CancelHandle, FetchRequest, ProgressEvent, ProgressSink, SegmentOptions, SegmentedTransport,
-    Transport,
-};
+use crate::download::{FetchRequest, ProgressEvent, ProgressSink, SingleStream, Transport};
 use crate::easynews::{
     Clock, FileType, HttpsSearch, SearchBackend, SearchPage, SearchQuery, SystemClock,
     download_url, search_all,
@@ -43,42 +40,21 @@ pub struct Deps {
     pub home: PathBuf,
 }
 
-/// What one run may change about how downloads happen.
-#[derive(Clone, Default)]
-pub struct DownloadOverrides {
-    /// Replaces `downloads.bandwidth_limit` when set.
-    pub bytes_per_sec: Option<u64>,
-    pub cancel: CancelHandle,
-}
-
 impl Deps {
     /// The real thing: HTTPS search and download against `config.easynews.base_url`.
     pub fn production(
         config: &Config,
         credentials: &EasynewsCredentials,
         home: PathBuf,
-        overrides: DownloadOverrides,
     ) -> Result<Deps> {
         let clock = Arc::new(SystemClock::new());
-        let options = SegmentOptions {
-            segments: config.downloads.segments,
-            bytes_per_sec: match overrides.bytes_per_sec {
-                Some(rate) => Some(rate),
-                None => config.downloads.bandwidth_limit_bytes_per_sec()?,
-            },
-            cancel: overrides.cancel,
-        };
         Ok(Deps {
             search: Arc::new(HttpsSearch::with_clock(
                 &config.easynews.base_url,
                 credentials,
                 clock.clone(),
             )?),
-            transport: Arc::new(SegmentedTransport::for_base_url(
-                &config.easynews.base_url,
-                options,
-                clock.clone(),
-            )?),
+            transport: Arc::new(SingleStream::for_base_url(&config.easynews.base_url)?),
             clock,
             home,
         })
@@ -279,7 +255,6 @@ impl Usenaut {
             expected_size: row.raw_size,
             dest_dir: target.dir.clone(),
             file_name: target.file.clone(),
-            hash: row.hash.clone(),
         };
 
         match self
@@ -309,26 +284,14 @@ impl Usenaut {
 
     /// `inner` with the rate recomputed from the injected clock: bytes done over the time
     /// since the fetch began.
-    ///
-    /// A first event part way in means the fetch resumed with that much already on disk,
-    /// which was not fetched in this time and is left out of the rate.
     fn timed(&self, inner: ProgressSink) -> ProgressSink {
         let clock = self.deps.clock.clone();
         let began = clock.now();
-        let already_on_disk = OnceLock::new();
         Arc::new(move |event: ProgressEvent| {
             let secs = clock.now().saturating_sub(began).as_secs_f64();
-            let resumed = *already_on_disk.get_or_init(|| {
-                if event.bytes_done < event.total {
-                    event.bytes_done
-                } else {
-                    0
-                }
-            });
-            let fetched = event.bytes_done.saturating_sub(resumed);
             inner(ProgressEvent {
                 bytes_per_sec: if secs > 0.0 {
-                    fetched as f64 / secs
+                    event.bytes_done as f64 / secs
                 } else {
                     0.0
                 },

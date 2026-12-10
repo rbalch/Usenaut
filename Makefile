@@ -105,9 +105,15 @@ tasks: ## Task status derived from PR state (make tasks PLAN=tasks/<slug>; every
 BASE ?= origin/develop
 # Mutants and old test commits can allocate without bound. Run them in a systemd scope capped
 # at MEMCAP, so a runaway is killed inside it, not the desktop session (the OOM kills of
-# 2026-12-10). Without a user systemd it warns and runs uncapped.
+# 2026-12-10). OOMPolicy=continue kills only the runaway process (exit 137), not the whole
+# scope, so the other mutants carry on. Without a user systemd it warns and runs uncapped.
 MEMCAP ?= 12G
-MEMCAP_RUN = $(shell systemd-run --user --scope -q true >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=$(MEMCAP) -p MemorySwapMax=0 --)
+# Mutants checked at once; each builds in its own copy of the tree, all under the one MEMCAP.
+# MUTANTS_ARGS goes to cargo-mutants as written: -F is an unanchored regex over the mutant name
+# and file path (`-F prompt_loop`; a method by its bare name, `-F timed`), so it may select
+# extra mutants but never drops a function's own; a literal $ must be written $$.
+JOBS ?= 4
+MEMCAP_RUN = $(shell systemd-run --user --scope -q true >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=$(MEMCAP) -p MemorySwapMax=0 -p OOMPolicy=continue --)
 
 mutants: export MUTANTS_BASE = $(BASE)
 mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
@@ -120,7 +126,7 @@ mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 		printf 'mutants: nothing to mutate (no Rust change since %s)\n' "$$MUTANTS_BASE"; \
 	else \
 		$(if $(MEMCAP_RUN),,echo 'mutants: no user systemd; running without a memory cap' >&2;) \
-		$(MEMCAP_RUN) cargo mutants --workspace --in-diff build/mutants.diff --output build/; rc=$$?; \
+		$(MEMCAP_RUN) cargo mutants --workspace --jobs $(JOBS) --in-diff build/mutants.diff --output build/ $(MUTANTS_ARGS); rc=$$?; \
 		if [ $$rc -ne 0 ]; then echo "mutants: cargo-mutants exited $$rc (2 missed, 3 timeout, 4 baseline failed)" >&2; fi; \
 		exit $$rc; \
 	fi

@@ -1,7 +1,7 @@
 //! An offline stand-in for the Easynews search endpoint, for the Try it steps.
 //!
 //! ```text
-//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R]
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N]
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
@@ -17,22 +17,14 @@
 //! responses and in what the farm serves, so a download fits in memory and on disk; scaled
 //! sizes fall outside the size bands, so the ranking can differ from the unscaled one.
 //!
-//! `--rate R` (such as `4MB/s`) paces the farm: each response is held back until its bytes
-//! would have gone out at `R`, with the rate shared across every response in flight, and
-//! prints `served <n> bytes <from>-<to>` to stderr as it is built. Throttling is per request,
-//! so a download made of many small `Range` requests lands chunk by chunk.
-//!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use usenaut_core::config::parse_rate;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -166,42 +158,6 @@ impl Respond for FirstHop {
 /// first hop's credentials) answers 401. Serves the row's bytes, honouring `Range`.
 struct Farm {
     sizes: Sizes,
-    /// `--rate`: bytes a second across every response together.
-    pacer: Option<Pacer>,
-}
-
-/// Hands out time on one shared timeline, so concurrent responses split the rate instead of
-/// each getting all of it.
-struct Pacer {
-    bytes_per_sec: u64,
-    free_at: Mutex<Instant>,
-}
-
-impl Pacer {
-    /// How long a response of `bytes` waits before it is sent: until the timeline has room
-    /// for it, plus the time its bytes take at the rate.
-    fn delay(&self, bytes: u64) -> Duration {
-        let now = Instant::now();
-        let Ok(mut free_at) = self.free_at.lock() else {
-            return Duration::ZERO;
-        };
-        let start = (*free_at).max(now);
-        let ready = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
-        *free_at = ready;
-        ready - now
-    }
-}
-
-impl Farm {
-    /// Say on stderr what a response carries, and how long it is held back.
-    fn serve(&self, template: ResponseTemplate, from: u64, to: u64) -> ResponseTemplate {
-        let bytes = to + 1 - from;
-        eprintln!("served {bytes} bytes {from}-{to}");
-        match &self.pacer {
-            Some(pacer) => template.set_delay(pacer.delay(bytes)),
-            None => template,
-        }
-    }
 }
 
 impl Respond for Farm {
@@ -228,21 +184,13 @@ impl Respond for Farm {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| parse_range(v, total));
         match range {
-            Some((from, to)) => self.serve(
-                ResponseTemplate::new(206)
-                    .insert_header(
-                        "Content-Range",
-                        format!("bytes {from}-{to}/{total}").as_str(),
-                    )
-                    .set_body_bytes(pattern(from..to + 1)),
-                from,
-                to,
-            ),
-            None => self.serve(
-                ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
-                0,
-                total.saturating_sub(1),
-            ),
+            Some((from, to)) => ResponseTemplate::new(206)
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes {from}-{to}/{total}").as_str(),
+                )
+                .set_body_bytes(pattern(from..to + 1)),
+            None => ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
         }
     }
 }
@@ -252,7 +200,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut routes_file = None;
     let mut port: u16 = 8765;
     let mut scale: u64 = 1;
-    let mut rate: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -264,18 +211,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     return Err("--scale must be at least 1".into());
                 }
             }
-            "--rate" => {
-                let text = args.next().ok_or("--rate needs a value")?;
-                rate = Some(
-                    parse_rate(&text)
-                        .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
-                );
-            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
-    let routes_file = routes_file
-        .ok_or("usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R]")?;
+    let routes_file =
+        routes_file.ok_or("usage: fixture_server --routes <file> [--port N] [--scale N]")?;
     let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
         .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
 
@@ -310,13 +250,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await;
     Mock::given(method("GET"))
         .and(path_regex("^/farm/"))
-        .respond_with(Farm {
-            sizes,
-            pacer: rate.map(|bytes_per_sec| Pacer {
-                bytes_per_sec,
-                free_at: Mutex::new(Instant::now()),
-            }),
-        })
+        .respond_with(Farm { sizes })
         .mount(&server)
         .await;
 
