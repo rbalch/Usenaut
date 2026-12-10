@@ -70,6 +70,7 @@ builder's report:
 | Check | Command | Notes |
 |---|---|---|
 | Red proof | `git switch --detach <test-sha> && cargo test --workspace` | The acceptance-test commit named in the brief. Must **fail**, on the acceptance tests, for the right reason. Then return with `git switch <branch>`, never leaving HEAD detached: the builder commits in this tree. |
+| Red proof, per test | `make red-proof SHA=<the acceptance-test commit named in the brief>` | Lists new Rust tests that already pass at that commit. One the builder did not report as a non-regression guard is a finding. Not part of the gate. |
 | Green at HEAD | `cargo test --workspace` | The same tests pass at HEAD, unchanged since the red commit (`git diff <test-sha> HEAD -- tests/`, plus any `#[cfg(test)]` modules the red commit added). Quote cargo's `test result:` lines for the red and the green run in `review.md`: an exit code alone does not prove tests ran. |
 | Try it | each step in the task's **Try it** | Run from a clean state (each command as `nix develop --command <cmd>`, fresh data dir), exactly as written. Output must match what the task says and the builder's transcript. |
 | The gate | `make check` | Runs everything below plus governance. Exit 0 or the change is not done. Quote its cargo `test result:` lines too. |

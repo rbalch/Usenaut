@@ -1,4 +1,4 @@
-.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks mutants
+.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks mutants red-proof
 
 .DEFAULT_GOAL := help
 
@@ -117,3 +117,9 @@ mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 		if [ $$rc -ne 0 ]; then echo "mutants: cargo-mutants exited $$rc (2 missed, 3 timeout, 4 baseline failed)" >&2; fi; \
 		exit $$rc; \
 	fi
+
+# Not part of `make check` and not run in CI: the squash removes the test commit it inspects.
+# SHA reaches the script only as an exported, quoted shell variable, never inside the recipe text.
+red-proof: export RED_PROOF_SHA = $(SHA)
+red-proof: ## List Rust tests a commit adds that already pass there (SHA=<test commit>)
+	@uv run python scripts/red_proof.py "$$RED_PROOF_SHA"
