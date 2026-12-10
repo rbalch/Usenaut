@@ -103,6 +103,12 @@ tasks: ## Task status derived from PR state (make tasks PLAN=tasks/<slug>; every
 
 # Not part of `make check` and not run in CI: builders and reviewers run it on the code a branch changed.
 BASE ?= origin/develop
+# Mutants and old test commits can allocate without bound. Run them in a systemd scope capped
+# at MEMCAP, so a runaway is killed inside it, not the desktop session (the OOM kills of
+# 2026-12-10). Without a user systemd it warns and runs uncapped.
+MEMCAP ?= 12G
+MEMCAP_RUN = $(shell systemd-run --user --scope -q true >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=$(MEMCAP) -p MemorySwapMax=0 --)
+
 mutants: export MUTANTS_BASE = $(BASE)
 mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 	@if [ -n "$$(git status --porcelain -- '*.rs')" ]; then \
@@ -113,7 +119,8 @@ mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 	@if [ ! -s build/mutants.diff ]; then \
 		printf 'mutants: nothing to mutate (no Rust change since %s)\n' "$$MUTANTS_BASE"; \
 	else \
-		cargo mutants --workspace --in-diff build/mutants.diff --output build/; rc=$$?; \
+		$(if $(MEMCAP_RUN),,echo 'mutants: no user systemd; running without a memory cap' >&2;) \
+		$(MEMCAP_RUN) cargo mutants --workspace --in-diff build/mutants.diff --output build/; rc=$$?; \
 		if [ $$rc -ne 0 ]; then echo "mutants: cargo-mutants exited $$rc (2 missed, 3 timeout, 4 baseline failed)" >&2; fi; \
 		exit $$rc; \
 	fi
@@ -122,4 +129,5 @@ mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 # SHA reaches the script only as an exported, quoted shell variable, never inside the recipe text.
 red-proof: export RED_PROOF_SHA = $(SHA)
 red-proof: ## List Rust tests a commit adds that already pass there (SHA=<test commit>)
-	@uv run python scripts/red_proof.py "$$RED_PROOF_SHA"
+	@$(if $(MEMCAP_RUN),,echo 'red-proof: no user systemd; running without a memory cap' >&2;) \
+	$(MEMCAP_RUN) uv run python scripts/red_proof.py "$$RED_PROOF_SHA"
