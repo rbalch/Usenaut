@@ -1,4 +1,5 @@
-//! `usenaut search`: query Easynews and print the raw rows.
+//! `usenaut search`: query Easynews, then rank the video rows against the user's prefs. With
+//! `--raw`, and always for audio, the rows are printed as found.
 
 use std::io::Write;
 
@@ -6,7 +7,10 @@ use clap::{Args as ClapArgs, ValueEnum};
 use usenaut_core::config::Config;
 use usenaut_core::easynews::{FileType, HttpsSearch, Row, SearchQuery, search_all};
 use usenaut_core::paths::{self, EnvLookup};
+use usenaut_core::prefs::VideoPrefs;
+use usenaut_core::rank::{Ranking, Scored, rank};
 use usenaut_core::release::{ParsedName, parse};
+use usenaut_core::request::parse_request;
 use usenaut_core::secrets::Secrets;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -26,6 +30,15 @@ pub struct Args {
     /// What kind of file to look for.
     #[arg(long = "type", value_enum, default_value_t = Kind::Video)]
     kind: Kind,
+    /// Print each candidate's score breakdown under its row.
+    #[arg(long)]
+    why: bool,
+    /// Print the rows the filter dropped, with their reasons.
+    #[arg(long)]
+    dropped: bool,
+    /// Print the raw, unranked rows (audio searches are always raw).
+    #[arg(long)]
+    raw: bool,
 }
 
 pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -42,6 +55,13 @@ pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn W
 fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), String> {
     let dir = paths::config_dir(env).map_err(|e| e.to_string())?;
     let config = Config::load(&dir).map_err(|e| e.to_string())?;
+    let raw = args.raw || matches!(args.kind, Kind::Audio);
+    // A bad prefs file is reported before any request is made.
+    let prefs = if raw {
+        None
+    } else {
+        Some(VideoPrefs::load(&dir).map_err(|e| e.to_string())?)
+    };
     let secrets = Secrets::load(&dir, env).map_err(|e| e.to_string())?;
     let backend = HttpsSearch::new(&config.easynews.base_url, &secrets.easynews)
         .map_err(|e| e.to_string())?;
@@ -63,17 +83,80 @@ fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), S
         writeln!(out, "no results").map_err(io_err)?;
         return Ok(());
     }
-    for (i, row) in page.rows.iter().enumerate() {
-        writeln!(out, "{}", format_row(i + 1, row)).map_err(io_err)?;
+    let Some(prefs) = prefs else {
+        for (i, row) in page.rows.iter().enumerate() {
+            writeln!(out, "{}", format_row(&format!("{:>3}", i + 1), row, None)).map_err(io_err)?;
+        }
+        return writeln!(
+            out,
+            "{} rows (page {} of {})",
+            page.rows.len(),
+            page.page,
+            page.num_pages
+        )
+        .map_err(io_err);
+    };
+
+    // The search text goes to Easynews unchanged; the parsed request only filters and scores.
+    let request = parse_request(&query.text);
+    let ranking = rank(&page.rows, &request, &prefs, &config.behaviour);
+    print_ranking(args, &ranking, (page.page, page.num_pages), out).map_err(io_err)
+}
+
+/// The ranked rows best first (`★` on a clear winner), then, as asked, each row's breakdown
+/// and the dropped rows with their reasons.
+fn print_ranking(
+    args: &Args,
+    ranking: &Ranking,
+    (page, pages): (u32, u32),
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if ranking.candidates.is_empty() {
+        writeln!(out, "no candidates passed the filter")?;
+    }
+    for (i, scored) in ranking.candidates.iter().enumerate() {
+        let star = if i == 0 && ranking.clear_winner {
+            '★'
+        } else {
+            ' '
+        };
+        let lead = format!("{:>3} {star} {:>4}", i + 1, scored.score);
+        writeln!(
+            out,
+            "{}",
+            format_row(&lead, &scored.candidate.row, scored.candidate.resolution,)
+        )?;
+        if args.why {
+            write_breakdown(scored, out)?;
+        }
+    }
+    if args.dropped {
+        writeln!(out, "dropped:")?;
+        for d in &ranking.dropped {
+            let row = &d.candidate.row;
+            writeln!(
+                out,
+                "    {}{}  [{}]",
+                printable(&row.name),
+                printable(&row.extension),
+                d.reasons.join(", ")
+            )?;
+        }
     }
     writeln!(
         out,
-        "{} rows (page {} of {})",
-        page.rows.len(),
-        page.page,
-        page.num_pages
+        "{} ranked, {} dropped (page {page} of {pages})",
+        ranking.candidates.len(),
+        ranking.dropped.len()
     )
-    .map_err(io_err)
+}
+
+/// One line per score component, then the total.
+fn write_breakdown(scored: &Scored, out: &mut dyn Write) -> std::io::Result<()> {
+    for p in &scored.parts {
+        writeln!(out, "      {:+} {} {}", p.points, p.component, p.detail)?;
+    }
+    writeln!(out, "      = {} total", scored.score)
 }
 
 /// Result names are untrusted: control characters (terminal escapes) are replaced.
@@ -83,7 +166,9 @@ pub(super) fn printable(text: &str) -> String {
         .collect()
 }
 
-fn format_row(n: usize, row: &Row) -> String {
+/// One result row after `lead`: the rank, and the score when ranked. `resolution` is the
+/// merged candidate's (name tag, else width) when ranked; raw rows show the name's tag.
+fn format_row(lead: &str, row: &Row, resolution: Option<u16>) -> String {
     let gib = row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0);
     let res = match (row.xres, row.yres) {
         (Some(x), Some(y)) => format!("{x}×{y}"),
@@ -97,8 +182,8 @@ fn format_row(n: usize, row: &Row) -> String {
     let parsed = parse(&row.name);
     let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
     let tags = [
-        parsed
-            .resolution
+        resolution
+            .or(parsed.resolution)
             .map(|r| format!("{r}p"))
             .unwrap_or_default(),
         parsed
@@ -116,7 +201,7 @@ fn format_row(n: usize, row: &Row) -> String {
     .map(|s| printable(&or_dash(s)))
     .join("  ");
     format!(
-        "{n:>3}  {}{}  {tags}  {}  {gib:.1} GiB  {res}  {vcodec}  {langs}",
+        "{lead}  {}{}  {tags}  {}  {gib:.1} GiB  {res}  {vcodec}  {langs}",
         printable(&row.name),
         printable(&row.extension),
         season_episode(&parsed)

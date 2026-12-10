@@ -267,3 +267,18 @@ fn a_directly_built_config_with_a_bad_bandwidth_limit_fails_closed() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn the_release_bonus_keys_have_shipped_defaults_can_be_set_and_reject_unknown_keys() -> TestResult {
+    let defaults = VideoPrefs::defaults()?;
+    assert!(defaults.releases.proper_bonus > 0);
+    assert!(defaults.releases.repack_bonus > 0);
+    let set = VideoPrefs::from_toml_str("[releases]\nproper_bonus = 7\n")?;
+    assert_eq!(set.releases.proper_bonus, 7);
+    assert_eq!(set.releases.repack_bonus, defaults.releases.repack_bonus);
+    let err = VideoPrefs::from_toml_str("[releases]\nproper_bonuss = 7\n")
+        .err()
+        .ok_or("a misspelt key should be rejected")?;
+    assert!(err.to_string().contains("proper_bonuss"), "{err}");
+    Ok(())
+}
