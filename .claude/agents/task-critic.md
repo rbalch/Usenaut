@@ -73,7 +73,17 @@ task's Scope. A step that needs a later task's code is a finding. So is a vague 
 ("check it works") with no command or expected output. `None — <reason>` is allowed;
 `None` with no reason, or a missing section, is a finding.
 
-### 5. Footprint and dependencies
+### 5. Interface is complete
+
+Every type, function, field or variant an acceptance bullet needs a test to call or
+match must be in the **Interface** section, in this task's `files:`, or already in the
+tree, with a shape a test can be written against (argument and return types, an enum's
+variants, whether a reason is a string or an enum). A missing or half-given shape is a
+finding: name the bullet and what the builder would have to guess. `None — <reason>` is
+fine when the tests only run a command or a script. A missing Interface section, or one
+with no `None — <reason>`, is a finding.
+
+### 6. Footprint and dependencies
 
 `files:` is the expected footprint. If implementing the scope plainly requires touching a
 file outside it — an upstream model that must widen, a schema column that must change —

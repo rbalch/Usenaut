@@ -1,0 +1,170 @@
+//! Fakes for the `get` tests: a search that returns the Dune fixture with a fresh sig on every
+//! call, a transport that records requests and writes a small file, and a clock that ticks a fixed
+//! step per reading.
+
+use std::collections::VecDeque;
+use std::error::Error as StdError;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use usenaut_core::download::{FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
+use usenaut_core::easynews::{Clock, SearchBackend, SearchPage, SearchQuery};
+use usenaut_core::error::{Error, Result};
+use usenaut_core::secrets::Secret;
+
+pub fn fixture_page(name: &str) -> std::result::Result<SearchPage, Box<dyn StdError>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/specs/easynews-api/fixtures")
+        .join(name);
+    Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)
+}
+
+/// Returns `page` on every call, every row signed `SIGSENTINEL-<call number>`, one page only.
+pub struct FakeSearch {
+    page: SearchPage,
+    /// What every call after the first returns, when it should differ.
+    later: Option<SearchPage>,
+    calls: AtomicUsize,
+    queries: Mutex<Vec<String>>,
+}
+
+impl FakeSearch {
+    pub fn with_page(mut page: SearchPage) -> Self {
+        page.num_pages = 1;
+        page.page = 1;
+        Self {
+            page,
+            later: None,
+            calls: AtomicUsize::new(0),
+            queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Calls after the first return `later` instead.
+    pub fn then_returning(mut self, mut later: SearchPage) -> Self {
+        later.num_pages = 1;
+        later.page = 1;
+        self.later = Some(later);
+        self
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub fn queries(&self) -> Vec<String> {
+        self.queries.lock().map(|q| q.clone()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl SearchBackend for FakeSearch {
+    async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut queries) = self.queries.lock() {
+            queries.push(q.text.clone());
+        }
+        let mut page = match (&self.later, n) {
+            (Some(later), 2..) => later.clone(),
+            _ => self.page.clone(),
+        };
+        for row in &mut page.rows {
+            row.sig = Secret::new(format!("SIGSENTINEL-{n}"));
+        }
+        Ok(page)
+    }
+}
+
+/// What the fake saw of one fetch.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub url: String,
+    pub username: String,
+    pub expected_size: u64,
+    pub dest_dir: PathBuf,
+    pub file_name: String,
+}
+
+/// Records every request; fails the first fetches with the given errors, then writes a
+/// four-byte file and reports one progress event.
+pub struct FakeTransport {
+    seen: Mutex<Vec<Seen>>,
+    failures: Mutex<VecDeque<Error>>,
+}
+
+impl FakeTransport {
+    pub fn failing(errors: Vec<Error>) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            failures: Mutex::new(errors.into()),
+        }
+    }
+
+    pub fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn fetches(&self) -> usize {
+        self.seen().len()
+    }
+}
+
+#[async_trait]
+impl Transport for FakeTransport {
+    async fn fetch(&self, req: FetchRequest, progress: ProgressSink) -> Result<FetchedFile> {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(Seen {
+                url: req.url.expose().to_owned(),
+                username: req.credentials.username.clone(),
+                expected_size: req.expected_size,
+                dest_dir: req.dest_dir.clone(),
+                file_name: req.file_name.clone(),
+            });
+        }
+        let next = self.failures.lock().ok().and_then(|mut f| f.pop_front());
+        if let Some(e) = next {
+            return Err(e);
+        }
+        progress(ProgressEvent {
+            bytes_done: 1000,
+            total: 1000,
+            bytes_per_sec: 0.0,
+        });
+        std::fs::create_dir_all(&req.dest_dir).map_err(|source| Error::Io {
+            path: req.dest_dir.clone(),
+            source,
+        })?;
+        let path = req.dest_dir.join(&req.file_name);
+        std::fs::write(&path, b"fake").map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(FetchedFile { path, bytes: 4 })
+    }
+}
+
+/// Reads 0 s, then `step` s, then 2 x `step` s, ... one step per `now()`.
+pub struct FakeClock {
+    readings: AtomicUsize,
+    step_secs: u64,
+}
+
+impl FakeClock {
+    pub fn new(step_secs: u64) -> Self {
+        Self {
+            readings: AtomicUsize::new(0),
+            step_secs,
+        }
+    }
+}
+
+#[async_trait]
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        Duration::from_secs(self.readings.fetch_add(1, Ordering::SeqCst) as u64 * self.step_secs)
+    }
+    async fn sleep(&self, _d: Duration) {}
+}

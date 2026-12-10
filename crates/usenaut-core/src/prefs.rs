@@ -36,6 +36,7 @@ pub struct VideoPrefs {
     pub size_bands: BTreeMap<String, SizeBand>,
     pub hdr: HdrPolicy,
     pub weights: Weights,
+    pub releases: ReleaseBonuses,
     pub movies: MediaOverrides,
     pub tv: TvPrefs,
 }
@@ -139,6 +140,8 @@ pub struct Language {
 pub struct Limits {
     pub min_size_gb: Option<f64>,
     pub max_size_gb: Option<f64>,
+    /// Anything shorter than this many minutes is a sample, whatever its name says.
+    pub min_runtime_mins: u32,
 }
 
 /// `[sources]`.
@@ -182,6 +185,14 @@ pub struct Weights {
     pub size: i32,
     pub hdr: i32,
     pub audio: i32,
+}
+
+/// `[releases]`: points for a corrected release (a PROPER or REPACK fixes a bad original).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBonuses {
+    pub proper_bonus: i32,
+    pub repack_bonus: i32,
 }
 
 /// `[movies]`: overrides that apply to movies only.

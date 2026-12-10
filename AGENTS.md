@@ -77,7 +77,8 @@ finding into the ledger instead of letting it evaporate.
 ```
 
 **Tests at the acceptance boundary come first.** The task file's acceptance criteria
-become tests, committed alone, watched failing, before any implementation. The reviewer
+become tests, committed with stubs of the task's Interface so each compiles and fails on
+its own (`make red-proof` checks it), watched failing, before any implementation. The reviewer
 checks out that commit and confirms the red. Unit tests below the boundary are the
 builder's call. A criterion that turns out wrong is a planning finding for the human,
 never a test to quietly rewrite.
@@ -353,6 +354,8 @@ make entries-check  # ledger and preference files: names, ids, fields
 make tasks       # each plan's task status, derived from PR state (PLAN=tasks/<slug> for one)
 make ledger      # sighting counts → build/ledger.md (REFS=origin reads every branch)
 make preferences # standing preferences → build/preferences.md (REFS=origin reads every branch)
+make mutants     # mutation-test the Rust a branch changed since BASE (default origin/develop); not part of the gate
+make red-proof SHA=<test commit>  # list the Rust tests that commit adds which already pass there; not part of the gate
 ```
 
 `make check` is the only gate. Run it before you say a change is done.

@@ -109,6 +109,7 @@ fn invalid(path: &Path, key: &str, reason: &str) -> Error {
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub easynews: EasynewsConfig,
     pub llm: LlmConfig,
     pub downloads: DownloadsConfig,
     pub behaviour: BehaviourConfig,
@@ -132,6 +133,18 @@ impl Config {
     }
 
     fn validate(&self, path: &Path) -> Result<()> {
+        if self.easynews.base_url.trim().is_empty() {
+            return Err(invalid(path, "easynews.base_url", "must not be empty"));
+        }
+        let http_url = url::Url::parse(self.easynews.base_url.trim())
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+        if !http_url {
+            return Err(invalid(
+                path,
+                "easynews.base_url",
+                "must be an http:// or https:// URL",
+            ));
+        }
         if self.llm.base_url.trim().is_empty() {
             return Err(invalid(path, "llm.base_url", "must not be empty"));
         }
@@ -163,6 +176,21 @@ impl Config {
             ));
         }
         Ok(())
+    }
+}
+
+/// `[easynews]`: where the members site lives (the Try it points it at a fixture server).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EasynewsConfig {
+    pub base_url: String,
+}
+
+impl Default for EasynewsConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://members.easynews.com".to_owned(),
+        }
     }
 }
 

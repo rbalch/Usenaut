@@ -1,0 +1,270 @@
+//! An offline stand-in for the Easynews search endpoint, for the Try it steps.
+//!
+//! ```text
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N]
+//! ```
+//!
+//! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
+//! (lower-cased, trimmed) and `pno` in the routes file; an unknown query or page answers
+//! `search-empty.json`. A request without an `Authorization` header gets 401. `downURL` in
+//! every response is rewritten to this server's own address. Fixture paths in the routes
+//! file are relative to the repo root.
+//!
+//! Downloads: `GET /dl/...` (Basic auth required) answers 302 to `/farm/...` on this same
+//! server, standing in for the farm host. The farm answers 401 if a request carries an
+//! `Authorization` header (a leak), else serves a fixed byte pattern as long as the row's
+//! `rawSize`, honouring `Range`. `--scale N` divides every `rawSize` by N in the search
+//! responses and in what the farm serves, so a download fits in memory and on disk; scaled
+//! sizes fall outside the size bands, so the ranking can differ from the unscaled one.
+//!
+//! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
+//! endpoint offline.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+#[derive(Deserialize)]
+struct Routes {
+    #[serde(default = "default_empty")]
+    empty: String,
+    #[serde(default, rename = "route")]
+    routes: Vec<Route>,
+}
+
+#[derive(Deserialize)]
+struct Route {
+    query: String,
+    #[serde(default = "first_page")]
+    page: u32,
+    file: String,
+}
+
+fn default_empty() -> String {
+    "docs/specs/easynews-api/fixtures/search-empty.json".to_owned()
+}
+
+fn first_page() -> u32 {
+    1
+}
+
+struct Fixtures {
+    by_route: HashMap<(String, u32), String>,
+    empty: String,
+}
+
+impl Respond for Fixtures {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if !request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        let param = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        let query = param("gps").unwrap_or_default().trim().to_lowercase();
+        let page = param("pno").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let body = self.by_route.get(&(query, page)).unwrap_or(&self.empty);
+        // The real endpoint labels its JSON text/html.
+        ResponseTemplate::new(200).set_body_raw(body.clone(), "text/html")
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// What a download serves, by the row's hash: its `rawSize` divided by `--scale`.
+type Sizes = HashMap<String, u64>;
+
+/// A body is built in memory, so it is capped; scale bigger files down.
+const MAX_BODY: u64 = 512 * 1024 * 1024;
+
+/// Read a fixture and point its `downURL` at `own_url`. Every row's `rawSize` is divided by
+/// `scale`, and the result is recorded in `sizes` under the row's hash.
+fn load(
+    file: &str,
+    own_url: &str,
+    scale: u64,
+    sizes: &mut Sizes,
+) -> Result<String, Box<dyn Error>> {
+    let text = std::fs::read_to_string(repo_root().join(file))
+        .map_err(|e| format!("cannot read fixture {file}: {e}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("fixture {file} is not JSON: {e}"))?;
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert(
+            "downURL".to_owned(),
+            serde_json::Value::String(format!("{own_url}/dl")),
+        );
+    }
+    if let Some(rows) = json.get_mut("data").and_then(|d| d.as_array_mut()) {
+        for row in rows {
+            let hash = row.get("hash").and_then(|h| h.as_str()).map(str::to_owned);
+            let size = row.get("rawSize").and_then(|s| s.as_u64());
+            if let (Some(hash), Some(size)) = (hash, size) {
+                row["rawSize"] = (size / scale).into();
+                sizes.insert(hash, size / scale);
+            }
+        }
+    }
+    Ok(json.to_string())
+}
+
+/// The byte at `i` of every served file: a fixed pattern, so a download can be checked.
+fn pattern(range: std::ops::Range<u64>) -> Vec<u8> {
+    range.map(|i| (i % 251) as u8).collect()
+}
+
+/// `bytes=a-b` or `bytes=a-` against a file of `total` bytes, as an inclusive range.
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    let (from, to) = spec.split_once('-')?;
+    let from: u64 = from.parse().ok()?;
+    let to = if to.is_empty() {
+        total.checked_sub(1)?
+    } else {
+        to.parse::<u64>().ok()?.min(total.checked_sub(1)?)
+    };
+    (from <= to).then_some((from, to))
+}
+
+/// The first hop: Basic auth required, then a 302 to the farm path on this same server.
+struct FirstHop {
+    own_url: String,
+}
+
+impl Respond for FirstHop {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if !request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        let rest = request.url.path().trim_start_matches("/dl");
+        ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!("{}/farm{rest}?sig=fixture-farm", self.own_url).as_str(),
+        )
+    }
+}
+
+/// Stands in for the farm host: no auth wanted, so an `Authorization` header (a leak of the
+/// first hop's credentials) answers 401. Serves the row's bytes, honouring `Range`.
+struct Farm {
+    sizes: Sizes,
+}
+
+impl Respond for Farm {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        // /farm/<farm>/<port>/<hash><ext>/<name><ext>
+        let hash = request
+            .url
+            .path_segments()
+            .and_then(|mut s| s.nth(3))
+            .and_then(|s| s.split('.').next());
+        let Some(total) = hash.and_then(|h| self.sizes.get(h)).copied() else {
+            return ResponseTemplate::new(404);
+        };
+        if total > MAX_BODY {
+            return ResponseTemplate::new(500)
+                .set_body_string("file too large to serve from memory: use --scale");
+        }
+        let range = request
+            .headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_range(v, total));
+        match range {
+            Some((from, to)) => ResponseTemplate::new(206)
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes {from}-{to}/{total}").as_str(),
+                )
+                .set_body_bytes(pattern(from..to + 1)),
+            None => ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut routes_file = None;
+    let mut port: u16 = 8765;
+    let mut scale: u64 = 1;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--routes" => routes_file = args.next(),
+            "--port" => port = args.next().ok_or("--port needs a value")?.parse()?,
+            "--scale" => {
+                scale = args.next().ok_or("--scale needs a value")?.parse()?;
+                if scale == 0 {
+                    return Err("--scale must be at least 1".into());
+                }
+            }
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    let routes_file =
+        routes_file.ok_or("usage: fixture_server --routes <file> [--port N] [--scale N]")?;
+    let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
+        .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    let own_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let mut by_route = HashMap::new();
+    let mut sizes = Sizes::new();
+    for r in &routes.routes {
+        by_route.insert(
+            (r.query.trim().to_lowercase(), r.page),
+            load(&r.file, &own_url, scale, &mut sizes)?,
+        );
+    }
+    let fixtures = Fixtures {
+        by_route,
+        empty: load(&routes.empty, &own_url, scale, &mut sizes)?,
+    };
+
+    let server = MockServer::builder().listener(listener).start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/search/solr-search/advanced"))
+        .respond_with(fixtures)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("^/dl/"))
+        .respond_with(FirstHop {
+            own_url: own_url.clone(),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/farm/"))
+        .respond_with(Farm { sizes })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{"id": "fixture-model", "object": "model"}]
+        })))
+        .mount(&server)
+        .await;
+
+    println!("fixture server on {own_url}");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    std::future::pending::<()>().await;
+    Ok(())
+}

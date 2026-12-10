@@ -84,6 +84,8 @@
             gnumake
             git
             gh
+            # Mutation testing (`make mutants`)
+            cargo-mutants
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           # Use the shell's interpreter rather than letting uv download one.

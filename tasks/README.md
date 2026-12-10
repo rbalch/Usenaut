@@ -43,7 +43,7 @@ depends_on: [T-01]                 # ids whose code this needs; [] if none (inli
 files:                             # what this task expects to create or edit
   - crates/usenaut-core/src/orders/repository.rs
   - crates/usenaut-core/src/lib.rs
-  - crates/usenaut-core/tests/orders_cli.rs
+  - crates/usenaut-core/tests/orders.rs
 rules: [DEC-0]                     # DEC ids from RULES.md that plausibly apply; [] if none
 ---
 
@@ -57,6 +57,24 @@ plan needs it.
 1. Numbered, concrete, checkable items.
 2. Each one is something a reviewer can confirm is present or absent.
 
+## Interface
+
+The public types and function signatures the acceptance tests call, in Rust, bodies
+left out. The builder's first commit stubs exactly these (`todo!()` bodies) beside the
+tests, so the tests compile and each fails on its own. Name only what a test touches;
+internals stay the builder's. A task whose tests only run a command or a script writes
+`None — <reason>`.
+
+    #[derive(Default)]
+    pub struct Repo;                                     // the SQLite-backed store
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Order { pub id: u64, pub sku: String, pub qty: u32 }
+    #[derive(Debug, PartialEq)]
+    pub enum OrderError { NotFound(u64) }
+    impl Repo { pub fn new() -> Repo; }
+    pub fn add(repo: &mut Repo, sku: &str, qty: u32) -> Order;
+    pub fn get(repo: &Repo, id: u64) -> Result<Order, OrderError>;
+
 ## Non-scope
 
 - What a builder will be tempted to do and must not. Later tasks, adjacent refactors,
@@ -68,8 +86,8 @@ Runnable checks, each with the command and the expected result. These are the co
 the builder writes tests against **before** implementing. If an acceptance criterion
 cannot be expressed as a test, say so and name what a human checks instead.
 
-- `cargo test -p usenaut-core --test orders_cli` → exit 0, covers: add, list, get
-  missing raises `OrderNotFound`
+- `cargo test -p usenaut-core --test orders` → exit 0, covers: add, then get it back;
+  get of a missing id returns `Err(OrderError::NotFound(id))`
 - `make check` → exit 0
 
 ## Context
@@ -105,7 +123,11 @@ Plumbing-only tasks write `None — <reason>`; the planner keeps them rare.
   them in order, even with no logical dependency. The list is an expectation, not a
   fence; a builder that needs to touch something else reports it.
 - **Acceptance criteria are the test contract.** The builder turns them into tests
-  first and watches them fail. If a criterion turns out to encode a wrong assumption,
+  first and watches them fail, each on its own: the tests compile against stubs of the
+  **Interface**, so a red is a panic or a failed assert. A compile-error red is allowed
+  only with the builder's stated reason why a stub was not possible. Rust
+  will not compile a test that calls a missing function, so without the stubs every
+  test in the file fails together and none can be checked alone (`make red-proof`). If a criterion turns out to encode a wrong assumption,
   that is a planning error to report, not a test to quietly rewrite.
 - **Status is derived, never stored.** `make tasks PLAN=tasks/<slug>` reads PR state:
   a merged PR titled `<id>: …` (merged into the epic branch) is `done`, an open one `in_review`, all dependencies

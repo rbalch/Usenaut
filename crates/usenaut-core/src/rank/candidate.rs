@@ -1,0 +1,188 @@
+//! A search row merged with what its name says about it.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::easynews::Row;
+use crate::release::{Codec, ParsedName, parse};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// One video row with its facts merged: the parsed name and the row's own metadata.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub row: Row,
+    pub parsed: ParsedName,
+    /// Height in pixels; 480 stands for SD. The name's tag wins over the row's width.
+    pub resolution: Option<u16>,
+    pub codec: Option<Codec>,
+    /// ISO 639-2/B codes from `alangs`; `None` when the row has none (or an empty list).
+    pub audio_langs: Option<Vec<String>>,
+    /// ISO codes of the language words in the name (`multi`, `dual`, `dl` excluded).
+    pub name_langs: Vec<String>,
+    /// The name says `MULTI`, `DUAL` or `DL`.
+    pub multi_tag: bool,
+    pub runtime_secs: Option<u64>,
+    /// Size in GiB, as the CLI prints it.
+    pub size_gib: f64,
+}
+
+impl Candidate {
+    pub fn from_row(row: &Row) -> Self {
+        let parsed = parse(&row.name);
+        let resolution = parsed
+            .resolution
+            .or_else(|| row.xres.map(resolution_from_width));
+        let codec = row
+            .vcodec
+            .as_deref()
+            .and_then(codec_from_tag)
+            .or(parsed.codec);
+        let audio_langs = row
+            .alangs
+            .as_ref()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.iter().map(|code| language_code(code)).collect());
+        let multi_tag = parsed
+            .languages
+            .iter()
+            .any(|w| matches!(w.as_str(), "multi" | "dual" | "dl"));
+        let name_langs = parsed
+            .languages
+            .iter()
+            .filter_map(|w| language_of_word(w))
+            .map(str::to_owned)
+            .collect();
+        Self {
+            resolution,
+            codec,
+            audio_langs,
+            name_langs,
+            multi_tag,
+            runtime_secs: row.runtime_secs,
+            size_gib: row.raw_size as f64 / GIB,
+            parsed,
+            row: row.clone(),
+        }
+    }
+}
+
+/// Candidates for `rows`: exact duplicates (same hash) removed, then reposts merged on
+/// lower-cased name plus size rounded to the MiB, keeping the newest post. A row with no
+/// post time loses to one with it; on a tie the first seen stays. A merged repost keeps the
+/// position of the first.
+pub fn candidates(rows: &[Row]) -> Vec<Candidate> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut at: HashMap<(String, u64), usize> = HashMap::new();
+    let mut out: Vec<Candidate> = Vec::new();
+    for row in rows {
+        if !seen.insert(row.hash.as_str()) {
+            continue;
+        }
+        let key = (row.name.to_lowercase(), round_to_mib(row.raw_size));
+        match at.get(&key) {
+            Some(&i) => {
+                if row.posted_at > out[i].row.posted_at {
+                    out[i] = Candidate::from_row(row);
+                }
+            }
+            None => {
+                at.insert(key, out.len());
+                out.push(Candidate::from_row(row));
+            }
+        }
+    }
+    out
+}
+
+fn round_to_mib(bytes: u64) -> u64 {
+    bytes.saturating_add(MIB / 2) / MIB
+}
+
+/// `xres` as a resolution, for names that carry no tag. Width, not `yres`: cropped releases
+/// are short but not narrow.
+fn resolution_from_width(xres: u32) -> u16 {
+    match xres {
+        3200.. => 2160,
+        1800.. => 1080,
+        1200.. => 720,
+        _ => 480,
+    }
+}
+
+/// A video codec tag as the parser normalises it (`AVC1` is H.264, `H265` is HEVC).
+pub(super) fn codec_from_tag(tag: &str) -> Option<Codec> {
+    match tag.to_ascii_lowercase().as_str() {
+        "av1" => Some(Codec::Av1),
+        "hevc" | "h265" | "x265" => Some(Codec::Hevc),
+        "h264" | "x264" | "avc" | "avc1" => Some(Codec::H264),
+        "xvid" | "divx" => Some(Codec::Xvid),
+        _ => None,
+    }
+}
+
+/// A language as an ISO 639-2/B code: two-letter codes and the 639-2/T variants are folded
+/// (`fr` and `fra` are `fre`, `de` and `deu` are `ger`); anything else is lower-cased.
+pub(super) fn language_code(code: &str) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "en" => "eng",
+        "fr" | "fra" => "fre",
+        "de" | "deu" => "ger",
+        "it" => "ita",
+        "pl" => "pol",
+        "es" => "spa",
+        "pt" => "por",
+        "ru" => "rus",
+        "nl" | "nld" => "dut",
+        "sv" => "swe",
+        "da" => "dan",
+        "no" => "nor",
+        "fi" => "fin",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" | "zho" => "chi",
+        "cs" | "ces" => "cze",
+        "tr" => "tur",
+        "hu" => "hun",
+        "el" | "ell" => "gre",
+        _ => return lower,
+    }
+    .to_owned()
+}
+
+/// The code for a language word the parser puts in `ParsedName::languages`; `multi`,
+/// `dual` and `dl` are not languages.
+fn language_of_word(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "french" => "fre",
+        "italian" => "ita",
+        "german" => "ger",
+        "polish" => "pol",
+        "spanish" | "latin spanish" => "spa",
+        "rus" => "rus",
+        "nordic" | "norwegian" => "nor",
+        "english" => "eng",
+        "danish" => "dan",
+        "swedish" => "swe",
+        "dutch" => "dut",
+        "finnish" => "fin",
+        "portuguese" => "por",
+        _ => return None,
+    })
+}
+
+/// An English name for a language code, for messages; unknown codes stand for themselves.
+pub(super) fn language_name(code: &str) -> &str {
+    match code {
+        "eng" => "English",
+        "fre" => "French",
+        "ger" => "German",
+        "ita" => "Italian",
+        "spa" => "Spanish",
+        "por" => "Portuguese",
+        "rus" => "Russian",
+        "pol" => "Polish",
+        _ => code,
+    }
+}
