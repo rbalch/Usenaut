@@ -401,7 +401,16 @@ On approval, in the worktree, by you or by the builder under your instruction:
    HEAD, never from a branch name** (`git -C <wt> rev-parse HEAD`): a builder's worktree can end
    on a detached HEAD, so its branch lags it. Save the reviewed tree
    first (`T=$(git rev-parse 'HEAD^{tree}')`) and, after the squash commit, check that `git rev-parse 'HEAD^{tree}'`
-   equals `$T` before pushing. If HEAD is detached,
+   equals `$T` before pushing. The tree check cannot see a stale base, so also check that the
+   squash carries exactly the reviewed change. Pin both inputs before any reset or restack:
+   `V=$(git rev-parse HEAD)` (the reviewed tip) and `MB=$(git merge-base <base> "$V")`; after a
+   restack of a stacked task, `MB` is the old base tip it was reviewed on. Reset to `$MB`, commit,
+   then `git diff HEAD^ HEAD | git patch-id --stable` must equal
+   `git diff "$MB" "$V" | git patch-id --stable`. Never take `MB` from the squashed HEAD or from a
+   newer base tip: squashing onto a newer epic keeps the branch's old tree and silently reverts
+   what merged in between (`H-1210-squash-onto-a-moved-base-reverted-a-merged-pr`). Rebase only on
+   a conflict (section 0), then retake `T` only; keep `V` and `MB` from before the rebase, so a
+   mismatch shows a change that needs re-review. If HEAD is detached,
    create the task branch at the reviewed SHA before squashing (`git switch -c <id-lowercase>-<short-slug>`; it keeps
    any commits beyond the old branch tip), so step 3 has a branch to push; the lagging `worktree-agent-<hash>`
    branch is left for worktree cleanup. Subject `<type>(<id>): <title>`. The body is **bullets, not prose, hard cap
