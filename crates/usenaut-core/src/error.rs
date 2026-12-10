@@ -96,8 +96,4 @@ pub enum Error {
     /// A refused download's row was missing from the fresh search.
     #[error("the release is no longer listed on Easynews")]
     ReleaseGone,
-
-    /// The download was cancelled; the `.part` and its state stay so a rerun resumes.
-    #[error("interrupted")]
-    Interrupted { bytes_done: u64, total: u64 },
 }
