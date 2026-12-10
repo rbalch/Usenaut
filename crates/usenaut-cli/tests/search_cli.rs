@@ -151,3 +151,103 @@ fn version_flag_still_works() -> TestResult {
     assert!(String::from_utf8(out)?.starts_with("usenaut "));
     Ok(())
 }
+
+// --- G-02: the parsed-name columns ----------------------------------------------------------
+
+#[test]
+fn the_kebab_row_shows_its_parsed_columns_and_a_blank_season_episode() -> TestResult {
+    let o = run_search(
+        200,
+        fixture("movie-dune-part-two.json")?,
+        &["search", "dune part two"],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let kebab = o
+        .out
+        .lines()
+        .find(|l| l.contains(KEBAB))
+        .ok_or("kebab row")?;
+    // name, then res, codec, source, hdr, lang, group and a blank SxxEyy, then the raw columns.
+    assert!(
+        kebab.contains(&format!(
+            "{KEBAB}  2160p  hevc  web-dl  dv  -  kebab    23.0 GiB"
+        )),
+        "{kebab}"
+    );
+    // G-01's raw columns are still there, after the new ones.
+    assert!(
+        kebab.contains("3840×1608") && kebab.trim_end().ends_with("eng"),
+        "{kebab}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tv_row_shows_season_episode_and_parsed_tags() -> TestResult {
+    let o = run_search(
+        200,
+        fixture("tv-babylon5-s03e01.json")?,
+        &["search", "babylon 5 s03e01"],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let row = o
+        .out
+        .lines()
+        .find(|l| l.contains("Babylon.5.S03E01.1080p.BluRay.x264-BORDURE.mkv"))
+        .ok_or("bordure row")?;
+    assert!(
+        row.contains(
+            "Babylon.5.S03E01.1080p.BluRay.x264-BORDURE.mkv  1080p  h264  bluray  -  -  bordure  S03E01  "
+        ),
+        "{row}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bare_name_still_prints_with_dashes_and_its_season_episode() -> TestResult {
+    let o = run_search(
+        200,
+        fixture("tv-babylon5-s03e01.json")?,
+        &["search", "babylon 5 s03e01"],
+    )?;
+    let bare = o
+        .out
+        .lines()
+        .find(|l| l.contains("Babylon 5 S03E01.mp4"))
+        .ok_or("a bare row")?;
+    assert!(
+        bare.contains("Babylon 5 S03E01.mp4  -  -  -  -  -  -  S03E01  "),
+        "{bare}"
+    );
+    Ok(())
+}
+
+#[test]
+fn season_packs_and_lone_episodes_fill_the_season_episode_column() -> TestResult {
+    let o = run_search(
+        200,
+        fixture("season-babylon5-s05-p1.json")?,
+        &["search", "babylon 5 s05"],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let pack = o
+        .out
+        .lines()
+        .find(|l| l.contains("Babylon.5.S05.1080p.WEBRip.x265-RARBG"))
+        .ok_or("pack row")?;
+    assert!(
+        pack.contains("  1080p  hevc  webrip  -  -  rarbg  S05  "),
+        "{pack}"
+    );
+    let lone = o
+        .out
+        .lines()
+        .find(|l| l.contains("E01.Preview.avi"))
+        .ok_or("lone episode row")?;
+    assert!(
+        lone.contains("E01.Preview.avi  -  -  -  -  -  -  E01  "),
+        "{lone}"
+    );
+    Ok(())
+}

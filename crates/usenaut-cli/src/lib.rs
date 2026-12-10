@@ -27,6 +27,8 @@ enum Command {
     Doctor(cmd::doctor::Args),
     /// Search Easynews and print the raw result rows.
     Search(cmd::search::Args),
+    /// Show what the release-name parser finds in one or more names.
+    Parse(cmd::parse::Args),
 }
 
 /// Run the CLI with the given arguments (without the program name) and return the process
@@ -50,5 +52,6 @@ pub fn run(args: &[String], env: EnvLookup<'_>, out: &mut dyn Write, err: &mut d
     match cli.command {
         Command::Doctor(args) => cmd::doctor::run(&args, env, out, err),
         Command::Search(args) => cmd::search::run(&args, env, out, err),
+        Command::Parse(args) => cmd::parse::run(&args, out, err),
     }
 }

@@ -6,6 +6,7 @@ use clap::{Args as ClapArgs, ValueEnum};
 use usenaut_core::config::Config;
 use usenaut_core::easynews::{FileType, HttpsSearch, Row, SearchQuery, search_all};
 use usenaut_core::paths::{self, EnvLookup};
+use usenaut_core::release::{ParsedName, parse};
 use usenaut_core::secrets::Secrets;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -76,7 +77,7 @@ fn execute(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write) -> Result<(), S
 }
 
 /// Result names are untrusted: control characters (terminal escapes) are replaced.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
@@ -93,9 +94,39 @@ fn format_row(n: usize, row: &Row) -> String {
         .alangs
         .as_ref()
         .map_or("-".to_owned(), |l| printable(&l.join(",")));
+    let parsed = parse(&row.name);
+    let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+    let tags = [
+        parsed
+            .resolution
+            .map(|r| format!("{r}p"))
+            .unwrap_or_default(),
+        parsed
+            .codec
+            .map(|c| c.as_str().to_owned())
+            .unwrap_or_default(),
+        parsed
+            .source
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default(),
+        parsed.hdr.join(","),
+        parsed.languages.join(","),
+        parsed.group.clone().unwrap_or_default(),
+    ]
+    .map(|s| printable(&or_dash(s)))
+    .join("  ");
     format!(
-        "{n:>3}  {}{}  {gib:.1} GiB  {res}  {vcodec}  {langs}",
+        "{n:>3}  {}{}  {tags}  {}  {gib:.1} GiB  {res}  {vcodec}  {langs}",
         printable(&row.name),
-        printable(&row.extension)
+        printable(&row.extension),
+        season_episode(&parsed)
     )
+}
+
+/// `S03E01`, `S03E01E02`, `S05` for a season with no episode, `E04` for an episode alone;
+/// empty when the name carries neither.
+fn season_episode(p: &ParsedName) -> String {
+    let season = p.season.map(|s| format!("S{s:02}")).unwrap_or_default();
+    let episodes: String = p.episodes.iter().map(|e| format!("E{e:02}")).collect();
+    format!("{season}{episodes}")
 }
