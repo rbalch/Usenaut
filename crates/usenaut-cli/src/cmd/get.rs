@@ -4,6 +4,7 @@
 //! `usenaut-core`. Nothing downloads without a `--pick`, a typed choice, or a `--yes` that
 //! the user's `on_clear_winner = "auto"` preference honours.
 
+use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use usenaut_core::config::{Config, OnClearWinner, parse_rate};
 use usenaut_core::download::{CancelHandle, ProgressEvent, ProgressSink};
 use usenaut_core::error::Error;
 use usenaut_core::get::{Action, Authorisation, Deps, DownloadOverrides, Session, State, Usenaut};
+use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::Secrets;
@@ -22,6 +24,10 @@ use usenaut_core::secrets::Secrets;
 use super::search::{format_row, printable};
 
 const REFUSAL: &str = "refusing to choose without a terminal: pass --pick N";
+const REFUSAL_REDOWNLOAD: &str =
+    "refusing to choose without a terminal: pass --pick N --redownload";
+/// The exit code of `--pick` on something already downloaded, without `--redownload`.
+const ALREADY_DOWNLOADED: i32 = 3;
 /// The progress line is redrawn at most this often (the last event always draws).
 const REDRAW: Duration = Duration::from_millis(100);
 
@@ -39,12 +45,34 @@ pub struct Args {
     /// Cap the download rate for this run, for example `5MB/s`; replaces `bandwidth_limit`.
     #[arg(long, value_name = "RATE")]
     limit_rate: Option<String>,
+    /// Fetch again something history says was already downloaded.
+    #[arg(long)]
+    redownload: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
 struct Ctx {
     on_clear_winner: OnClearWinner,
     live: bool,
+    /// Has the "history unavailable" line been printed? It is, at most once per run.
+    history_noted: Cell<bool>,
+}
+
+impl Ctx {
+    /// Print `usenaut: history unavailable: <reason>` unless a line already went out.
+    fn note_history(&self, reason: &str, err: &mut dyn Write) {
+        if !self.history_noted.replace(true) {
+            // Ignored on purpose: a broken stderr leaves nowhere to say so.
+            let _ = writeln!(err, "usenaut: history unavailable: {reason}");
+        }
+    }
+
+    /// Print what went wrong with history in `session`, if anything has.
+    fn note_session(&self, session: &Session, err: &mut dyn Write) {
+        if let Some(reason) = &session.history_warning {
+            self.note_history(reason, err);
+        }
+    }
 }
 
 /// Which of the standard streams are terminals. Named, so the two cannot be swapped.
@@ -167,15 +195,25 @@ fn execute(
     )
     .map_err(Stop::failed)?;
     let app = Usenaut::new(config, secrets, prefs, deps);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
     let ctx = Ctx {
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
         live: terminals.output,
+        history_noted: Cell::new(false),
     };
+    // History is a convenience: without it `get` carries on, saying so once.
+    let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
+    let app = match opened {
+        Ok(history) => app.with_history(history),
+        Err(e) => {
+            ctx.note_history(&e.to_string(), err);
+            app
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
     runtime.block_on(drive(&app, args, &ctx, input, terminals.input, out, err))
 }
 
@@ -198,18 +236,45 @@ async fn drive(
     let mut session = with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink))
         .await
         .map_err(Stop::from_error)?;
+    ctx.note_session(&session, err);
 
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
         write_banners(&session, out);
         return finish(&session, out);
     }
-    if args.yes && args.pick.is_none() {
-        let why = match ctx.on_clear_winner {
-            OnClearWinner::Ask => "on_clear_winner is \"ask\"",
-            OnClearWinner::Auto => "there is no clear winner",
-        };
+    // What history says was fetched before. It always needs a "yes" of its own: `--yes`
+    // never stands in for it, only `--redownload` or a typed `y` does.
+    let earlier = session.previous.as_ref().map(earlier_line);
+    if let Some(line) = &earlier {
+        if args.pick.is_some() && !args.redownload {
+            return Err(Stop {
+                code: ALREADY_DOWNLOADED,
+                line: format!("{line}; pass --redownload to fetch again"),
+            });
+        }
         // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "{line}");
+    }
+    if args.redownload {
+        act(app, &mut session, Action::ConfirmRedownload).await?;
+    }
+    if args.yes && args.pick.is_none() {
+        if earlier.is_some() && args.redownload && app.would_fetch_at_once(&session) {
+            // `start_get` never fetches at once on a hit, so this is the pick it would have made.
+            write_banners(&session, out);
+            pick(app, &mut session, 0, PickedBy::Auto, ctx, out).await?;
+            ctx.note_session(&session, err);
+            return finish(&session, out);
+        }
+        let why = if earlier.is_some() && !args.redownload {
+            "already downloaded (pass --redownload)"
+        } else {
+            match ctx.on_clear_winner {
+                OnClearWinner::Ask => "on_clear_winner is \"ask\"",
+                OnClearWinner::Auto => "there is no clear winner",
+            }
+        };
         let _ = writeln!(err, "usenaut: --yes ignored: {why}");
     }
     write_banners(&session, out);
@@ -222,14 +287,56 @@ async fn drive(
                 "usenaut: --pick must be between 1 and {shown}"
             )));
         }
-        pick(app, &mut session, n - 1, ctx, out).await?;
+        pick(app, &mut session, n - 1, PickedBy::PickFlag, ctx, out).await?;
+        ctx.note_session(&session, err);
         return finish(&session, out);
     }
+    let asks_again = earlier.is_some() && !args.redownload;
     if !input_is_tty {
-        return Err(Stop::usage(REFUSAL));
+        return Err(Stop::usage(if asks_again {
+            REFUSAL_REDOWNLOAD
+        } else {
+            REFUSAL
+        }));
+    }
+    if asks_again && !confirmed_again(app, &mut session, input, out).await? {
+        return finish(&session, out);
     }
     prompt_loop(app, &mut session, input, ctx, out, err).await?;
     finish(&session, out)
+}
+
+/// `already downloaded on <date>: <path> (<release>)`, for the earlier download.
+fn earlier_line(previous: &PreviousDownload) -> String {
+    let date = previous.at.split_whitespace().next().unwrap_or("");
+    format!(
+        "already downloaded on {date}: {} ({})",
+        previous.path.display(),
+        printable(&previous.release)
+    )
+}
+
+/// Ask whether to fetch again what was already downloaded. Only `y` says yes: anything else,
+/// or the input ending, skips.
+async fn confirmed_again(
+    app: &Usenaut,
+    session: &mut Session,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool, Stop> {
+    let _ = write!(out, "Fetch it again? [y/N]: ");
+    let _ = out.flush();
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+    if line.trim().eq_ignore_ascii_case("y") {
+        act(app, session, Action::ConfirmRedownload).await?;
+        Ok(true)
+    } else {
+        act(app, session, Action::Skip).await?;
+        Ok(false)
+    }
 }
 
 /// Ask until the user picks, skips or the input ends (which skips).
@@ -262,7 +369,7 @@ async fn prompt_loop(
             Action::Skip
         } else if answer.is_empty() {
             match session.preselected {
-                Some(i) => Action::Pick(i),
+                Some(i) => Action::PickVia(i, PickedBy::EnterOnPreselected),
                 None => continue,
             }
         } else if answer == "m" {
@@ -272,14 +379,15 @@ async fn prompt_loop(
         {
             Action::Explain(n - 1)
         } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
-            Action::Pick(n - 1)
+            Action::PickVia(n - 1, PickedBy::Typed)
         } else {
             let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
             continue;
         };
 
         match action {
-            Action::Pick(i) => pick(app, session, i, ctx, out).await?,
+            Action::Pick(i) => pick(app, session, i, PickedBy::Typed, ctx, out).await?,
+            Action::PickVia(i, by) => pick(app, session, i, by, ctx, out).await?,
             Action::More => {
                 let before = session
                     .shortlist
@@ -304,7 +412,9 @@ async fn prompt_loop(
                 }
             }
             Action::Skip => act(app, session, Action::Skip).await?,
+            Action::ConfirmRedownload => act(app, session, Action::ConfirmRedownload).await?,
         }
+        ctx.note_session(session, err);
     }
     Ok(())
 }
@@ -321,11 +431,12 @@ async fn pick(
     app: &Usenaut,
     session: &mut Session,
     index: usize,
+    by: PickedBy,
     ctx: &Ctx,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     with_progress(out, ctx.live, |sink| {
-        app.act(session, Action::Pick(index), sink)
+        app.act(session, Action::PickVia(index, by), sink)
     })
     .await
     .map_err(Stop::from_error)

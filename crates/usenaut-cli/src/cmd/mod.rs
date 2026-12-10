@@ -4,3 +4,4 @@ pub mod doctor;
 pub mod get;
 pub mod parse;
 pub mod search;
+pub mod why;

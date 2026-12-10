@@ -100,4 +100,8 @@ pub enum Error {
     /// The download was cancelled; the `.part` and its state stay so a rerun resumes.
     #[error("interrupted")]
     Interrupted { bytes_done: u64, total: u64 },
+
+    /// The history database could not be opened, read or written.
+    #[error("{message}")]
+    History { message: String },
 }

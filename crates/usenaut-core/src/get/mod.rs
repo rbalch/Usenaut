@@ -14,14 +14,17 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::Config;
 use crate::download::{
-    CancelHandle, FetchRequest, ProgressEvent, ProgressSink, SegmentOptions, SegmentedTransport,
-    Transport,
+    CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, SegmentOptions,
+    SegmentedTransport, Transport,
 };
 use crate::easynews::{
     Clock, FileType, HttpsSearch, SearchBackend, SearchPage, SearchQuery, SystemClock,
     download_url, search_all,
 };
 use crate::error::{Error, Result};
+use crate::history::{
+    self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
+};
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
 use crate::rank::{Ranking, Scored, rank};
@@ -105,6 +108,12 @@ pub struct Session {
     pub state: State,
     /// The last `Explain`: a breakdown, then the nearest dropped rows.
     pub explanation: Option<Vec<String>>,
+    /// An earlier download of the same movie, from history.
+    pub previous: Option<PreviousDownload>,
+    /// Why history could not be read or written, when it could not.
+    pub history_warning: Option<String>,
+    /// The user said yes to fetching again what history says was already downloaded.
+    confirmed: bool,
     search: Found,
 }
 
@@ -116,6 +125,8 @@ struct Found {
     page: SearchPage,
     ranking: Ranking,
     offset: usize,
+    /// Who said "go" for this get; history records it.
+    auth: Authorisation,
 }
 
 impl Session {
@@ -133,6 +144,7 @@ pub struct Usenaut {
     secrets: Secrets,
     prefs: VideoPrefs,
     deps: Deps,
+    history: Option<History>,
 }
 
 impl Usenaut {
@@ -142,6 +154,16 @@ impl Usenaut {
             secrets,
             prefs,
             deps,
+            history: None,
+        }
+    }
+
+    /// Attach a history store: gets then warn before fetching something already downloaded,
+    /// and record every finished pick. Without one, nothing is looked up or recorded.
+    pub fn with_history(self, history: History) -> Usenaut {
+        Usenaut {
+            history: Some(history),
+            ..self
         }
     }
 
@@ -150,7 +172,9 @@ impl Usenaut {
     ///
     /// With `auth == PreAuthorised`, `on_clear_winner = "auto"` and a clear #1, the winner is
     /// fetched at once (and a failure of that fetch is the error). In every other case the
-    /// session waits in `Choosing`.
+    /// session waits in `Choosing`. So does a session whose movie history says was already
+    /// downloaded: `Session::previous` is set, and no pick fetches until
+    /// [`Action::ConfirmRedownload`].
     pub async fn start_get(
         &self,
         text: &str,
@@ -188,6 +212,9 @@ impl Usenaut {
             banners: Vec::new(),
             state,
             explanation: None,
+            previous: None,
+            history_warning: None,
+            confirmed: false,
             search: Found {
                 text: text.to_owned(),
                 title: naming::title_case(&request.title),
@@ -197,11 +224,16 @@ impl Usenaut {
                 page,
                 ranking,
                 offset: 0,
+                auth,
             },
         };
         session.show(0, self.page_size());
-        if fetch_now {
-            self.act(&mut session, Action::Pick(0), progress).await?;
+        if session.state == State::Choosing {
+            self.look_up_previous(&mut session);
+        }
+        // An earlier download always asks first, whoever pre-authorised this one.
+        if fetch_now && session.previous.is_none() {
+            self.pick(&mut session, 0, PickedBy::Auto, progress).await?;
         }
         Ok(session)
     }
@@ -238,21 +270,130 @@ impl Usenaut {
                 session.explanation =
                     Some(choice::explain(scored, &session.search.ranking.dropped));
             }
-            Action::Pick(i) => {
-                let scored = session
-                    .shortlist
-                    .get(i)
-                    .ok_or(Error::NoSuchChoice { number: i + 1 })?;
-                match self.fetch(&session.search, scored, progress).await {
-                    Ok(path) => session.state = State::Done(path),
-                    Err(e) => {
-                        session.state = State::Failed(e.to_string());
-                        return Err(e);
-                    }
-                }
-            }
+            Action::Pick(i) => self.pick(session, i, PickedBy::Typed, progress).await?,
+            Action::PickVia(i, by) => self.pick(session, i, by, progress).await?,
+            Action::ConfirmRedownload => session.confirmed = true,
         }
         Ok(())
+    }
+
+    /// Would this session's first pick be fetched at once, were it not for an earlier download
+    /// that needs confirming? The same rule `start_get` applies, for an adapter that makes
+    /// the pick itself once the user has confirmed.
+    pub fn would_fetch_at_once(&self, session: &Session) -> bool {
+        choice::fetches_at_once(
+            session.search.auth,
+            self.config.behaviour.on_clear_winner,
+            session.search.ranking.clear_winner,
+        )
+    }
+
+    /// Look the movie up in history, and note what was found (or why it could not be).
+    fn look_up_previous(&self, session: &mut Session) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let found = &session.search;
+        match history.previous_download(MediaKind::Movie, &found.title, found.year, None, None) {
+            Ok(previous) => session.previous = previous,
+            Err(e) => session.history_warning = Some(e.to_string()),
+        }
+    }
+
+    /// Fetch row `index` of the page on show and record it. While history says the movie was
+    /// already downloaded and the user has not confirmed, nothing happens.
+    async fn pick(
+        &self,
+        session: &mut Session,
+        index: usize,
+        by: PickedBy,
+        progress: ProgressSink,
+    ) -> Result<()> {
+        if session.previous.is_some() && !session.confirmed {
+            return Ok(());
+        }
+        let scored = session
+            .shortlist
+            .get(index)
+            .ok_or(Error::NoSuchChoice { number: index + 1 })?
+            .clone();
+        match self.fetch(&session.search, &scored, progress).await {
+            Ok(file) => {
+                session.state = State::Done(file.path.clone());
+                self.record(session, index, by, &scored, &file);
+                Ok(())
+            }
+            Err(e) => {
+                session.state = State::Failed(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Write one choice and the download it led to. Only a finished file gets here. A
+    /// failure is kept in `history_warning` (the latest one wins) and never fails the get.
+    fn record(
+        &self,
+        session: &mut Session,
+        index: usize,
+        by: PickedBy,
+        picked: &Scored,
+        file: &FetchedFile,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let found = &session.search;
+        let at = history::now_utc();
+        let candidates = &found.ranking.candidates;
+        // What the user has seen: every page up to and including the one on show.
+        let seen = (found.offset + session.shortlist.len()).min(candidates.len());
+        let shown: Vec<ShownRow> = candidates[..seen].iter().map(shown_row).collect();
+        let picked_rank = found.offset + index;
+        let choice = ChoiceRecord {
+            at: at.clone(),
+            request: found.text.clone(),
+            shown,
+            picked_rank,
+            overrode: picked_rank != 0,
+            top: candidates
+                .first()
+                .map_or_else(|| shown_row(picked), shown_row),
+            margin: match candidates.as_slice() {
+                [first, second, ..] => Some(first.score - second.score),
+                _ => None,
+            },
+            clear_winner: found.ranking.clear_winner,
+            on_clear_winner: self.config.behaviour.on_clear_winner,
+            authorisation: found.auth,
+            picked_by: by,
+        };
+        let choice_id = match history.record_choice(&choice) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                session.history_warning = Some(e.to_string());
+                None
+            }
+        };
+        let row = &picked.candidate.row;
+        let download = DownloadRecord {
+            at,
+            choice: choice_id,
+            kind: MediaKind::Movie,
+            title: found.title.clone(),
+            year: found.year,
+            season: None,
+            episode: None,
+            path: file.path.clone(),
+            size: file.bytes,
+            release: format!("{}{}", row.name, row.extension),
+            group: picked.candidate.parsed.group.clone(),
+            score: picked.score,
+            breakdown: choice::breakdown(picked),
+        };
+        if let Err(e) = history.record_download(&download) {
+            session.history_warning = Some(e.to_string());
+        }
     }
 
     fn page_size(&self) -> usize {
@@ -261,7 +402,12 @@ impl Usenaut {
 
     /// Fetch `pick` to its Plex path. A refusal re-runs the search once for a fresh sig and
     /// retries once; a second refusal is `AuthExpired`.
-    async fn fetch(&self, found: &Found, pick: &Scored, progress: ProgressSink) -> Result<PathBuf> {
+    async fn fetch(
+        &self,
+        found: &Found,
+        pick: &Scored,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
         let row = &pick.candidate.row;
         let root = expand_tilde(&self.config.downloads.movies, &self.deps.home);
         let mut target = naming::movie_target(
@@ -289,7 +435,7 @@ impl Usenaut {
             .await
         {
             Err(Error::AuthOrStaleSig) => {}
-            done => return done.map(|f| f.path),
+            done => return done,
         }
         let query = SearchQuery::new(found.text.clone(), FileType::Video);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
@@ -303,7 +449,7 @@ impl Usenaut {
             .await
         {
             Err(Error::AuthOrStaleSig) => Err(Error::AuthExpired),
-            done => done.map(|f| f.path),
+            done => done,
         }
     }
 
@@ -335,5 +481,13 @@ impl Usenaut {
                 ..event
             });
         })
+    }
+}
+
+/// A row of the shortlist as history keeps it.
+fn shown_row(scored: &Scored) -> ShownRow {
+    ShownRow {
+        name: scored.candidate.row.name.clone(),
+        score: scored.score,
     }
 }
