@@ -259,6 +259,30 @@ ok   easynews  search answered
 ok   llm  configured, answers
 ```
 
+## Install on NixOS
+
+Add Usenaut as a flake input and enable the module:
+
+```nix
+# flake.nix
+{
+  inputs.usenaut.url = "github:rbalch/Usenaut";   # tracks main, which moves only on releases
+
+  outputs = { nixpkgs, usenaut, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      modules = [
+        usenaut.nixosModules.default
+        { programs.usenaut.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+Update with `nix flake update usenaut`. Once releases exist, pin one with
+`github:rbalch/Usenaut/v2026.12.9`. There is no binary cache, so the box compiles Usenaut
+on update. Config, secrets and prefs still live in `~/.config/usenaut/`.
+
 ## Development
 
 Tools come from the tracked `flake.nix`: `direnv allow` once, or prefix commands with

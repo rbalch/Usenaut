@@ -10,10 +10,19 @@ use std::io::{BufRead, Write};
 use clap::{Parser, Subcommand, error::ErrorKind};
 use usenaut_core::paths::EnvLookup;
 
+/// The version string: the `USENAUT_VERSION` stamped in by the Nix build, or
+/// `<CARGO_PKG_VERSION>-dev` for a plain cargo build.
+pub const fn version() -> &'static str {
+    match option_env!("USENAUT_VERSION") {
+        Some(v) => v,
+        None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "usenaut",
-    version,
+    version = version(),
     about = "A preference-aware Easynews client"
 )]
 struct Cli {
