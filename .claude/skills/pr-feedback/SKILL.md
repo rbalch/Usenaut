@@ -278,6 +278,11 @@ For each PR, from the bottom of the stack up:
    git -C <wt> commit -C ${old[<branch>]} --edit   # add a Changed bullet per fix
    ```
 
+   Before pushing, check that the squash carries exactly the reviewed change, as `orchestrate`
+   step 4.2 says (`git patch-id --stable` of `HEAD^..HEAD` against the reviewed range). The
+   reviewed range is `${old[<branch>]}^..<builder-tip>`, the PR's old commit plus the builder's
+   fixes; for a chore PR that folds in its triage, commit the triage edits first so the range
+   has a tip.
    Cherry-pick, not fast-forward, because a restack below may already have moved this
    branch. Before each cherry-pick, print `git log --oneline <range>` and check it lists
    exactly the builder's commits. The squash body keeps the *Changed / Why / Watch out* shape from
