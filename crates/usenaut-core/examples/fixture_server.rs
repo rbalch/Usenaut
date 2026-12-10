@@ -1,7 +1,7 @@
 //! An offline stand-in for the Easynews search endpoint, for the Try it steps.
 //!
 //! ```text
-//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R]
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off]
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
@@ -24,6 +24,11 @@
 //!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
+//!
+//! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]` or
+//! the `[llm.advice]` table of the routes file as the message content, chosen by the request's
+//! `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -42,6 +47,43 @@ struct Routes {
     empty: String,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
+    #[serde(default)]
+    llm: LlmRoutes,
+}
+
+/// The canned answers of the LLM stand-in, by the name of the schema asked for.
+#[derive(Deserialize, Default)]
+struct LlmRoutes {
+    request: Option<toml::Value>,
+    advice: Option<toml::Value>,
+}
+
+/// `POST /v1/chat/completions`: the canned content for the schema named in the request.
+struct Chat {
+    routes: LlmRoutes,
+    /// `--llm off`: every call fails.
+    off: bool,
+}
+
+impl Respond for Chat {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.off {
+            return ResponseTemplate::new(503);
+        }
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
+            Some("request") => self.routes.request.as_ref(),
+            Some("advice") => self.routes.advice.as_ref(),
+            _ => None,
+        };
+        let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
+            return ResponseTemplate::new(404);
+        };
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}}]
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,6 +295,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut port: u16 = 8765;
     let mut scale: u64 = 1;
     let mut rate: Option<u64> = None;
+    let mut llm_off = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -271,11 +314,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
                 );
             }
+            "--llm" => {
+                llm_off = match args.next().ok_or("--llm needs on or off")?.as_str() {
+                    "on" => false,
+                    "off" => true,
+                    other => return Err(format!("--llm {other:?} is not on or off").into()),
+                };
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
-    let routes_file = routes_file
-        .ok_or("usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R]")?;
+    let routes_file = routes_file.ok_or(
+        "usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R] [--llm on|off]",
+    )?;
     let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
         .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
 
@@ -326,6 +377,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "object": "list",
             "data": [{"id": "fixture-model", "object": "model"}]
         })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(Chat {
+            routes: routes.llm,
+            off: llm_off,
+        })
         .mount(&server)
         .await;
 

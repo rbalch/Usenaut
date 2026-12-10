@@ -4,7 +4,7 @@ use super::Candidate;
 use super::candidate::{language_code, language_name};
 use crate::prefs::VideoPrefs;
 use crate::release::title_matches;
-use crate::request::{Request, RequestKind};
+use crate::request::{Overrides, Request, RequestKind};
 
 /// Every rule `c` fails for `request`, in a fixed order; empty means it passes. A reason
 /// never depends on which check ran first, because every check runs.
@@ -41,7 +41,39 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
         out.push("title mismatch".to_owned());
     }
     out.extend(tv_reason(c, request));
+    if excluded_by_request(c, &request.overrides) {
+        out.push("excluded by request".to_owned());
+    }
     out
+}
+
+/// Does the user's own wording (`not 4k`, `under 10gb`) rule `c` out? A row whose resolution
+/// is unknown is never excluded by a resolution limit. 480 stands for SD: every known
+/// resolution below 720.
+fn excluded_by_request(c: &Candidate, o: &Overrides) -> bool {
+    if let Some(height) = c.resolution {
+        let named = |limit: u16| {
+            if limit <= 480 {
+                height < 720
+            } else {
+                height == limit
+            }
+        };
+        if o.exclude_resolutions.iter().any(|&limit| named(limit)) {
+            return true;
+        }
+        let above_cap = |cap: u16| {
+            if cap <= 480 {
+                height >= 720
+            } else {
+                height > cap
+            }
+        };
+        if o.max_resolution.is_some_and(above_cap) {
+            return true;
+        }
+    }
+    o.max_size_gb.is_some_and(|max| c.size_gib > max)
 }
 
 /// `too large` and `too small`, from the global limits with the media-kind overrides applied.

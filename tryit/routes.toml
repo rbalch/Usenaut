@@ -20,3 +20,22 @@ file = "docs/specs/easynews-api/fixtures/tv-babylon5-s03e02.json"
 query = "babylon 5 s05"
 page = 1
 file = "docs/specs/easynews-api/fixtures/season-babylon5-s05-p1.json"
+
+# The LLM stand-in (`POST /v1/chat/completions`): each table is the object returned as
+# `message.content`, chosen by the schema name the request asks for. The canned request is the
+# Movie `dune part two` without 2160p. The canned advice is written for the one deterministic
+# near-tie: under `--scale 1000`, `dune part two` ranks ildragonero2 (37) and Kebab (31) within
+# the default margin of 10, and the 720p avi (13) outside it, so c1 is ildragonero2 and c2 Kebab.
+[llm.request]
+kind = "Movie"
+title = "dune part two"
+latest_season = false
+
+[llm.request.overrides]
+exclude_resolutions = ["2160p"]
+
+[llm.advice]
+picks = [
+  { id = "c2", reason = "canned: 2160p WEB-DL beats 1080p" },
+  { id = "c1", reason = "canned: 1080p x264" },
+]

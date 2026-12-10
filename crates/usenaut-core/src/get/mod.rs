@@ -12,7 +12,7 @@ mod naming;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use crate::config::Config;
+use crate::config::{BehaviourConfig, Config};
 use crate::download::{
     CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, SegmentOptions,
     SegmentedTransport, Transport,
@@ -25,10 +25,11 @@ use crate::error::{Error, Result};
 use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
+use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, Scored, rank};
-use crate::request::{RequestKind, parse_request};
+use crate::rank::{Ranking, Scored, apply_advice, near_ties, rank};
+use crate::request::{Request, RequestKind, parse_request_llm, refine_overrides, search_text};
 use crate::secrets::{EasynewsCredentials, Secrets};
 
 pub use choice::{Action, State};
@@ -44,6 +45,8 @@ pub struct Deps {
     pub clock: Arc<dyn Clock>,
     /// What a leading `~` in a downloads directory means.
     pub home: PathBuf,
+    /// The LLM adviser; `None` means it is off (`--no-llm`), and nothing is said about it.
+    pub llm: Option<Arc<dyn LlmClient>>,
 }
 
 /// What one run may change about how downloads happen.
@@ -61,6 +64,7 @@ impl Deps {
         credentials: &EasynewsCredentials,
         home: PathBuf,
         overrides: DownloadOverrides,
+        llm: Option<Arc<dyn LlmClient>>,
     ) -> Result<Deps> {
         let clock = Arc::new(SystemClock::new());
         let options = SegmentOptions {
@@ -84,6 +88,7 @@ impl Deps {
             )?),
             clock,
             home,
+            llm,
         })
     }
 }
@@ -103,8 +108,13 @@ pub struct Session {
     pub shortlist: Vec<Scored>,
     /// `Some(0)` when the first page's #1 is a clear winner.
     pub preselected: Option<usize>,
-    /// Notices to show before the shortlist; none yet.
+    /// Notices to show before the shortlist.
     pub banners: Vec<String>,
+    /// What the LLM advised about the near-ties, when there were near-ties to advise on.
+    pub advice: Option<Advice>,
+    /// The clause of the request the rules could not read and left out of the search; the
+    /// words that made the LLM necessary when there was no clause.
+    pub ignored_clause: Option<String>,
     pub state: State,
     /// The last `Explain`: a breakdown, then the nearest dropped rows.
     pub explanation: Option<Vec<String>>,
@@ -114,12 +124,22 @@ pub struct Session {
     pub history_warning: Option<String>,
     /// The user said yes to fetching again what history says was already downloaded.
     confirmed: bool,
+    /// The session's LLM, behind its own `Tripping`: one failure ends its use for the session.
+    llm: Option<Arc<dyn LlmClient>>,
+    /// Has the one banner about a failed LLM call been added?
+    llm_failure_noted: bool,
     search: Found,
 }
 
 /// What the search found, kept to page through and to download from.
 struct Found {
+    request: Request,
+    /// What the user typed; history keeps it.
     text: String,
+    /// What Easynews is sent, now and when a sig has gone stale.
+    query: String,
+    /// The hash of the row `Explain` last described.
+    explained: Option<String>,
     title: String,
     year: Option<u16>,
     page: SearchPage,
@@ -130,6 +150,47 @@ struct Found {
 }
 
 impl Session {
+    /// The request as parsed, with every `Refine` merged in.
+    pub fn request(&self) -> &Request {
+        &self.search.request
+    }
+
+    /// The LLM's one-line reason for row `index` of the page on show, when it advised that row.
+    pub fn reason(&self, index: usize) -> Option<&str> {
+        let rank = self.search.offset.checked_add(index)?;
+        self.advice.as_ref()?.reason_for(rank)
+    }
+
+    /// Say once that the LLM failed, worded by that first failure, ahead of the other
+    /// banners. `Disabled` is the user's choice and says nothing.
+    fn note_llm_failure(&mut self, reason: RulesOnlyReason, ignored: Option<&str>) {
+        if self.llm_failure_noted {
+            return;
+        }
+        if let Some(line) = reason.banner(ignored) {
+            self.llm_failure_noted = true;
+            self.banners.insert(0, line);
+        }
+    }
+
+    /// Add `line` to the banners unless it is already there.
+    fn note(&mut self, line: String) {
+        if !self.banners.contains(&line) {
+            self.banners.push(line);
+        }
+    }
+
+    /// Note a failed piece of advice, if it was one.
+    fn note_advice(&mut self) {
+        if let Some(Advice {
+            source: AdviceSource::RulesOnly(reason),
+            ..
+        }) = self.advice
+        {
+            self.note_llm_failure(reason, None);
+        }
+    }
+
     /// Put the page starting at `offset` on show.
     fn show(&mut self, offset: usize, size: usize) {
         let all = &self.search.ranking.candidates;
@@ -145,6 +206,26 @@ pub struct Usenaut {
     prefs: VideoPrefs,
     deps: Deps,
     history: Option<History>,
+}
+
+/// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
+/// says. Fewer than two near-ties is no question and no advice. The LLM never adds, removes or
+/// re-scores a row. Both `get` and `search` rank through here.
+pub async fn advised(
+    llm: Option<&dyn LlmClient>,
+    ranking: Ranking,
+    behaviour: &BehaviourConfig,
+) -> (Ranking, Option<Advice>) {
+    let near = near_ties(
+        &ranking,
+        behaviour.clear_winner_margin,
+        behaviour.max_choices.max(1),
+    );
+    if near.len() < 2 {
+        return (ranking, None);
+    }
+    let advice = advise(llm, &near).await;
+    (apply_advice(ranking, &advice), Some(advice))
 }
 
 impl Usenaut {
@@ -181,16 +262,24 @@ impl Usenaut {
         auth: Authorisation,
         progress: ProgressSink,
     ) -> Result<Session> {
-        let request = parse_request(text);
+        let llm = self.session_llm();
+        let parsed = parse_request_llm(text, llm.as_deref()).await;
+        let request = parsed.request.clone();
         if request.kind != RequestKind::Movie {
             return Err(Error::Unsupported {
                 what: "TV is not supported yet".to_owned(),
             });
         }
-        // The text goes to Easynews unchanged; the parsed request only filters and scores.
-        let query = SearchQuery::new(text, FileType::Video);
-        let page = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
+        // Easynews is sent the title words, never a clause of limits.
+        let query = search_text(&request);
+        let page = search_all(
+            &*self.deps.search,
+            &SearchQuery::new(query.clone(), FileType::Video),
+            SEARCH_PAGES,
+        )
+        .await?;
         let ranking = rank(&page.rows, &request, &self.prefs, &self.config.behaviour);
+        let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
 
         let state = if page.rows.is_empty() {
             State::Failed("no results".to_owned())
@@ -210,13 +299,20 @@ impl Usenaut {
             shortlist: Vec::new(),
             preselected,
             banners: Vec::new(),
+            advice,
+            ignored_clause: parsed.ignored_clause.clone(),
             state,
             explanation: None,
             previous: None,
             history_warning: None,
             confirmed: false,
+            llm,
+            llm_failure_noted: false,
             search: Found {
+                request: request.clone(),
                 text: text.to_owned(),
+                query,
+                explained: None,
                 title: naming::title_case(&request.title),
                 year: request
                     .year
@@ -228,6 +324,13 @@ impl Usenaut {
             },
         };
         session.show(0, self.page_size());
+        if let Some(reason) = parsed.degraded {
+            session.note_llm_failure(reason, parsed.ignored_clause.as_deref());
+        }
+        session.note_advice();
+        for note in parsed.notes {
+            session.note(note);
+        }
         if session.state == State::Choosing {
             self.look_up_previous(&mut session);
         }
@@ -269,12 +372,76 @@ impl Usenaut {
                     .ok_or(Error::NoSuchChoice { number: i + 1 })?;
                 session.explanation =
                     Some(choice::explain(scored, &session.search.ranking.dropped));
+                session.search.explained = Some(scored.candidate.row.hash.clone());
             }
             Action::Pick(i) => self.pick(session, i, PickedBy::Typed, progress).await?,
             Action::PickVia(i, by) => self.pick(session, i, by, progress).await?,
             Action::ConfirmRedownload => session.confirmed = true,
+            Action::Refine(text) => self.refine(session, &text).await,
         }
         Ok(())
+    }
+
+    /// The session's LLM: the one in the deps behind a fresh `Tripping`, so a down LLM costs
+    /// one failure for the whole session.
+    fn session_llm(&self) -> Option<Arc<dyn LlmClient>> {
+        let inner = self.deps.llm.clone()?;
+        Some(Arc::new(Tripping::new(inner)))
+    }
+
+    async fn advise_ranking(
+        &self,
+        llm: Option<&dyn LlmClient>,
+        ranking: Ranking,
+    ) -> (Ranking, Option<Advice>) {
+        advised(llm, ranking, &self.config.behaviour).await
+    }
+
+    /// Re-rank the rows already found with `text`'s limits added, then re-advise.
+    async fn refine(&self, session: &mut Session, text: &str) {
+        let llm = session.llm.clone();
+        let refinement = refine_overrides(text, llm.as_deref()).await;
+        if let Some(reason) = refinement.degraded {
+            session.note_llm_failure(reason, None);
+        }
+        for note in refinement.notes {
+            session.note(note);
+        }
+        let found = &mut session.search;
+        let before = found.request.overrides.clone();
+        found.request.overrides = before.clone().merge(&refinement.overrides);
+        let ranking = rank(
+            &found.page.rows,
+            &found.request,
+            &self.prefs,
+            &self.config.behaviour,
+        );
+        if ranking.candidates.is_empty() {
+            // A limit that leaves nothing is not applied: the list stays as it was.
+            found.request.overrides = before;
+            session.note(format!("nothing matched \"{}\"; kept the list", text));
+            return;
+        }
+        let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        session.advice = advice;
+        session.note_advice();
+        session.preselected = ranking.clear_winner.then_some(0);
+        session.search.ranking = ranking;
+        session.show(0, self.page_size());
+        // An explanation is made again from the new ranking, if its row is still on show.
+        session.explanation = None;
+        if let Some(hash) = session.search.explained.take()
+            && let Some(at) = session
+                .shortlist
+                .iter()
+                .position(|s| s.candidate.row.hash == hash)
+        {
+            session.explanation = Some(choice::explain(
+                &session.shortlist[at],
+                &session.search.ranking.dropped,
+            ));
+            session.search.explained = Some(hash);
+        }
     }
 
     /// Would this session's first pick be fetched at once, were it not for an earlier download
@@ -437,7 +604,7 @@ impl Usenaut {
             Err(Error::AuthOrStaleSig) => {}
             done => return done,
         }
-        let query = SearchQuery::new(found.text.clone(), FileType::Video);
+        let query = SearchQuery::new(found.query.clone(), FileType::Video);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);

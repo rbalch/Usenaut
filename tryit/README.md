@@ -18,3 +18,12 @@ request carries an `Authorization` header. A real movie is far too big to serve,
 responses and in what is served. Scaled sizes fall outside the size bands, so the ranking under
 `--scale` can differ from the unscaled one; use scaled runs to check naming and bytes, not which
 row wins. Downloads land under `/tmp/usenaut-tryit/`; `rm -rf` it for a clean start.
+
+The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`
+or `[llm.advice]` table of `routes.toml` (each is the object returned as `message.content`),
+chosen by the schema name the request asks for (`request` or `advice`). The Try-it config already
+points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
+`dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
+one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside
+the default margin of 10). Add `--llm off` to make the LLM path fail, so the offline banner shows;
+`--no-llm` on `get` and `search` skips the LLM from the CLI's side.

@@ -1,12 +1,16 @@
 //! Acceptance tests for G-04, the use case: `start_get` and `act` for a movie, over fakes only.
 //! Nothing here touches the network or the clock.
 
+#[path = "support/fake_llm.rs"]
+mod fake_llm;
 mod support;
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use fake_llm::FakeLlm;
+use serde_json::{Value, json};
 use support::{FakeClock, FakeSearch, FakeTransport, fixture_page};
 use usenaut_core::config::Config;
 use usenaut_core::download::{ProgressEvent, ProgressSink};
@@ -14,6 +18,7 @@ use usenaut_core::easynews::SearchPage;
 use usenaut_core::error::Error as CoreError;
 use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
 use usenaut_core::history::{DownloadRecord, History, MediaKind, PickedBy};
+use usenaut_core::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Unreachable};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
 
@@ -65,6 +70,17 @@ fn rig_clocked(
     failures: Vec<CoreError>,
     step_secs: u64,
 ) -> Result<Rig, Box<dyn Error>> {
+    rig_full(extra, page, failures, step_secs, None)
+}
+
+/// As `rig_clocked`, with an LLM (or none).
+fn rig_full(
+    extra: &str,
+    page: SearchPage,
+    failures: Vec<CoreError>,
+    step_secs: u64,
+    llm: Option<Arc<dyn LlmClient>>,
+) -> Result<Rig, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let config = Config::from_toml_str(&format!(
         "[downloads]\nmovies = \"{}/movies\"\n{extra}",
@@ -88,6 +104,7 @@ fn rig_clocked(
             transport: transport.clone(),
             clock: Arc::new(FakeClock::new(step_secs)),
             home: tmp.path().join("home"),
+            llm,
         },
     );
     Ok(Rig {
@@ -564,6 +581,7 @@ async fn a_leading_tilde_in_the_movies_directory_is_the_home_directory() -> Test
             transport: transport.clone(),
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().to_path_buf(),
+            llm: None,
         },
     );
     let mut s = app
@@ -661,6 +679,7 @@ async fn rates_for_reports(bytes_done: Vec<u64>) -> Result<Vec<f64>, Box<dyn Err
             transport: Arc::new(FakeTransport::failing(Vec::new()).reporting(bytes_done)),
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().join("home"),
+            llm: None,
         },
     );
     let mut s = app
@@ -757,6 +776,7 @@ async fn a_refusal_when_the_fresh_search_no_longer_lists_the_release_is_release_
             transport: transport.clone(),
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().to_path_buf(),
+            llm: None,
         },
     );
     let mut s = app
@@ -1327,5 +1347,439 @@ async fn would_fetch_at_once_follows_the_authorisation_the_preference_and_the_wi
         assert_eq!(s.state, State::Choosing);
         assert_eq!(r.app.would_fetch_at_once(&s), expected, "{extra} {auth:?}");
     }
+    Ok(())
+}
+
+// ---- G-07: the LLM as an adviser, Refine, and the offline banner ----
+
+const ILD: &str = "Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2";
+const OFFLINE: &str = "LLM offline: rule-based ranking";
+const DISCARDED: &str = "LLM advice discarded: rule-based ranking";
+
+fn llm_rig(extra: &str, llm: &Arc<FakeLlm>) -> Result<Rig, Box<dyn Error>> {
+    let llm: Arc<dyn LlmClient> = llm.clone();
+    rig_full(extra, dune_page()?, Vec::new(), 1, Some(llm))
+}
+
+fn margin(m: u32) -> String {
+    format!("[behaviour]\nclear_winner_margin = {m}.0\n")
+}
+
+/// The valid re-order of the two near-ties: c2 (ildragonero2) first.
+fn reorder() -> Value {
+    json!({"picks": [{"id": "c2", "reason": "B reason"}, {"id": "c1", "reason": "A reason"}]})
+}
+
+/// The `c<N>` ids a prompt names, sorted.
+fn prompt_ids(prompt: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let re = regex::Regex::new(r"\bc\d+\b")?;
+    let mut ids: Vec<String> = re
+        .find_iter(prompt)
+        .map(|m| m.as_str().to_owned())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn resolutions(s: &Session) -> Vec<Option<u16>> {
+    s.shortlist.iter().map(|c| c.candidate.resolution).collect()
+}
+
+#[tokio::test]
+async fn refine_no_2160p_re_ranks_the_rows_already_found_with_the_llm_down() -> TestResult {
+    let fake = Arc::new(FakeLlm::down());
+    let r = llm_rig("", &fake)?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(resolutions(&s), [Some(2160), Some(1080), Some(720)]);
+    r.app
+        .act(&mut s, Action::Refine("no 2160p".to_owned()), noop())
+        .await?;
+    assert_eq!(names(&s), [ILD, "Dune - Part two"]);
+    assert_eq!(resolutions(&s), [Some(1080), Some(720)]);
+    assert_eq!(s.request().overrides.exclude_resolutions, [2160]);
+    assert_eq!(s.state, State::Choosing);
+    assert_eq!(r.search.calls(), 1, "no second search");
+    assert!(fake.calls().is_empty(), "the regex understood it");
+    assert!(s.banners.is_empty(), "{:?}", s.banners);
+
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(
+        r.transport.seen()[0].expected_size,
+        s.shortlist[0].candidate.row.raw_size
+    );
+    assert_ne!(r.transport.seen()[0].expected_size, KEBAB_SIZE);
+    Ok(())
+}
+
+/// The Dune page with a twin of ildragonero2's row, so removing Kebab leaves two even rows.
+fn twin_page() -> Result<SearchPage, Box<dyn Error>> {
+    let mut page = dune_page()?;
+    let mut twin = page
+        .rows
+        .iter()
+        .find(|row| row.name == ILD)
+        .ok_or("no ildragonero2 row")?
+        .clone();
+    twin.name = ILD.replace("ildragonero2", "ildragonero3");
+    twin.hash = "twintwintwintwintwintwintwintwi".to_owned();
+    page.rows.push(twin);
+    Ok(page)
+}
+
+#[tokio::test]
+async fn a_refine_that_removes_the_clear_winner_leaves_nothing_preselected_on_page_0() -> TestResult
+{
+    // 51 - 37 = 14 is exactly the margin: Kebab is a clear winner until it is removed.
+    let r = rig_full(
+        &format!("{}max_choices = 2\n", margin(14)),
+        twin_page()?,
+        Vec::new(),
+        1,
+        None,
+    )?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(s.preselected, Some(0));
+    r.app.act(&mut s, Action::More, noop()).await?;
+    assert_eq!(s.preselected, None);
+    assert!(names(&s)[0].contains("ildragonero3"), "{:?}", names(&s));
+
+    r.app
+        .act(&mut s, Action::Refine("no 2160p".to_owned()), noop())
+        .await?;
+    assert_eq!(s.shortlist.len(), 2, "back on page 0, two to a page");
+    assert_eq!(s.shortlist[0].score, s.shortlist[1].score);
+    assert_eq!(s.preselected, None, "the new #1 is no clear winner");
+    assert_eq!(s.state, State::Choosing);
+    assert!(names(&s)[0].contains("ildragonero2"), "{:?}", names(&s));
+
+    // An explanation made before a Refine is made again from the new ranking.
+    r.app.act(&mut s, Action::Explain(0), noop()).await?;
+    r.app
+        .act(&mut s, Action::Refine("no 720p".to_owned()), noop())
+        .await?;
+    let lines = s.explanation.clone().unwrap_or_default();
+    assert!(
+        lines.iter().any(|l| l.contains("total")),
+        "recomputed: {lines:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refine_that_leaves_one_survivor_makes_it_the_clear_winner() -> TestResult {
+    let r = rig("[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 1000000.0\n")?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::PreAuthorised, noop())
+        .await?;
+    assert_eq!(s.preselected, None);
+    assert!(!r.app.would_fetch_at_once(&s));
+    r.app
+        .act(&mut s, Action::Refine("no 2160p".to_owned()), noop())
+        .await?;
+    assert_eq!(
+        s.preselected, None,
+        "37 against 13 is no clear winner at that margin"
+    );
+    assert!(!r.app.would_fetch_at_once(&s));
+    r.app
+        .act(&mut s, Action::Refine("no 720p".to_owned()), noop())
+        .await?;
+    assert_eq!(s.shortlist.len(), 1);
+    assert_eq!(s.preselected, Some(0));
+    assert!(
+        r.app.would_fetch_at_once(&s),
+        "in step with the new clear winner"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_the_llm_down_the_clause_is_ignored_one_banner_says_so_and_pick_still_downloads()
+-> TestResult {
+    let fake = Arc::new(FakeLlm::down());
+    let r = llm_rig("", &fake)?;
+    let mut s = r
+        .app
+        .start_get("dune part two but not 4k", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    assert_eq!(s.banners, [format!("{OFFLINE} (ignored: \"but not 4k\")")]);
+    assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
+    assert_eq!(
+        names(&s).first(),
+        Some(&KEBAB),
+        "the clause was ignored, so Kebab stays"
+    );
+    assert_eq!(
+        fake.calls().len(),
+        1,
+        "one call; the advice step is skipped"
+    );
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    assert_eq!(r.transport.fetches(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_llm_that_understood_the_clause_removes_the_rows_it_excludes() -> TestResult {
+    let answer = json!({"kind": "Movie", "title": "dune part two", "latest_season": false,
+        "overrides": {"exclude_resolutions": ["2160p"], "max_resolution": null, "max_size_gb": null}});
+    let fake = Arc::new(FakeLlm::by_schema(Some(answer), None));
+    let r = llm_rig("", &fake)?;
+    let s = r
+        .app
+        .start_get("dune part two but not 4k", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(r.search.queries(), ["dune part two"], "never the clause");
+    assert_eq!(names(&s), [ILD, "Dune - Part two"]);
+    assert!(s.banners.is_empty());
+    assert_eq!(s.request().overrides.exclude_resolutions, [2160]);
+    assert_eq!(s.ignored_clause, None);
+    assert_eq!(fake.calls().len(), 1, "a clear winner needs no advice call");
+    assert_eq!(s.advice, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn near_ties_are_sent_in_one_call_and_a_valid_reorder_is_shown_with_its_reasons() -> TestResult
+{
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(reorder())));
+    let r = llm_rig(&margin(20), &fake)?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].schema_name, "advice");
+    assert_eq!(
+        prompt_ids(&calls[0].user)?,
+        ["c1", "c2"],
+        "the avi at 13 is outside the margin"
+    );
+    assert!(calls[0].system.to_lowercase().contains("untrusted"));
+    assert!(calls[0].schema.to_string().contains("picks"));
+    assert_eq!(names(&s), [ILD, KEBAB, "Dune - Part two"]);
+    assert_eq!(
+        s.advice,
+        Some(Advice {
+            source: AdviceSource::Llm,
+            order: vec![1, 0],
+            reasons: vec!["B reason".to_owned(), "A reason".to_owned()],
+        })
+    );
+    assert_eq!(s.reason(0), Some("B reason"));
+    assert_eq!(s.reason(1), Some("A reason"));
+    assert_eq!(s.reason(2), None);
+    assert!(s.banners.is_empty());
+    assert_eq!(s.preselected, None, "advice never makes a clear winner");
+    assert_eq!(s.shortlist[0].score, 37);
+    assert_eq!(s.shortlist[1].score, 51, "scores are not changed");
+
+    // The cap, not the margin, limits what is sent.
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(reorder())));
+    let r = llm_rig(&format!("{}max_choices = 2\n", margin(40)), &fake)?;
+    r.app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(prompt_ids(&fake.calls()[0].user)?, ["c1", "c2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn advice_that_repeats_an_id_is_discarded_with_a_banner_and_the_rule_order_stays()
+-> TestResult {
+    let repeated = json!({"picks": [{"id": "c1", "reason": "x"}, {"id": "c1", "reason": "y"}]});
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(repeated)));
+    let r = llm_rig(&margin(20), &fake)?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(names(&s), [KEBAB, ILD, "Dune - Part two"]);
+    assert_eq!(s.banners, [DISCARDED]);
+    assert_eq!(
+        s.advice.as_ref().map(|a| a.source),
+        Some(AdviceSource::RulesOnly(RulesOnlyReason::Invalid))
+    );
+    assert_eq!(s.reason(0), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_margin_equal_to_the_gap_is_a_clear_winner_with_no_advice_call() -> TestResult {
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(reorder())));
+    let r = llm_rig(&margin(14), &fake)?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert!(fake.calls().is_empty());
+    assert_eq!(s.advice, None);
+    assert_eq!(s.reason(0), None);
+    assert_eq!(s.preselected, Some(0));
+    assert_eq!(names(&s).first(), Some(&KEBAB));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_down_llm_costs_one_call_for_the_whole_session() -> TestResult {
+    let fake = Arc::new(FakeLlm::down());
+    let r = llm_rig(&margin(20), &fake)?;
+    let mut s = r
+        .app
+        .start_get("dune part two but not 4k", Authorisation::Asked, noop())
+        .await?;
+    r.app
+        .act(&mut s, Action::Refine("nothing huge".to_owned()), noop())
+        .await?;
+    assert_eq!(
+        fake.calls().len(),
+        1,
+        "the advice and the Refine calls are skipped"
+    );
+    assert_eq!(s.banners.len(), 1, "{:?}", s.banners);
+    assert_eq!(
+        s.advice.as_ref().map(|a| a.source),
+        Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_history_measures_a_pick_against_the_advised_order() -> TestResult {
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(reorder())));
+    let mut r = llm_rig(&margin(20), &fake)?;
+    let db = r.tmp.path().join("history.sqlite");
+    r.app = r.app.with_history(History::open(&db)?);
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    let got = History::open(&db)?.recent_overrides(5)?;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].picked_rank, 1);
+    assert!(got[0].overrode);
+    assert_eq!(got[0].top.name, ILD, "the advised #1");
+    assert_eq!(got[0].top.score, 37);
+    assert_eq!(got[0].margin, Some(-14));
+    assert_eq!(got[0].shown[0].name, ILD);
+    assert_eq!(got[0].request, "dune part two");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_client_gives_rules_only_with_its_banner_and_pick_still_downloads()
+-> TestResult {
+    let llm: Arc<dyn LlmClient> = Arc::new(Unreachable);
+    let r = rig_full(&margin(20), dune_page()?, Vec::new(), 1, Some(llm))?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(
+        s.advice.as_ref().map(|a| a.source),
+        Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))
+    );
+    assert_eq!(s.banners, [OFFLINE]);
+    assert_eq!(names(&s).first(), Some(&KEBAB));
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_llm_at_all_is_silent_and_a_request_is_searched_without_its_year() -> TestResult {
+    let r = rig("")?;
+    let s = r
+        .app
+        .start_get("dune part two 2024", Authorisation::Asked, noop())
+        .await?;
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    assert!(s.banners.is_empty());
+    assert_eq!(s.advice, None);
+    assert_eq!(s.ignored_clause, None);
+
+    let r = rig(&margin(20))?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.banners.is_empty(), "off by choice says nothing");
+    assert_eq!(
+        s.advice.as_ref().map(|a| a.source),
+        Some(AdviceSource::RulesOnly(RulesOnlyReason::Disabled))
+    );
+
+    let r = rig("")?;
+    let s = r
+        .app
+        .start_get("dune part two but not 4k", Authorisation::Asked, noop())
+        .await?;
+    assert!(s.banners.is_empty());
+    assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explanation_follows_its_row_through_a_refine_and_goes_with_a_removed_row() -> TestResult
+{
+    let r = rig("")?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    // ildragonero2 (37) is row 2 now; after the Refine it is still row 2 of [Kebab, ild].
+    r.app.act(&mut s, Action::Explain(1), noop()).await?;
+    r.app
+        .act(&mut s, Action::Refine("no 720p".to_owned()), noop())
+        .await?;
+    let lines = s.explanation.clone().ok_or("the explanation was dropped")?;
+    assert!(lines.iter().any(|l| l == "= 37 total"), "{lines:?}");
+
+    // Kebab (51) is explained, then removed by the Refine: there is no explanation left.
+    let r = rig("")?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    r.app.act(&mut s, Action::Explain(0), noop()).await?;
+    assert!(s.explanation.is_some());
+    r.app
+        .act(&mut s, Action::Refine("no 2160p".to_owned()), noop())
+        .await?;
+    assert_eq!(s.explanation, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refine_that_leaves_nothing_keeps_the_list_and_still_downloads() -> TestResult {
+    let r = rig("")?;
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?;
+    let before = names(&s).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let text = "no 2160p no 1080p no 720p";
+    r.app
+        .act(&mut s, Action::Refine(text.to_owned()), noop())
+        .await?;
+    assert_eq!(s.state, State::Choosing);
+    assert_eq!(names(&s), before);
+    let note = format!("nothing matched \"{text}\"; kept the list");
+    assert!(s.banners.contains(&note), "{:?}", s.banners);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
     Ok(())
 }

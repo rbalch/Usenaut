@@ -19,6 +19,9 @@ pub enum Action {
     Skip,
     /// Yes, fetch again what history says was already downloaded.
     ConfirmRedownload,
+    /// Add a constraint to the rows already found, in the user's words, for example
+    /// `no 4k` or `under 10gb`.
+    Refine(String),
 }
 
 /// Where a session stands.
