@@ -139,3 +139,24 @@ def test_no_plan_arg_means_every_plan(tmp_path: Path) -> None:
     write_task(tmp_path / 'tasks' / 'beta', 'B-01')
     (tmp_path / 'tasks' / 'README.md').write_text('# tasks')
     assert [p.name for p in ts.plan_dirs(tmp_path / 'tasks')] == ['alpha', 'beta']
+
+
+def test_a_dependency_with_a_later_id_counts() -> None:
+    # G-08 depends on G-10: the status of a later id must be known first.
+    tasks = [
+        ts.Task(id='T-01', title='a', depends_on=['T-02']),
+        ts.Task(id='T-02', title='b', depends_on=[]),
+    ]
+    prs = {'T-02': {'state': 'MERGED', 'number': 2}}
+    assert ts.derive_status(tasks, prs) == {'T-01': 'ready', 'T-02': 'done'}
+    prs = {}
+    assert ts.derive_status(tasks, prs) == {'T-01': 'blocked', 'T-02': 'ready'}
+
+
+def test_a_dependency_cycle_is_an_error() -> None:
+    tasks = [
+        ts.Task(id='T-01', title='a', depends_on=['T-02']),
+        ts.Task(id='T-02', title='b', depends_on=['T-01']),
+    ]
+    with pytest.raises(SystemExit, match='cycle'):
+        ts.derive_status(tasks, {})

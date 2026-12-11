@@ -164,10 +164,37 @@ def stack_on(t: Task, by_id: dict[str, Task], status: dict[str, str]) -> str | N
     raise ValueError(f'{t.id}: in-review dependencies {open_deps} are on separate branches')
 
 
+def dependency_order(tasks: list[Task], by_id: dict[str, Task]) -> list[Task]:
+    """`tasks` with every task after its dependencies, else in id order.
+
+    A dependency may have a later id (G-08 depends on G-10). Raises SystemExit on a cycle.
+    """
+    ordered: list[Task] = []
+    placed: set[str] = set()
+    visiting: set[str] = set()
+
+    def place(t: Task) -> None:
+        if t.id in placed:
+            return
+        if t.id in visiting:
+            raise SystemExit(f'{t.id}: dependency cycle')
+        visiting.add(t.id)
+        for d in t.depends_on:
+            if d in by_id:
+                place(by_id[d])
+        visiting.discard(t.id)
+        placed.add(t.id)
+        ordered.append(t)
+
+    for t in tasks:
+        place(t)
+    return ordered
+
+
 def derive_status(tasks: list[Task], prs: dict[str, dict]) -> dict[str, str]:
     by_id = {t.id: t for t in tasks}
     status: dict[str, str] = {}
-    for t in tasks:  # sorted by id, deps always point backwards
+    for t in dependency_order(tasks, by_id):
         pr = prs.get(t.id)
         if pr and pr['state'] == 'MERGED':
             status[t.id] = 'done'
