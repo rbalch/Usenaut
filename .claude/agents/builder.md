@@ -127,7 +127,9 @@ stopped inside one command (`<server command> & pid=$!; trap 'kill $pid; wait $p
 Before returning, run `make mutants BASE=<the base your brief gave you>`. It mutates only the
 Rust your branch changed. Add tests that kill each missed mutant, or list the survivors you
 judge equivalent (a mutant that cannot change behaviour), one line of why each. It is not part
-of the gate.
+of the gate. Run the full set once per build; in a fix round, re-run only the functions the
+fix changed, `make mutants BASE=<base> MUTANTS_ARGS='-F <fn> -F <fn>'` (bare names, methods too; an unanchored regex over
+the mutant name and path). If the fix round edits or deletes tests, run the full set again.
 
 `make check` must exit 0. That is the gate — it runs the controls, proves the generated
 view is current, runs the integrity checks, and runs the tests. Do not report a work

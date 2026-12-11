@@ -7,25 +7,77 @@
 //! prints or prompts.
 
 mod choice;
+mod movie;
 mod naming;
+mod season;
+mod sisters;
+mod tv;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use crate::config::Config;
-use crate::download::{FetchRequest, ProgressEvent, ProgressSink, SingleStream, Transport};
+use crate::config::{BehaviourConfig, Config};
+use crate::download::{
+    CancelHandle, DOWNLOAD_CHUNK_BYTES, FetchRequest, FetchedFile, ProgressEvent, ProgressSink,
+    SegmentOptions, SegmentedTransport, Transport,
+};
 use crate::easynews::{
-    Clock, FileType, HttpsSearch, SearchBackend, SearchPage, SearchQuery, SystemClock,
+    Clock, FileType, HttpsSearch, Row, SearchBackend, SearchPage, SearchQuery, SystemClock,
     download_url, search_all,
 };
 use crate::error::{Error, Result};
+use crate::history::{
+    self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
+};
+use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
+use crate::metadata::tmdb::{Tmdb, TmdbSetup};
+use crate::metadata::tvmaze::Tvmaze;
+use crate::metadata::{
+    METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar, normalise_title,
+};
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, Scored, rank};
-use crate::request::{RequestKind, parse_request};
-use crate::secrets::{EasynewsCredentials, Secrets};
+use crate::rank::{Ranking, Scored, apply_advice, near_ties};
+use crate::request::{
+    ParsedRequest, Request, RequestKind, parse_request_llm, refine_overrides, search_text,
+};
+use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 
 pub use choice::{Action, State};
+pub use season::{
+    EpisodeOutcome, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession, plan_season,
+    plan_season_with,
+};
+pub use sisters::{SisterKey, sister_key, sister_key_with};
+
+/// What `start_get` found: one movie or episode to choose among, or a season to plan.
+pub enum Started {
+    /// Boxed, both: either is far larger than a pointer.
+    Single(Box<Session>),
+    Season(Box<SeasonSession>),
+}
+
+impl Started {
+    /// The session of a movie or an episode; a season is `Error::Unsupported`.
+    pub fn into_session(self) -> Result<Session> {
+        match self {
+            Started::Single(session) => Ok(*session),
+            Started::Season(_) => Err(Error::Unsupported {
+                what: "expected a movie or an episode, found a season".to_owned(),
+            }),
+        }
+    }
+
+    /// The session of a season; anything else is `Error::Unsupported`.
+    pub fn into_season(self) -> Result<SeasonSession> {
+        match self {
+            Started::Season(session) => Ok(*session),
+            Started::Single(_) => Err(Error::Unsupported {
+                what: "expected a season, found a movie or an episode".to_owned(),
+            }),
+        }
+    }
+}
 
 /// Result pages a search reads at most.
 const SEARCH_PAGES: u32 = 3;
@@ -38,6 +90,18 @@ pub struct Deps {
     pub clock: Arc<dyn Clock>,
     /// What a leading `~` in a downloads directory means.
     pub home: PathBuf,
+    /// The LLM adviser; `None` means it is off (`--no-llm`), and nothing is said about it.
+    pub llm: Option<Arc<dyn LlmClient>>,
+    /// Show names and episode lists.
+    pub metadata: Arc<dyn MetadataProvider>,
+}
+
+/// What one run may change about how downloads happen.
+#[derive(Clone, Default)]
+pub struct DownloadOverrides {
+    /// Replaces `downloads.bandwidth_limit` when set.
+    pub bytes_per_sec: Option<u64>,
+    pub cancel: CancelHandle,
 }
 
 impl Deps {
@@ -45,18 +109,46 @@ impl Deps {
     pub fn production(
         config: &Config,
         credentials: &EasynewsCredentials,
+        tmdb_api_key: Option<Secret>,
         home: PathBuf,
+        overrides: DownloadOverrides,
+        llm: Option<Arc<dyn LlmClient>>,
     ) -> Result<Deps> {
         let clock = Arc::new(SystemClock::new());
+        // Without a key there is no TMDB: a movie then keeps the request's own words, under a
+        // `metadata unavailable` banner. Only a bad base URL is an error.
+        let tmdb = match Tmdb::new(&config.metadata.tmdb_base_url, tmdb_api_key) {
+            Ok(tmdb) => Some(tmdb),
+            Err(TmdbSetup::NotConfigured) => None,
+            Err(TmdbSetup::Client(e)) => return Err(e),
+        };
+        let options = SegmentOptions {
+            segments: config.downloads.segments,
+            chunk_bytes: DOWNLOAD_CHUNK_BYTES,
+            bytes_per_sec: match overrides.bytes_per_sec {
+                Some(rate) => Some(rate),
+                None => config.downloads.bandwidth_limit_bytes_per_sec()?,
+            },
+            cancel: overrides.cancel,
+        };
         Ok(Deps {
             search: Arc::new(HttpsSearch::with_clock(
                 &config.easynews.base_url,
                 credentials,
                 clock.clone(),
             )?),
-            transport: Arc::new(SingleStream::for_base_url(&config.easynews.base_url)?),
+            transport: Arc::new(SegmentedTransport::for_base_url(
+                &config.easynews.base_url,
+                options,
+                clock.clone(),
+            )?),
             clock,
             home,
+            llm,
+            metadata: Arc::new(Providers::new(
+                Tvmaze::new(&config.metadata.tvmaze_base_url, Arc::new(SystemCalendar))?,
+                tmdb,
+            )),
         })
     }
 }
@@ -76,25 +168,114 @@ pub struct Session {
     pub shortlist: Vec<Scored>,
     /// `Some(0)` when the first page's #1 is a clear winner.
     pub preselected: Option<usize>,
-    /// Notices to show before the shortlist; none yet.
+    /// Notices to show before the shortlist.
     pub banners: Vec<String>,
+    /// What the LLM advised about the near-ties, when there were near-ties to advise on.
+    pub advice: Option<Advice>,
+    /// The clause of the request the rules could not read and left out of the search; the
+    /// words that made the LLM necessary when there was no clause.
+    pub ignored_clause: Option<String>,
     pub state: State,
     /// The last `Explain`: a breakdown, then the nearest dropped rows.
     pub explanation: Option<Vec<String>>,
+    /// An earlier download of the same movie, from history.
+    pub previous: Option<PreviousDownload>,
+    /// Why history could not be read or written, when it could not.
+    pub history_warning: Option<String>,
+    /// The user said yes to fetching again what history says was already downloaded.
+    confirmed: bool,
+    /// The session's LLM, behind its own `Tripping`: one failure ends its use for the session.
+    llm: Option<Arc<dyn LlmClient>>,
+    /// Has the one banner about a failed LLM call been added?
+    llm_failure_noted: bool,
+    /// An LLM suggestion stands in for the title the user typed.
+    title_swapped: bool,
     search: Found,
 }
 
 /// What the search found, kept to page through and to download from.
 struct Found {
+    request: Request,
+    /// What the user typed; history keeps it.
     text: String,
+    /// What Easynews is sent, now and when a sig has gone stale.
+    query: String,
+    /// The hash of the row `Explain` last described.
+    explained: Option<String>,
+    /// What the files are saved and recorded under: the title-cased request for a movie, the
+    /// show's own name for an episode.
     title: String,
     year: Option<u16>,
+    /// The episode asked for, when this is a TV get.
+    tv: Option<tv::TvEpisode>,
     page: SearchPage,
     ranking: Ranking,
     offset: usize,
+    /// Who said "go" for this get; history records it. `Asked` after a title swap, whatever
+    /// the caller said.
+    auth: Authorisation,
+    /// The film TMDB resolved a movie request to; its runtime is checked on every ranking.
+    movie: Option<movie::MovieFound>,
+}
+
+impl Found {
+    /// What kind of thing this is in history: its kind, season and episode.
+    fn media(&self) -> (MediaKind, Option<u32>, Option<u32>) {
+        match &self.tv {
+            Some(tv) => (MediaKind::Tv, Some(tv.season), Some(tv.episode)),
+            None => (MediaKind::Movie, None, None),
+        }
+    }
 }
 
 impl Session {
+    /// Did the title change because TMDB did not know the typed one? Then nothing downloads
+    /// without a pick, whatever `--yes` and the user's preference say.
+    pub fn title_swapped(&self) -> bool {
+        self.title_swapped
+    }
+
+    /// The request as parsed, with every `Refine` merged in.
+    pub fn request(&self) -> &Request {
+        &self.search.request
+    }
+
+    /// The LLM's one-line reason for row `index` of the page on show, when it advised that row.
+    pub fn reason(&self, index: usize) -> Option<&str> {
+        let rank = self.search.offset.checked_add(index)?;
+        self.advice.as_ref()?.reason_for(rank)
+    }
+
+    /// Say once that the LLM failed, worded by that first failure, ahead of the other
+    /// banners. `Disabled` is the user's choice and says nothing.
+    fn note_llm_failure(&mut self, reason: RulesOnlyReason, ignored: Option<&str>) {
+        if self.llm_failure_noted {
+            return;
+        }
+        if let Some(line) = reason.banner(ignored) {
+            self.llm_failure_noted = true;
+            self.banners.insert(0, line);
+        }
+    }
+
+    /// Add `line` to the banners unless it is already there.
+    fn note(&mut self, line: String) {
+        if !self.banners.contains(&line) {
+            self.banners.push(line);
+        }
+    }
+
+    /// Note a failed piece of advice, if it was one.
+    fn note_advice(&mut self) {
+        if let Some(Advice {
+            source: AdviceSource::RulesOnly(reason),
+            ..
+        }) = self.advice
+        {
+            self.note_llm_failure(reason, None);
+        }
+    }
+
     /// Put the page starting at `offset` on show.
     fn show(&mut self, offset: usize, size: usize) {
         let all = &self.search.ranking.candidates;
@@ -109,6 +290,27 @@ pub struct Usenaut {
     secrets: Secrets,
     prefs: VideoPrefs,
     deps: Deps,
+    history: Option<History>,
+}
+
+/// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
+/// says. Fewer than two near-ties is no question and no advice. The LLM never adds, removes or
+/// re-scores a row. Both `get` and `search` rank through here.
+pub async fn advised(
+    llm: Option<&dyn LlmClient>,
+    ranking: Ranking,
+    behaviour: &BehaviourConfig,
+) -> (Ranking, Option<Advice>) {
+    let near = near_ties(
+        &ranking,
+        behaviour.clear_winner_margin,
+        behaviour.max_choices.max(1),
+    );
+    if near.len() < 2 {
+        return (ranking, None);
+    }
+    let advice = advise(llm, &near).await;
+    (apply_advice(ranking, &advice), Some(advice))
 }
 
 impl Usenaut {
@@ -118,31 +320,112 @@ impl Usenaut {
             secrets,
             prefs,
             deps,
+            history: None,
         }
     }
 
-    /// Search for `text` and rank what comes back. Movies only for now: an episode or a
-    /// season is `Error::Unsupported`, before any request.
+    /// Attach a history store: gets then warn before fetching something already downloaded,
+    /// and record every finished pick. Without one, nothing is looked up or recorded.
+    pub fn with_history(self, history: History) -> Usenaut {
+        Usenaut {
+            history: Some(history),
+            ..self
+        }
+    }
+
+    /// Search for `text` and rank what comes back. A movie or one TV episode gives a
+    /// [`Session`]; a season gives a [`SeasonSession`] of plans, which is never fetched at
+    /// once whoever pre-authorised it (see [`SeasonSession::pick`]). A range of episodes is
+    /// `Error::Unsupported`, before any request.
+    ///
+    /// An episode is checked against metadata first, and nothing is searched when it fails:
+    /// `NoSuchSeason`, `NoSuchEpisode` or `NotAiredYet`. When metadata cannot answer, the
+    /// request's own title is used, the checks are skipped, and a banner says so.
     ///
     /// With `auth == PreAuthorised`, `on_clear_winner = "auto"` and a clear #1, the winner is
     /// fetched at once (and a failure of that fetch is the error). In every other case the
-    /// session waits in `Choosing`.
+    /// session waits in `Choosing`. So does a session whose movie history says was already
+    /// downloaded: `Session::previous` is set, and no pick fetches until
+    /// [`Action::ConfirmRedownload`].
     pub async fn start_get(
         &self,
         text: &str,
         auth: Authorisation,
         progress: ProgressSink,
-    ) -> Result<Session> {
-        let request = parse_request(text);
-        if request.kind != RequestKind::Movie {
-            return Err(Error::Unsupported {
-                what: "TV is not supported yet".to_owned(),
-            });
+    ) -> Result<Started> {
+        let llm = self.session_llm();
+        let parsed = parse_request_llm(text, llm.as_deref()).await;
+        let request = parsed.request.clone();
+        match (request.kind, request.season, request.episodes.as_slice()) {
+            (RequestKind::Season, Some(_), []) => self
+                .start_season(text, auth, parsed, llm)
+                .await
+                .map(|s| Started::Season(Box::new(s))),
+            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self
+                .start_single(text, auth, progress, llm, parsed)
+                .await
+                .map(|s| Started::Single(Box::new(s))),
+            _ => Err(Error::Unsupported {
+                what: "TV episode ranges are not supported yet".to_owned(),
+            }),
         }
-        // The text goes to Easynews unchanged; the parsed request only filters and scores.
-        let query = SearchQuery::new(text, FileType::Video);
-        let page = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
-        let ranking = rank(&page.rows, &request, &self.prefs, &self.config.behaviour);
+    }
+
+    async fn start_single(
+        &self,
+        text: &str,
+        auth: Authorisation,
+        progress: ProgressSink,
+        llm: Option<Arc<dyn LlmClient>>,
+        parsed: ParsedRequest,
+    ) -> Result<Session> {
+        let request = parsed.request.clone();
+        let episode = match (request.kind, request.season, request.episodes.as_slice()) {
+            (RequestKind::Episode, Some(season), [number]) => Some((season, *number)),
+            _ => None,
+        };
+        // The show is resolved, and the episode checked, before anything is searched.
+        let resolved = match episode {
+            Some((season, number)) => {
+                Some(tv::resolve(&*self.deps.metadata, &request, season, number).await?)
+            }
+            None => None,
+        };
+        // A movie is named by TMDB before anything is searched.
+        let looked_up = match request.kind {
+            RequestKind::Movie => {
+                movie::resolve(&*self.deps.metadata, llm.as_deref(), &request, text).await
+            }
+            _ => movie::Resolution::default(),
+        };
+        // A swapped title is never fetched without a pick: it is as if nobody said "go".
+        let swapped = looked_up.swapped;
+        let asked_for = auth;
+        let auth = if swapped { Authorisation::Asked } else { auth };
+        // Easynews is sent the title words, never a clause of limits: TMDB's spelling of them
+        // when it named the film.
+        let query = looked_up
+            .found
+            .as_ref()
+            .map(|f| normalise_title(&f.title, false))
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| search_text(&request));
+        let page = search_all(
+            &*self.deps.search,
+            &SearchQuery::new(query.clone(), FileType::Video),
+            SEARCH_PAGES,
+        )
+        .await?;
+        let tv = resolved.as_ref().map(|r| r.episode.clone());
+        let ranking = tv::rank_rows(
+            &page.rows,
+            &request,
+            tv.as_ref(),
+            looked_up.found.as_ref(),
+            &self.prefs,
+            &self.config.behaviour,
+        );
+        let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
 
         let state = if page.rows.is_empty() {
             State::Failed("no results".to_owned())
@@ -162,22 +445,73 @@ impl Usenaut {
             shortlist: Vec::new(),
             preselected,
             banners: Vec::new(),
+            advice,
+            ignored_clause: parsed.ignored_clause.clone(),
             state,
             explanation: None,
+            previous: None,
+            history_warning: None,
+            confirmed: false,
+            llm,
+            llm_failure_noted: false,
+            title_swapped: swapped,
             search: Found {
+                request: request.clone(),
                 text: text.to_owned(),
-                title: naming::title_case(&request.title),
-                year: request
-                    .year
-                    .or_else(|| naming::common_year(&page.rows, &request.title)),
+                query,
+                explained: None,
+                title: match (&resolved, &looked_up.found) {
+                    (Some(r), _) => r.title.clone(),
+                    (None, Some(film)) => film.title.clone(),
+                    (None, None) => naming::title_case(&request.title),
+                },
+                year: match (&resolved, &looked_up.found) {
+                    (Some(r), _) => r.year,
+                    (None, Some(film)) if film.year.is_some() => film.year,
+                    // TMDB gave no date: the rows agree on one, read under the film's title,
+                    // which after a swap is not the one typed.
+                    (None, found) => request.year.or_else(|| {
+                        let title = found.as_ref().map_or(&request.title, |f| &f.title);
+                        naming::common_year(&page.rows, title)
+                    }),
+                },
+                tv,
                 page,
                 ranking,
                 offset: 0,
+                auth,
+                movie: looked_up.found,
             },
         };
         session.show(0, self.page_size());
-        if fetch_now {
-            self.act(&mut session, Action::Pick(0), progress).await?;
+        if let Some(reason) = parsed.degraded {
+            session.note_llm_failure(reason, parsed.ignored_clause.as_deref());
+        }
+        if let Some(reason) = looked_up.llm_failure {
+            session.note_llm_failure(reason, None);
+        }
+        session.note_advice();
+        for note in parsed.notes {
+            session.note(note);
+        }
+        for line in looked_up.banners {
+            session.note(line);
+        }
+        if swapped && asked_for == Authorisation::PreAuthorised {
+            session.note("--yes ignored: the title was changed, confirm the pick".to_owned());
+        }
+        if let Some(r) = resolved.filter(|r| r.degraded) {
+            session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
+            if let Some(why) = r.reason {
+                session.note(format!("TVmaze: {why}"));
+            }
+        }
+        if session.state == State::Choosing {
+            self.look_up_previous(&mut session);
+        }
+        // An earlier download always asks first, whoever pre-authorised this one.
+        if fetch_now && session.previous.is_none() {
+            self.pick(&mut session, 0, PickedBy::Auto, progress).await?;
         }
         Ok(session)
     }
@@ -213,60 +547,271 @@ impl Usenaut {
                     .ok_or(Error::NoSuchChoice { number: i + 1 })?;
                 session.explanation =
                     Some(choice::explain(scored, &session.search.ranking.dropped));
+                session.search.explained = Some(scored.candidate.row.hash.clone());
             }
-            Action::Pick(i) => {
-                let scored = session
-                    .shortlist
-                    .get(i)
-                    .ok_or(Error::NoSuchChoice { number: i + 1 })?;
-                match self.fetch(&session.search, scored, progress).await {
-                    Ok(path) => session.state = State::Done(path),
-                    Err(e) => {
-                        session.state = State::Failed(e.to_string());
-                        return Err(e);
-                    }
-                }
-            }
+            Action::Pick(i) => self.pick(session, i, PickedBy::Typed, progress).await?,
+            Action::PickVia(i, by) => self.pick(session, i, by, progress).await?,
+            Action::ConfirmRedownload => session.confirmed = true,
+            Action::Refine(text) => self.refine(session, &text).await,
         }
         Ok(())
+    }
+
+    /// The session's LLM: the one in the deps behind a fresh `Tripping`, so a down LLM costs
+    /// one failure for the whole session.
+    fn session_llm(&self) -> Option<Arc<dyn LlmClient>> {
+        let inner = self.deps.llm.clone()?;
+        Some(Arc::new(Tripping::new(inner)))
+    }
+
+    async fn advise_ranking(
+        &self,
+        llm: Option<&dyn LlmClient>,
+        ranking: Ranking,
+    ) -> (Ranking, Option<Advice>) {
+        advised(llm, ranking, &self.config.behaviour).await
+    }
+
+    /// Re-rank the rows already found with `text`'s limits added, then re-advise.
+    async fn refine(&self, session: &mut Session, text: &str) {
+        let llm = session.llm.clone();
+        let refinement = refine_overrides(text, llm.as_deref()).await;
+        if let Some(reason) = refinement.degraded {
+            session.note_llm_failure(reason, None);
+        }
+        for note in refinement.notes {
+            session.note(note);
+        }
+        let found = &mut session.search;
+        let before = found.request.overrides.clone();
+        found.request.overrides = before.clone().merge(&refinement.overrides);
+        let ranking = tv::rank_rows(
+            &found.page.rows,
+            &found.request,
+            found.tv.as_ref(),
+            found.movie.as_ref(),
+            &self.prefs,
+            &self.config.behaviour,
+        );
+        if ranking.candidates.is_empty() {
+            // A limit that leaves nothing is not applied: the list stays as it was.
+            found.request.overrides = before;
+            session.note(format!("nothing matched \"{}\"; kept the list", text));
+            return;
+        }
+        let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        session.advice = advice;
+        session.note_advice();
+        session.preselected = ranking.clear_winner.then_some(0);
+        session.search.ranking = ranking;
+        session.show(0, self.page_size());
+        // An explanation is made again from the new ranking, if its row is still on show.
+        session.explanation = None;
+        if let Some(hash) = session.search.explained.take()
+            && let Some(at) = session
+                .shortlist
+                .iter()
+                .position(|s| s.candidate.row.hash == hash)
+        {
+            session.explanation = Some(choice::explain(
+                &session.shortlist[at],
+                &session.search.ranking.dropped,
+            ));
+            session.search.explained = Some(hash);
+        }
+    }
+
+    /// Would this session's first pick be fetched at once, were it not for an earlier download
+    /// that needs confirming? The same rule `start_get` applies, for an adapter that makes
+    /// the pick itself once the user has confirmed.
+    pub fn would_fetch_at_once(&self, session: &Session) -> bool {
+        choice::fetches_at_once(
+            session.search.auth,
+            self.config.behaviour.on_clear_winner,
+            session.search.ranking.clear_winner,
+        )
+    }
+
+    /// Look the movie or episode up in history, and note what was found (or why it could not be).
+    fn look_up_previous(&self, session: &mut Session) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let found = &session.search;
+        let (kind, season, episode) = found.media();
+        match history.previous_download(kind, &found.title, found.year, season, episode) {
+            Ok(previous) => session.previous = previous,
+            Err(e) => session.history_warning = Some(e.to_string()),
+        }
+    }
+
+    /// Fetch row `index` of the page on show and record it. While history says the movie was
+    /// already downloaded and the user has not confirmed, nothing happens.
+    async fn pick(
+        &self,
+        session: &mut Session,
+        index: usize,
+        by: PickedBy,
+        progress: ProgressSink,
+    ) -> Result<()> {
+        if session.previous.is_some() && !session.confirmed {
+            return Ok(());
+        }
+        let scored = session
+            .shortlist
+            .get(index)
+            .ok_or(Error::NoSuchChoice { number: index + 1 })?
+            .clone();
+        match self.fetch(&session.search, &scored, progress).await {
+            Ok(file) => {
+                session.state = State::Done(file.path.clone());
+                self.record(session, index, by, &scored, &file);
+                Ok(())
+            }
+            Err(e) => {
+                session.state = State::Failed(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Write one choice and the download it led to. Only a finished file gets here. A
+    /// failure is kept in `history_warning` (the latest one wins) and never fails the get.
+    fn record(
+        &self,
+        session: &mut Session,
+        index: usize,
+        by: PickedBy,
+        picked: &Scored,
+        file: &FetchedFile,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let found = &session.search;
+        let at = history::now_utc();
+        let candidates = &found.ranking.candidates;
+        // What the user has seen: every page up to and including the one on show.
+        let seen = (found.offset + session.shortlist.len()).min(candidates.len());
+        let shown: Vec<ShownRow> = candidates[..seen].iter().map(shown_row).collect();
+        let picked_rank = found.offset + index;
+        let choice = ChoiceRecord {
+            at: at.clone(),
+            request: found.text.clone(),
+            shown,
+            picked_rank,
+            overrode: picked_rank != 0,
+            top: candidates
+                .first()
+                .map_or_else(|| shown_row(picked), shown_row),
+            margin: match candidates.as_slice() {
+                [first, second, ..] => Some(first.score - second.score),
+                _ => None,
+            },
+            clear_winner: found.ranking.clear_winner,
+            on_clear_winner: self.config.behaviour.on_clear_winner,
+            authorisation: found.auth,
+            picked_by: by,
+        };
+        let choice_id = match history.record_choice(&choice) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                session.history_warning = Some(e.to_string());
+                None
+            }
+        };
+        let row = &picked.candidate.row;
+        let (kind, season, episode) = found.media();
+        let download = DownloadRecord {
+            at,
+            choice: choice_id,
+            kind,
+            title: found.title.clone(),
+            year: found.year,
+            season,
+            episode,
+            path: file.path.clone(),
+            size: file.bytes,
+            release: format!("{}{}", row.name, row.extension),
+            group: picked.candidate.parsed.group.clone(),
+            score: picked.score,
+            breakdown: choice::breakdown(picked),
+        };
+        if let Err(e) = history.record_download(&download) {
+            session.history_warning = Some(e.to_string());
+        }
     }
 
     fn page_size(&self) -> usize {
         self.config.behaviour.max_choices.max(1)
     }
 
-    /// Fetch `pick` to its Plex path. A refusal re-runs the search once for a fresh sig and
-    /// retries once; a second refusal is `AuthExpired`.
-    async fn fetch(&self, found: &Found, pick: &Scored, progress: ProgressSink) -> Result<PathBuf> {
+    /// Fetch `pick` to its Plex path.
+    async fn fetch(
+        &self,
+        found: &Found,
+        pick: &Scored,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
         let row = &pick.candidate.row;
-        let root = expand_tilde(&self.config.downloads.movies, &self.deps.home);
-        let mut target = naming::movie_target(
-            &self.config.downloads.templates.movie,
-            &root,
-            &found.title,
-            found.year,
-            &row.extension,
-        );
+        let downloads = &self.config.downloads;
+        let mut target = match &found.tv {
+            Some(tv) => naming::tv_target(
+                &downloads.templates.tv,
+                &expand_tilde(&downloads.tv, &self.deps.home),
+                &found.title,
+                found.year,
+                (tv.season, tv.episode),
+                &row.extension,
+            ),
+            None => naming::movie_target(
+                &downloads.templates.movie,
+                &expand_tilde(&downloads.movies, &self.deps.home),
+                &found.title,
+                found.year,
+                &row.extension,
+            ),
+        };
         target.file = naming::unused_name(&target.dir, &target.file);
-        let progress = self.timed(progress);
-        let request = |page: &SearchPage, row: &crate::easynews::Row| FetchRequest {
+        self.fetch_row(
+            &target,
+            &found.query,
+            &found.page,
+            row,
+            self.timed(progress),
+        )
+        .await
+    }
+
+    /// Fetch `row`, found by `query` on `page`, into `target`. A refusal re-runs the search
+    /// once for a fresh sig and retries once; a second refusal is `AuthExpired`.
+    async fn fetch_row(
+        &self,
+        target: &naming::Target,
+        query: &str,
+        page: &SearchPage,
+        row: &Row,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
+        let request = |page: &SearchPage, row: &Row| FetchRequest {
             url: download_url(row, page),
             credentials: self.secrets.easynews.clone(),
             expected_size: row.raw_size,
             dest_dir: target.dir.clone(),
             file_name: target.file.clone(),
+            hash: row.hash.clone(),
         };
 
         match self
             .deps
             .transport
-            .fetch(request(&found.page, row), progress.clone())
+            .fetch(request(page, row), progress.clone())
             .await
         {
             Err(Error::AuthOrStaleSig) => {}
-            done => return done.map(|f| f.path),
+            done => return done,
         }
-        let query = SearchQuery::new(found.text.clone(), FileType::Video);
+        let query = SearchQuery::new(query.to_owned(), FileType::Video);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);
@@ -278,25 +823,45 @@ impl Usenaut {
             .await
         {
             Err(Error::AuthOrStaleSig) => Err(Error::AuthExpired),
-            done => done.map(|f| f.path),
+            done => done,
         }
     }
 
     /// `inner` with the rate recomputed from the injected clock: bytes done over the time
     /// since the fetch began.
+    ///
+    /// A first event part way in means the fetch resumed with that much already on disk,
+    /// which was not fetched in this time and is left out of the rate.
     fn timed(&self, inner: ProgressSink) -> ProgressSink {
         let clock = self.deps.clock.clone();
         let began = clock.now();
+        let already_on_disk = OnceLock::new();
         Arc::new(move |event: ProgressEvent| {
             let secs = clock.now().saturating_sub(began).as_secs_f64();
+            let resumed = *already_on_disk.get_or_init(|| {
+                if event.bytes_done < event.total {
+                    event.bytes_done
+                } else {
+                    0
+                }
+            });
+            let fetched = event.bytes_done.saturating_sub(resumed);
             inner(ProgressEvent {
                 bytes_per_sec: if secs > 0.0 {
-                    event.bytes_done as f64 / secs
+                    fetched as f64 / secs
                 } else {
                     0.0
                 },
                 ..event
             });
         })
+    }
+}
+
+/// A row of the shortlist as history keeps it.
+fn shown_row(scored: &Scored) -> ShownRow {
+    ShownRow {
+        name: scored.candidate.row.name.clone(),
+        score: scored.score,
     }
 }

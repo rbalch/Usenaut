@@ -7,6 +7,10 @@ base_url = "http://127.0.0.1:8765"
 [llm]
 base_url = "http://127.0.0.1:8765/v1"
 
+[metadata]
+tvmaze_base_url = "http://127.0.0.1:8765"
+tmdb_base_url = "http://127.0.0.1:8765/3"
+
 [downloads]
 movies = "/tmp/usenaut-tryit/movies"
 tv = "/tmp/usenaut-tryit/tv"

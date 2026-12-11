@@ -105,6 +105,49 @@ pub(super) fn movie_target(
     year: Option<u16>,
     extension: &str,
 ) -> Target {
+    place(
+        template,
+        root,
+        year,
+        extension,
+        &[("title", &sanitise(title))],
+    )
+}
+
+/// The directory and file name for one TV episode under `root`. With no year, every
+/// ` ({year})` is left out of the template.
+pub(super) fn tv_target(
+    template: &str,
+    root: &Path,
+    show: &str,
+    year: Option<u16>,
+    episode: (u32, u32),
+    extension: &str,
+) -> Target {
+    let (season, number) = episode;
+    place(
+        template,
+        root,
+        year,
+        extension,
+        &[
+            ("show", &sanitise(show)),
+            ("season:02", &format!("{season:02}")),
+            ("season", &season.to_string()),
+            ("episode:02", &format!("{number:02}")),
+            ("episode", &number.to_string()),
+        ],
+    )
+}
+
+/// `template` rendered with `values` plus the year and extension, split at its last `/`.
+fn place(
+    template: &str,
+    root: &Path,
+    year: Option<u16>,
+    extension: &str,
+    values: &[(&str, &str)],
+) -> Target {
     let template = match year {
         Some(_) => template.to_owned(),
         None => template.replace(" ({year})", ""),
@@ -113,14 +156,11 @@ pub(super) fn movie_target(
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
-    let rendered = render(
-        &template,
-        &[
-            ("title", &sanitise(title)),
-            ("year", &year.map(|y| y.to_string()).unwrap_or_default()),
-            ("ext", &ext),
-        ],
-    );
+    let year_text = year.map(|y| y.to_string()).unwrap_or_default();
+    let mut all: Vec<(&str, &str)> = values.to_vec();
+    all.push(("year", &year_text));
+    all.push(("ext", &ext));
+    let rendered = render(&template, &all);
     match rendered.rsplit_once('/') {
         Some((dir, file)) => Target {
             dir: root.join(dir),
@@ -242,6 +282,75 @@ mod tests {
         assert_eq!(unused_name(dir.path(), "fresh.mkv"), "fresh.mkv");
         assert_eq!(unused_name(dir.path(), ".hidden"), ".hidden (2)");
         Ok(())
+    }
+
+    const TV_TEMPLATE: &str =
+        "{show} ({year})/Season {season:02}/{show} ({year}) - s{season:02}e{episode:02}.{ext}";
+
+    #[test]
+    fn a_tv_name_fills_show_year_season_and_episode_with_two_digits() {
+        let t = tv_target(
+            TV_TEMPLATE,
+            Path::new("/r"),
+            "Babylon 5",
+            Some(1993),
+            (3, 1),
+            ".mkv",
+        );
+        assert_eq!(t.dir, Path::new("/r/Babylon 5 (1993)/Season 03"));
+        assert_eq!(t.file, "Babylon 5 (1993) - s03e01.mkv");
+        let t = tv_target(
+            TV_TEMPLATE,
+            Path::new("/r"),
+            "X",
+            Some(2020),
+            (12, 104),
+            ".avi",
+        );
+        assert_eq!(t.dir, Path::new("/r/X (2020)/Season 12"));
+        assert_eq!(t.file, "X (2020) - s12e104.avi");
+    }
+
+    #[test]
+    fn with_no_year_every_year_group_leaves_the_template() {
+        let t = tv_target(
+            TV_TEMPLATE,
+            Path::new("/r"),
+            "Babylon 5",
+            None,
+            (3, 1),
+            ".mkv",
+        );
+        assert_eq!(t.dir, Path::new("/r/Babylon 5/Season 03"));
+        assert_eq!(t.file, "Babylon 5 - s03e01.mkv");
+    }
+
+    #[test]
+    fn an_unpadded_season_and_episode_placeholder_is_filled_too() {
+        let t = tv_target(
+            "{show}/S{season}/E{episode}.{ext}",
+            Path::new("/r"),
+            "A",
+            None,
+            (3, 1),
+            ".mkv",
+        );
+        assert_eq!(t.dir, Path::new("/r/A/S3"));
+        assert_eq!(t.file, "E1.mkv");
+    }
+
+    #[test]
+    fn a_show_name_is_sanitised_and_never_read_as_a_placeholder() {
+        let t = tv_target(
+            TV_TEMPLATE,
+            Path::new("/r"),
+            "{season}: ../x\u{7}",
+            Some(1),
+            (1, 2),
+            ".mkv",
+        );
+        assert_eq!(t.dir, Path::new("/r/{season} - ..x (1)/Season 01"));
+        assert_eq!(t.file, "{season} - ..x (1) - s01e02.mkv");
     }
 
     #[test]

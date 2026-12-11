@@ -17,7 +17,7 @@ server, so the same engine will answer from Claude too.
 
 ## What it does for you
 
-- **Searches and ranks by your taste.** `usenaut search "dune part two"` ranks every
+- **Searches and ranks by your taste.** `usenaut search "nosferatu"` ranks every
   video row by resolution, source, codec, size per hour of runtime, HDR and audio,
   weighted as your prefs say, and stars a clear winner.
 - **Shows why.** `--why` prints each release's score, part by part. `--dropped` lists
@@ -25,14 +25,14 @@ server, so the same engine will answer from Claude too.
 - **Asks before it downloads.** `usenaut get` shows a numbered
   shortlist with the winner preselected, waits for your pick, downloads over HTTPS and
   names the file the way Plex expects.
-- **Keeps a season together.** *(planned, G-10, G-11)* `usenaut get "babylon 5 s05"`
+- **Keeps a season together.** *(planned, G-10, G-11)* `usenaut get "<show> s05"`
   resolves the show through TVmaze, takes the whole season from one release (same group,
   resolution, codec, source), fills gaps from the ranking, and tells you which episodes
   diverged and which are missing.
 
 ```
-$ usenaut search --why "dune part two"
-  1 ★   51  Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv  2160p  hevc  web-dl  dv  ...  23.0 GiB
+$ usenaut search --why "nosferatu"
+  1 ★   51  Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA.mkv  2160p  hevc  web-dl  dv  ...  23.0 GiB
       +40 resolution 2160p
       +18 source web-dl
       +10 codec hevc
@@ -40,7 +40,7 @@ $ usenaut search --why "dune part two"
       -40 hdr DV, no fallback
       +3 audio Atmos
       = 51 total
-  2     37  Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv  1080p  h264  ...  3.0 GiB
+  2     37  Nosferatu_1922-1080p_x264_eng_sub_ita_eng_ac3-grpb.mkv  1080p  h264  ...  3.0 GiB
       +27 resolution 1080p
       +0 source none
       +10 codec h264
@@ -205,25 +205,26 @@ export XDG_CONFIG_HOME=$PWD/tryit/config USENAUT_EASYNEWS_USER=tryit USENAUT_EAS
 mkdir -p /tmp/usenaut-tryit/{movies,tv,music}
 ```
 
-Routed queries are `dune part two`, `babylon 5 s03e01`, `babylon 5 s03e02` and
-`babylon 5 s05` (`tryit/routes.toml`); anything else returns no results. Stop the server
+The server answers the recorded queries listed in `tryit/routes.toml`; anything else
+returns no results. The samples in this README show those results with the title and
+group names changed; the scores and sizes are real. Stop the server
 with `kill $!`. For the live service, unset those variables and use your own files.
 
 ### Rank, and see what was dropped
 
 ```
-$ usenaut search "dune part two"
-  1 ★   51  Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv  2160p  hevc  web-dl  dv  -  kebab    23.0 GiB  3840×1608  HEVC  eng
-  2     37  Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv  1080p  h264  -  -  english  ildragonero2    3.0 GiB  1920×802  H264  eng
-  3     13  Dune - Part two.avi  720p  -  -  -  -  -    4.2 GiB  1280×720  XVID  -
+$ usenaut search "nosferatu"
+  1 ★   51  Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA.mkv  2160p  hevc  web-dl  dv  -  grpa    23.0 GiB  3840×1608  HEVC  eng
+  2     37  Nosferatu_1922-1080p_x264_eng_sub_ita_eng_ac3-grpb.mkv  1080p  h264  -  -  english  grpb    3.0 GiB  1920×802  H264  eng
+  3     13  Nosferatu.avi  720p  -  -  -  -  -    4.2 GiB  1280×720  XVID  -
 3 ranked, 43 dropped (page 1 of 1)
 
-$ usenaut search --dropped "dune part two"
+$ usenaut search --dropped "nosferatu"
 ...
 dropped:
-    Maspalomas - Two for wife in the dunes.flv  [sample, title mismatch]
-    Dune.Part.Two.English.HDTS.1080p-CxN-Will1869.mkv  [blocked source ts]
-    dune.part.two.2024.italian.1080p.web.h264-neurosis-sample.mkv  [sample, no English audio]
+    Holiday - Nosferatu party clip.flv  [sample, title mismatch]
+    Nosferatu.English.HDTS.1080p-GRPC.mkv  [blocked source ts]
+    nosferatu.1922.italian.1080p.web.h264-grpd-sample.mkv  [sample, no English audio]
     ...
 ```
 
@@ -233,15 +234,15 @@ group, then size and Easynews's own resolution, codec and audio languages.
 ### Parse a release name
 
 ```
-$ usenaut parse "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.Atmos.7.1-FGT"
-title: dune part two
-year: 2024
+$ usenaut parse "Nosferatu.1922.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.Atmos.7.1-GRPE"
+title: nosferatu
+year: 1922
 resolution: 2160p
 codec: hevc
 source: remux
 hdr: dv,hdr
 audio: truehd,atmos
-group: fgt
+group: grpe
 ```
 
 ### Check the setup

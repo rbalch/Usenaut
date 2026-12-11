@@ -406,6 +406,46 @@ fn unknown_key_under_easynews_is_rejected() {
 }
 
 #[test]
+fn tvmaze_base_url_defaults_to_the_public_api() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::load(tmp.path())?;
+    assert_eq!(config.metadata.tvmaze_base_url, "https://api.tvmaze.com");
+    let config = Config::from_toml_str("[metadata]\n")?;
+    assert_eq!(config.metadata.tvmaze_base_url, "https://api.tvmaze.com");
+    Ok(())
+}
+
+#[test]
+fn tvmaze_base_url_is_read_when_configured() -> TestResult {
+    let config =
+        Config::from_toml_str("[metadata]\ntvmaze_base_url = \"http://127.0.0.1:8765\"\n")?;
+    assert_eq!(config.metadata.tvmaze_base_url, "http://127.0.0.1:8765");
+    Ok(())
+}
+
+#[test]
+fn an_empty_or_malformed_tvmaze_base_url_is_invalid_naming_the_key() {
+    for bad in ["", "not a url", "ftp://x"] {
+        let err =
+            Config::from_toml_str(&format!("[metadata]\ntvmaze_base_url = \"{bad}\"\n")).err();
+        assert!(
+            matches!(&err, Some(usenaut_core::error::Error::Invalid { key, .. })
+                if key == "metadata.tvmaze_base_url"),
+            "{bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_key_under_metadata_is_rejected() {
+    let err = Config::from_toml_str("[metadata]\ntvmaze_url = \"x\"\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("tvmaze_url"), "{err}");
+}
+
+#[test]
 fn easynews_base_url_must_be_an_http_url() {
     for bad in ["ftp://x", "not a url", "file:///tmp"] {
         let err = Config::from_toml_str(&format!("[easynews]\nbase_url = \"{bad}\"\n"))
@@ -415,4 +455,66 @@ fn easynews_base_url_must_be_an_http_url() {
         assert!(err.contains("easynews.base_url"), "{bad}: {err}");
         assert!(err.contains("config.toml"), "{bad}: {err}");
     }
+}
+
+#[test]
+fn tmdb_base_url_defaults_to_the_public_api_and_is_read_when_configured() -> TestResult {
+    let config = Config::from_toml_str("[metadata]\n")?;
+    assert_eq!(
+        config.metadata.tmdb_base_url,
+        "https://api.themoviedb.org/3"
+    );
+    let config =
+        Config::from_toml_str("[metadata]\ntmdb_base_url = \"http://127.0.0.1:8765/3\"\n")?;
+    assert_eq!(config.metadata.tmdb_base_url, "http://127.0.0.1:8765/3");
+    Ok(())
+}
+
+#[test]
+fn a_malformed_tmdb_base_url_is_invalid_naming_the_key() {
+    for bad in ["", "not a url", "ftp://x"] {
+        let err = Config::from_toml_str(&format!("[metadata]\ntmdb_base_url = \"{bad}\"\n")).err();
+        assert!(
+            matches!(&err, Some(usenaut_core::error::Error::Invalid { key, .. })
+                if key == "metadata.tmdb_base_url"),
+            "{bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tmdb_env_var_gives_a_key_with_no_tmdb_section_and_wins_over_the_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let no_tmdb = "[easynews]\nusername = \"u\"\npassword = \"p\"\n";
+    write(&tmp.path().join("secrets.toml"), no_tmdb, 0o600)?;
+    let env = env_of(&[("USENAUT_TMDB_API_KEY", "env-tmdb")]);
+    let secrets = Secrets::load(tmp.path(), &env)?;
+    assert_eq!(
+        secrets.tmdb_api_key.as_ref().map(|k| k.expose()),
+        Some("env-tmdb")
+    );
+
+    write(&tmp.path().join("secrets.toml"), &secrets_body(), 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env)?;
+    assert_eq!(
+        secrets.tmdb_api_key.as_ref().map(|k| k.expose()),
+        Some("env-tmdb"),
+        "the environment wins over the file's fake-tmdb"
+    );
+    let from_file = Secrets::load(tmp.path(), &env_of(&[]))?;
+    assert_eq!(
+        from_file.tmdb_api_key.as_ref().map(|k| k.expose()),
+        Some("fake-tmdb")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_tmdb_env_var_is_not_a_key() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let no_tmdb = "[easynews]\nusername = \"u\"\npassword = \"p\"\n";
+    write(&tmp.path().join("secrets.toml"), no_tmdb, 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env_of(&[("USENAUT_TMDB_API_KEY", "")]))?;
+    assert!(secrets.tmdb_api_key.is_none());
+    Ok(())
 }

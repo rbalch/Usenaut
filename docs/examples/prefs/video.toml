@@ -91,3 +91,11 @@ repack_bonus = 5
 # When a file for one episode is picked, look for sister episodes of the same release
 # (same group, resolution, codec, source) for the rest of the season.
 match_sister_episodes = true
+# A season is planned from one release. A release that covers at least this share of the
+# aired episodes counts as covering all of them, and the better-scored one wins among them;
+# below it, the one covering more wins. 1.0 asks for every episode.
+min_primary_coverage = 1.0
+# A release short of that is still ranked by quality, not by count, when it covers at least
+# (1 - coverage_tolerance) times as many episodes as the best-covering such release. 0.0 turns
+# this off: the one covering more always wins.
+coverage_tolerance = 0.1

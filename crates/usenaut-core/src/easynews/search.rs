@@ -117,6 +117,21 @@ impl HttpsSearch {
     }
 }
 
+/// Characters that turn up as apostrophes: ASCII, U+2019, U+2018 and U+02BC.
+const APOSTROPHES: [char; 4] = ['\'', '’', '‘', 'ʼ'];
+
+/// What goes in `gps`: no special characters. Easynews answers an empty body to a `:` and
+/// zero rows to a `?`, so apostrophes are deleted (release names spell `Greys`) and every
+/// other non-alphanumeric becomes a space, with whitespace collapsed.
+fn search_text(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .filter(|c| !APOSTROPHES.contains(c))
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn request_error(e: reqwest::Error) -> Error {
     // `without_url` strips the request URL (and its query string) from the error, so the
     // message can never carry one. The cause chain is appended because the top-level text
@@ -137,7 +152,7 @@ impl SearchBackend for HttpsSearch {
     async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
         self.throttle().await;
         let mut params: Vec<(&str, String)> = vec![
-            ("gps", q.text.clone()),
+            ("gps", search_text(&q.text)),
             ("fty[]", q.file_type.as_param().to_owned()),
             ("pno", q.page.to_string()),
             ("pby", q.per_page.to_string()),
@@ -177,6 +192,12 @@ impl SearchBackend for HttpsSearch {
         // The JSON arrives labelled text/html; a body that really is HTML is a login page.
         if body.trim_start().starts_with('<') {
             return Err(Error::EasynewsAuth);
+        }
+        // Easynews answers 200 with no body for some malformed searches.
+        if body.trim().is_empty() {
+            return Err(Error::EasynewsParse {
+                detail: "empty response".to_owned(),
+            });
         }
         serde_json::from_str(&body).map_err(|e| Error::EasynewsParse {
             detail: format!(

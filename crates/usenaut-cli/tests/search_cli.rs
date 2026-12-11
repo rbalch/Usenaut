@@ -69,7 +69,9 @@ fn run_search_with(
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
         _ => None,
     };
-    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    // None of these tests is about the LLM: nothing may ask one.
+    let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    args.push("--no-llm".to_owned());
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = usenaut_cli::run(&args, &env, &mut out, &mut err);
     drop(server);
@@ -463,5 +465,241 @@ fn ranked_rows_show_the_merged_resolution_like_why_does() -> TestResult {
         .ok_or("the avi row")?;
     assert!(avi.contains("  720p  "), "{avi}");
     assert!(o.out.contains("+13 resolution 720p"), "{}", o.out);
+    Ok(())
+}
+
+// ---- G-07: the LLM as an adviser ----
+
+const ASKING: &str = "asking the LLM…";
+
+/// What the `[llm]` of a run is.
+enum Llm {
+    /// A port nothing listens on.
+    Closed,
+    /// A canned LLM on the mock server: the answers to a `request` and an `advice` call.
+    Serves {
+        request: Option<serde_json::Value>,
+        advice: Option<serde_json::Value>,
+    },
+}
+
+struct LlmOutcome {
+    out: Outcome,
+    /// The `gps` of every search request, in order.
+    queries: Vec<String>,
+    llm_requests: usize,
+}
+
+fn run_search_llm(
+    llm: Llm,
+    args: &[&str],
+    extra_config: &str,
+) -> Result<LlmOutcome, Box<dyn Error>> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/search/solr-search/advanced"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(fixture("movie-dune-part-two.json").unwrap_or_default(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        if let Llm::Serves { request, advice } = &llm {
+            let (request, advice) = (request.clone(), advice.clone());
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(move |r: &wiremock::Request| {
+                    let sent: serde_json::Value =
+                        serde_json::from_slice(&r.body).unwrap_or_default();
+                    let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
+                        Some("request") => request.clone(),
+                        Some("advice") => advice.clone(),
+                        _ => None,
+                    };
+                    match canned {
+                        Some(content) => ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": content.to_string()}}]}),
+                        ),
+                        None => ResponseTemplate::new(500),
+                    }
+                })
+                .mount(&server)
+                .await;
+        }
+        server
+    });
+    let llm_url = match &llm {
+        Llm::Serves { .. } => format!("{}/v1", server.uri()),
+        Llm::Closed => {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+            format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port())
+        }
+    };
+    let cfg = tempfile::tempdir()?;
+    std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+    std::fs::write(
+        cfg.path().join("usenaut/config.toml"),
+        format!(
+            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n{extra_config}",
+            server.uri()
+        ),
+    )?;
+    let xdg = cfg.path().to_string_lossy().into_owned();
+    let env = move |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+        "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+        _ => None,
+    };
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = usenaut_cli::run(&args, &env, &mut out, &mut err);
+    let received = rt.block_on(server.received_requests()).unwrap_or_default();
+    let queries = received
+        .iter()
+        .filter(|r| r.url.path().ends_with("/advanced"))
+        .map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "gps")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let llm_requests = received
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
+        .count();
+    drop(server);
+    drop(rt);
+    Ok(LlmOutcome {
+        out: Outcome {
+            code,
+            out: String::from_utf8(out)?,
+            err: String::from_utf8(err)?,
+        },
+        queries,
+        llm_requests,
+    })
+}
+
+#[test]
+fn an_llm_that_read_the_clause_drops_the_rows_it_excludes_and_the_clause_is_never_searched()
+-> TestResult {
+    let request = serde_json::json!({"kind": "Movie", "title": "dune part two",
+        "latest_season": false, "overrides": {"exclude_resolutions": ["2160p"],
+        "max_resolution": null, "max_size_gb": null}});
+    let llm = Llm::Serves {
+        request: Some(request),
+        advice: None,
+    };
+    let got = run_search_llm(
+        llm,
+        &["search", "dune part two but not 4k", "--dropped"],
+        "",
+    )?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(got.queries, ["dune part two"]);
+    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(!o.out.contains("LLM offline"));
+    let (ranked, dropped) = o.out.split_once("dropped:").ok_or("no dropped section")?;
+    assert!(!ranked.contains("Kebab"), "{}", o.out);
+    let kebab = dropped
+        .lines()
+        .find(|l| l.contains("Kebab"))
+        .ok_or("Kebab is not under dropped:")?;
+    assert!(kebab.contains("excluded by request"), "{kebab}");
+    Ok(())
+}
+
+#[test]
+fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestResult {
+    let advice = serde_json::json!({"picks": [
+        {"id": "c2", "reason": "B reason"},
+        {"id": "c1", "reason": "A reason\u{1b}[2J"}
+    ]});
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(advice),
+    };
+    let cfg = "[behaviour]\nclear_winner_margin = 20.0\n";
+    let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(got.llm_requests, 1);
+    assert!(o.err.contains(ASKING), "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    assert!(lines[0].contains("ildragonero2"), "{}", o.out);
+    assert_eq!(lines[1], "      LLM: B reason");
+    assert!(lines[2].contains("Kebab"), "{}", o.out);
+    assert_eq!(lines[3], "      LLM: A reason?[2J");
+    assert!(!lines[4].contains("LLM:"), "{}", o.out);
+    assert!(
+        !o.out.contains('★'),
+        "advice never makes a clear winner: {}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult {
+    let got = run_search_llm(Llm::Closed, &["search", "dune part two but not 4k"], "")?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(
+        o.out.lines().next(),
+        Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")")
+    );
+    assert_eq!(got.queries, ["dune part two"]);
+    assert_eq!(
+        o.err.lines().filter(|l| *l == ASKING).count(),
+        1,
+        "{}",
+        o.err
+    );
+    assert!(
+        o.out.contains("★"),
+        "Kebab is a clear winner by rules: {}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn no_llm_asks_nothing_and_reports_the_ignored_clause_on_stderr() -> TestResult {
+    let llm = Llm::Serves {
+        request: None,
+        advice: None,
+    };
+    let got = run_search_llm(llm, &["search", "dune part two but not 4k", "--no-llm"], "")?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(got.llm_requests, 0);
+    assert!(
+        o.err.lines().any(|l| l == "ignored: but not 4k"),
+        "{}",
+        o.err
+    );
+    assert!(!o.out.contains("LLM") && !o.err.contains(ASKING));
+    assert_eq!(got.queries, ["dune part two"]);
+    Ok(())
+}
+
+#[test]
+fn raw_searches_the_text_as_typed_and_never_asks_an_llm() -> TestResult {
+    let llm = Llm::Serves {
+        request: None,
+        advice: None,
+    };
+    let got = run_search_llm(llm, &["search", "dune part two but not 4k", "--raw"], "")?;
+    assert_eq!(got.out.code, 0, "{}", got.out.err);
+    assert_eq!(got.queries, ["dune part two but not 4k"]);
+    assert_eq!(got.llm_requests, 0);
+    assert!(got.out.err.is_empty(), "{}", got.out.err);
     Ok(())
 }

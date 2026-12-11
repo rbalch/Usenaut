@@ -4,6 +4,7 @@
 //! `usenaut-core`. Nothing downloads without a `--pick`, a typed choice, or a `--yes` that
 //! the user's `on_clear_winner = "auto"` preference honours.
 
+use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,16 +12,26 @@ use std::time::{Duration, Instant};
 
 use clap::Args as ClapArgs;
 use tokio::sync::mpsc::unbounded_channel;
-use usenaut_core::config::{Config, OnClearWinner};
-use usenaut_core::download::{ProgressEvent, ProgressSink};
-use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
+use usenaut_core::config::{Config, OnClearWinner, parse_rate};
+use usenaut_core::download::{CancelHandle, ProgressEvent, ProgressSink};
+use usenaut_core::error::Error;
+use usenaut_core::get::{
+    Action, Authorisation, Deps, DownloadOverrides, SeasonReport, SeasonSession, Session, Started,
+    State, Usenaut,
+};
+use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::Secrets;
 
+use super::llm::{self, Ask};
 use super::search::{format_row, printable};
 
 const REFUSAL: &str = "refusing to choose without a terminal: pass --pick N";
+const REFUSAL_REDOWNLOAD: &str =
+    "refusing to choose without a terminal: pass --pick N --redownload";
+/// The exit code of `--pick` on something already downloaded, without `--redownload`.
+const ALREADY_DOWNLOADED: i32 = 3;
 /// The progress line is redrawn at most this often (the last event always draws).
 const REDRAW: Duration = Duration::from_millis(100);
 
@@ -35,12 +46,46 @@ pub struct Args {
     /// Download #1 without asking, when `on_clear_winner = "auto"` and it is a clear winner.
     #[arg(long)]
     yes: bool,
+    /// Cap the download rate for this run, for example `5MB/s`; replaces `bandwidth_limit`.
+    #[arg(long, value_name = "RATE")]
+    limit_rate: Option<String>,
+    /// Fetch again something history says was already downloaded.
+    #[arg(long)]
+    redownload: bool,
+    /// Do not ask the LLM: parse the request and rank by the rules alone.
+    #[arg(long)]
+    no_llm: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
 struct Ctx {
     on_clear_winner: OnClearWinner,
     live: bool,
+    /// Shows `asking the LLM…` while the LLM is asked.
+    ask: Ask,
+    /// Has the "history unavailable" line been printed? It is, at most once per run.
+    history_noted: Cell<bool>,
+    /// Input is a terminal: a prompt can be answered.
+    input_is_tty: bool,
+    /// Ctrl-C asks a season not to start more episodes.
+    cancel: CancelHandle,
+}
+
+impl Ctx {
+    /// Print `usenaut: history unavailable: <reason>` unless a line already went out.
+    fn note_history(&self, reason: &str, err: &mut dyn Write) {
+        if !self.history_noted.replace(true) {
+            // Ignored on purpose: a broken stderr leaves nowhere to say so.
+            let _ = writeln!(err, "usenaut: history unavailable: {reason}");
+        }
+    }
+
+    /// Print what went wrong with history in `session`, if anything has.
+    fn note_session(&self, session: &Session, err: &mut dyn Write) {
+        if let Some(reason) = &session.history_warning {
+            self.note_history(reason, err);
+        }
+    }
 }
 
 /// Which of the standard streams are terminals. Named, so the two cannot be swapped.
@@ -74,6 +119,30 @@ impl Stop {
             line: line.into(),
         }
     }
+
+    /// An error from the core. A download stopped by Ctrl-C is not a failure: it says how far
+    /// it got and how to go on, and exits as a process killed by SIGINT does.
+    fn from_error(e: Error) -> Self {
+        match e {
+            Error::Interrupted { bytes_done, total } => Stop {
+                code: INTERRUPTED,
+                line: format!(
+                    "interrupted at {}% — run the same command again to resume",
+                    percent(bytes_done, total)
+                ),
+            },
+            // A show's name comes from outside: control and format (Cf) characters are replaced.
+            other => Stop::failed(printable(&other.to_string())),
+        }
+    }
+}
+
+/// The exit code of a download stopped by Ctrl-C: 128 + SIGINT.
+const INTERRUPTED: i32 = 130;
+
+/// `done` of `total` as a whole percent; 100 when there is nothing to fetch.
+fn percent(done: u64, total: u64) -> u64 {
+    done.saturating_mul(100).checked_div(total).unwrap_or(100)
 }
 
 pub fn run(
@@ -81,10 +150,11 @@ pub fn run(
     env: EnvLookup<'_>,
     input: &mut dyn BufRead,
     terminals: Terminals,
+    cancel: CancelHandle,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    match execute(args, env, input, terminals, out, err) {
+    match execute(args, env, input, terminals, cancel, out, err) {
         Ok(()) => 0,
         Err(stop) => {
             // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
@@ -99,16 +169,26 @@ fn execute(
     env: EnvLookup<'_>,
     input: &mut dyn BufRead,
     terminals: Terminals,
+    cancel: CancelHandle,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let bytes_per_sec = match &args.limit_rate {
+        Some(text) => Some(parse_rate(text).ok_or_else(|| {
+            Stop::usage(format!(
+                "usenaut: --limit-rate {text:?} is not a rate such as 20MB/s"
+            ))
+        })?),
+        None => None,
+    };
     let dir = paths::config_dir(env).map_err(Stop::failed)?;
     let config = Config::load(&dir).map_err(Stop::failed)?;
     let prefs = VideoPrefs::load(&dir).map_err(Stop::failed)?;
     let secrets = Secrets::load(&dir, env).map_err(Stop::failed)?;
-    // HOME matters only where the directory this command uses starts with `~`. (Movies
-    // only, for now; the TV directory joins when `get` serves TV.)
-    let needs_home = config.downloads.movies.starts_with('~');
+    // HOME matters only where a directory this command may use starts with `~`. Either one:
+    // the LLM may read the request as the other kind than the rules would.
+    let needs_home =
+        config.downloads.movies.starts_with('~') || config.downloads.tv.starts_with('~');
     let home = match env("HOME").filter(|h| !h.is_empty()) {
         Some(h) => PathBuf::from(h),
         None if needs_home => {
@@ -119,18 +199,43 @@ fn execute(
         None => PathBuf::new(),
     };
     let on_clear_winner = config.behaviour.on_clear_winner;
-    let deps = Deps::production(&config, &secrets.easynews, home).map_err(Stop::failed)?;
+    let (llm, ask) = llm::client(&config.llm, args.no_llm);
+    let deps = Deps::production(
+        &config,
+        &secrets.easynews,
+        secrets.tmdb_api_key.clone(),
+        home,
+        DownloadOverrides {
+            bytes_per_sec,
+            cancel: cancel.clone(),
+        },
+        llm,
+    )
+    .map_err(Stop::failed)?;
     let app = Usenaut::new(config, secrets, prefs, deps);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
     let ctx = Ctx {
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
         live: terminals.output,
+        ask,
+        history_noted: Cell::new(false),
+        input_is_tty: terminals.input,
+        cancel,
     };
-    runtime.block_on(drive(&app, args, &ctx, input, terminals.input, out, err))
+    // History is a convenience: without it `get` carries on, saying so once.
+    let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
+    let app = match opened {
+        Ok(history) => app.with_history(history),
+        Err(e) => {
+            ctx.note_history(&e.to_string(), err);
+            app
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
+    runtime.block_on(drive(&app, args, &ctx, input, out, err))
 }
 
 async fn drive(
@@ -138,10 +243,10 @@ async fn drive(
     args: &Args,
     ctx: &Ctx,
     input: &mut dyn BufRead,
-    input_is_tty: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let input_is_tty = ctx.input_is_tty;
     let text = args.text.join(" ");
     // `--pick` is the explicit choice: it wins over `--yes`.
     let auth = if args.yes && args.pick.is_none() {
@@ -149,22 +254,68 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let mut session = with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink))
-        .await
-        .map_err(Stop::failed)?;
+    let started = ctx
+        .ask
+        .during(
+            err,
+            with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink)),
+        )
+        .await;
+    let mut session = match started.map_err(Stop::from_error)? {
+        Started::Single(session) => *session,
+        Started::Season(season) => {
+            return drive_season(app, args, ctx, *season, input, out, err).await;
+        }
+    };
+    ctx.note_session(&session, err);
+    if args.no_llm
+        && let Some(clause) = &session.ignored_clause
+    {
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
 
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
         write_banners(&session, out);
         return finish(&session, out);
     }
-    if args.yes && args.pick.is_none() {
-        let why = match ctx.on_clear_winner {
-            OnClearWinner::Ask => "on_clear_winner is \"ask\"",
-            OnClearWinner::Auto => "there is no clear winner",
-        };
+    // What history says was fetched before. It always needs a "yes" of its own: `--yes`
+    // never stands in for it, only `--redownload` or a typed `y` does.
+    let earlier = session.previous.as_ref().map(earlier_line);
+    if let Some(line) = &earlier {
+        if args.pick.is_some() && !args.redownload {
+            return Err(Stop {
+                code: ALREADY_DOWNLOADED,
+                line: format!("{line}; pass --redownload to fetch again"),
+            });
+        }
         // Ignored on purpose: a broken stderr leaves nowhere to say so.
-        let _ = writeln!(err, "usenaut: --yes ignored: {why}");
+        let _ = writeln!(err, "{line}");
+    }
+    if args.redownload {
+        act(app, &mut session, Action::ConfirmRedownload).await?;
+    }
+    if args.yes && args.pick.is_none() {
+        if earlier.is_some() && args.redownload && app.would_fetch_at_once(&session) {
+            // `start_get` never fetches at once on a hit, so this is the pick it would have made.
+            write_banners(&session, out);
+            pick(app, &mut session, 0, PickedBy::Auto, ctx, out).await?;
+            ctx.note_session(&session, err);
+            return finish(&session, out);
+        }
+        let why = if earlier.is_some() && !args.redownload {
+            "already downloaded (pass --redownload)"
+        } else {
+            match ctx.on_clear_winner {
+                OnClearWinner::Ask => "on_clear_winner is \"ask\"",
+                OnClearWinner::Auto => "there is no clear winner",
+            }
+        };
+        // A swapped title says its own reason, as a banner, and that is the only one.
+        if !session.title_swapped() {
+            let _ = writeln!(err, "usenaut: --yes ignored: {why}");
+        }
     }
     write_banners(&session, out);
     write_shortlist(&session, out);
@@ -176,14 +327,209 @@ async fn drive(
                 "usenaut: --pick must be between 1 and {shown}"
             )));
         }
-        pick(app, &mut session, n - 1, ctx.live, out).await?;
+        pick(app, &mut session, n - 1, PickedBy::PickFlag, ctx, out).await?;
+        ctx.note_session(&session, err);
         return finish(&session, out);
     }
+    let asks_again = earlier.is_some() && !args.redownload;
     if !input_is_tty {
-        return Err(Stop::usage(REFUSAL));
+        return Err(Stop::usage(if asks_again {
+            REFUSAL_REDOWNLOAD
+        } else {
+            REFUSAL
+        }));
     }
-    prompt_loop(app, &mut session, input, ctx.live, out, err).await?;
+    if asks_again && !confirmed_again(app, &mut session, input, out).await? {
+        return finish(&session, out);
+    }
+    prompt_loop(app, &mut session, input, ctx, out, err).await?;
     finish(&session, out)
+}
+
+/// A season: show the plans, take a pick (never `--yes`: a season is not fetched at once),
+/// download that plan and report each episode.
+async fn drive_season(
+    app: &Usenaut,
+    args: &Args,
+    ctx: &Ctx,
+    season: SeasonSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    if let Some(reason) = &season.history_warning {
+        ctx.note_history(reason, err);
+    }
+    if args.no_llm
+        && let Some(clause) = &season.ignored_clause
+    {
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
+    for banner in &season.banners {
+        let _ = writeln!(out, "{}", printable(banner));
+    }
+    if season.plans.is_empty() {
+        let why = season.failure.as_deref().unwrap_or("no results");
+        return Err(Stop::failed(why));
+    }
+    write_plans(&season, out);
+    if args.yes && args.pick.is_none() {
+        let _ = writeln!(
+            err,
+            "usenaut: --yes ignored: a season is never fetched without a pick"
+        );
+    }
+
+    let shown = season.plans.len();
+    let (index, by) = match args.pick {
+        Some(n) if (1..=shown).contains(&n) => (n - 1, PickedBy::PickFlag),
+        Some(_) => {
+            return Err(Stop::usage(format!(
+                "usenaut: --pick must be between 1 and {shown}"
+            )));
+        }
+        None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
+        None => match season_prompt(&season, input, out, err)? {
+            Some(chosen) => chosen,
+            None => {
+                let _ = writeln!(out, "skipped");
+                return Ok(());
+            }
+        },
+    };
+    let report = with_progress(out, ctx.live, |sink| {
+        season.pick(index, by, args.redownload, app, sink, &ctx.cancel)
+    })
+    .await
+    .map_err(Stop::from_error)?;
+    if let Some(reason) = &report.history_warning {
+        ctx.note_history(reason, err);
+    }
+    for line in report.lines() {
+        let _ = writeln!(out, "{}", printable(&line));
+    }
+    season_exit(&report)
+}
+
+/// How a season's report ends the command: Ctrl-C exits as a process killed by SIGINT does,
+/// any failed episode exits 1, and anything else is a success.
+fn season_exit(report: &SeasonReport) -> Result<(), Stop> {
+    if report.interrupted {
+        return Err(Stop {
+            code: INTERRUPTED,
+            line: "interrupted — run the same command again to resume".to_owned(),
+        });
+    }
+    match report.failed() {
+        0 => Ok(()),
+        n => Err(Stop::failed(format!(
+            "{n} episode{} failed",
+            if n == 1 { "" } else { "s" }
+        ))),
+    }
+}
+
+/// The plans, numbered, as the rows of a shortlist are.
+fn write_plans(season: &SeasonSession, out: &mut dyn Write) {
+    for (i, plan) in season.plans.iter().enumerate() {
+        let notes = plan_notes(plan.already_have.len(), plan.missing.len());
+        let _ = writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary));
+    }
+}
+
+/// What a plan line says besides its summary: `  [3 already have, 1 missing]`, or nothing.
+fn plan_notes(already_have: usize, missing: usize) -> String {
+    let mut notes = Vec::new();
+    if already_have > 0 {
+        notes.push(format!("{already_have} already have"));
+    }
+    if missing > 0 {
+        notes.push(format!("{missing} missing"));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", notes.join(", "))
+    }
+}
+
+/// Ask until the user picks a plan or skips (or the input ends, which skips). `x N` explains
+/// plan N.
+fn season_prompt(
+    season: &SeasonSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Option<(usize, PickedBy)>, Stop> {
+    let shown = season.plans.len();
+    let valid = |n: usize| (1..=shown).contains(&n);
+    loop {
+        let _ = write!(out, "Pick 1-{shown}, x N to explain, s to skip: ");
+        let _ = out.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+        let answer = line.trim();
+        if read == 0 || answer == "s" {
+            return Ok(None);
+        }
+        if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
+            && valid(n)
+        {
+            for line in season.explain(n - 1) {
+                let _ = writeln!(out, "  {}", printable(&line));
+            }
+        } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
+            return Ok(Some((n - 1, PickedBy::Typed)));
+        } else {
+            let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
+        }
+    }
+}
+
+/// `already downloaded on <date>: <path> (<release>)`, for the earlier download.
+fn earlier_line(previous: &PreviousDownload) -> String {
+    let date = previous.at.split_whitespace().next().unwrap_or("");
+    format!(
+        "already downloaded on {date}: {} ({})",
+        previous.path.display(),
+        printable(&previous.release)
+    )
+}
+
+/// Ask whether to fetch again what was already downloaded. Only `y` says yes: anything else,
+/// or the input ending, skips.
+async fn confirmed_again(
+    app: &Usenaut,
+    session: &mut Session,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool, Stop> {
+    let _ = write!(out, "Fetch it again? [y/N]: ");
+    let _ = out.flush();
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+    if line.trim().eq_ignore_ascii_case("y") {
+        act(app, session, Action::ConfirmRedownload).await?;
+        Ok(true)
+    } else {
+        act(app, session, Action::Skip).await?;
+        Ok(false)
+    }
+}
+
+/// What `r` at the prompt offers; shown once, before the first prompt.
+const REFINE_HINT: &str = "(r TEXT narrows the list, for example: r no 4k, r under 10gb)";
+
+/// The words after `r`, when the answer is `r` followed by some.
+fn refine_text(answer: &str) -> Option<&str> {
+    let rest = answer.strip_prefix('r')?;
+    let text = rest.strip_prefix(char::is_whitespace)?.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Ask until the user picks, skips or the input ends (which skips).
@@ -191,12 +537,16 @@ async fn prompt_loop(
     app: &Usenaut,
     session: &mut Session,
     input: &mut dyn BufRead,
-    live: bool,
+    ctx: &Ctx,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let mut hinted = false;
     while session.state == State::Choosing {
         let shown = session.shortlist.len();
+        if !std::mem::replace(&mut hinted, true) {
+            let _ = writeln!(out, "{REFINE_HINT}");
+        }
         let enter = session
             .preselected
             .map_or(String::new(), |i| format!(" (Enter = {})", i + 1));
@@ -216,24 +566,27 @@ async fn prompt_loop(
             Action::Skip
         } else if answer.is_empty() {
             match session.preselected {
-                Some(i) => Action::Pick(i),
+                Some(i) => Action::PickVia(i, PickedBy::EnterOnPreselected),
                 None => continue,
             }
         } else if answer == "m" {
             Action::More
+        } else if let Some(text) = refine_text(answer) {
+            Action::Refine(text.to_owned())
         } else if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
             && valid(n)
         {
             Action::Explain(n - 1)
         } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
-            Action::Pick(n - 1)
+            Action::PickVia(n - 1, PickedBy::Typed)
         } else {
             let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
             continue;
         };
 
         match action {
-            Action::Pick(i) => pick(app, session, i, live, out).await?,
+            Action::Pick(i) => pick(app, session, i, PickedBy::Typed, ctx, out).await?,
+            Action::PickVia(i, by) => pick(app, session, i, by, ctx, out).await?,
             Action::More => {
                 let before = session
                     .shortlist
@@ -258,7 +611,18 @@ async fn prompt_loop(
                 }
             }
             Action::Skip => act(app, session, Action::Skip).await?,
+            Action::ConfirmRedownload => act(app, session, Action::ConfirmRedownload).await?,
+            Action::Refine(text) => {
+                ctx.ask
+                    .during(err, act(app, session, Action::Refine(text)))
+                    .await?;
+                if session.state == State::Choosing {
+                    write_banners(session, out);
+                    write_shortlist(session, out);
+                }
+            }
         }
+        ctx.note_session(session, err);
     }
     Ok(())
 }
@@ -275,14 +639,15 @@ async fn pick(
     app: &Usenaut,
     session: &mut Session,
     index: usize,
-    live: bool,
+    by: PickedBy,
+    ctx: &Ctx,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
-    with_progress(out, live, |sink| {
-        app.act(session, Action::Pick(index), sink)
+    with_progress(out, ctx.live, |sink| {
+        app.act(session, Action::PickVia(index, by), sink)
     })
     .await
-    .map_err(Stop::failed)
+    .map_err(Stop::from_error)
 }
 
 /// Report where the session ended. A fetch that failed already came back as an error; a
@@ -325,6 +690,10 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
             "{}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
         );
+        // Model output: shown as data, with control and format (Cf) characters replaced.
+        if let Some(reason) = session.reason(i) {
+            let _ = writeln!(out, "      LLM: {}", printable(reason));
+        }
     }
 }
 
@@ -350,6 +719,14 @@ where
         let mut last_drawn: Option<Instant> = None;
         let mut latest: Option<ProgressEvent> = None;
         while let Some(event) = rx.recv().await {
+            if latest.is_none() && resumed(&event) {
+                // Its own line, before any progress is drawn.
+                let _ = writeln!(
+                    out,
+                    "resuming from {}%",
+                    percent(event.bytes_done, event.total)
+                );
+            }
             latest = Some(event);
             if live && redraw_due(last_drawn.map(|t| t.elapsed()), &event) {
                 let _ = write!(out, "\r{}\x1b[K", progress_line(&event));
@@ -368,6 +745,11 @@ where
     result
 }
 
+/// Does the first event of a fetch say some of the file was already on disk?
+fn resumed(first: &ProgressEvent) -> bool {
+    0 < first.bytes_done && first.bytes_done < first.total
+}
+
 /// Is `event` drawn? The first one, any that comes `REDRAW` after the last drawn, and the
 /// final one.
 fn redraw_due(since_last_drawn: Option<Duration>, event: &ProgressEvent) -> bool {
@@ -376,11 +758,7 @@ fn redraw_due(since_last_drawn: Option<Duration>, event: &ProgressEvent) -> bool
 
 /// `12.3 MiB / 23.6 MiB (52%)  4.1 MiB/s`.
 fn progress_line(event: &ProgressEvent) -> String {
-    let percent = event
-        .bytes_done
-        .saturating_mul(100)
-        .checked_div(event.total)
-        .unwrap_or(100);
+    let percent = percent(event.bytes_done, event.total);
     format!(
         "{} / {} ({percent}%)  {}/s",
         human(event.bytes_done as f64),
@@ -407,6 +785,7 @@ fn human(bytes: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use usenaut_core::get::EpisodeOutcome;
 
     fn event(done: u64, total: u64) -> ProgressEvent {
         ProgressEvent {
@@ -414,6 +793,50 @@ mod tests {
             total,
             bytes_per_sec: 2048.0,
         }
+    }
+
+    #[test]
+    fn a_show_name_in_an_error_is_printed_without_its_control_characters() {
+        let hostile = "Evil\u{1b}[31m\u{7}Show\nnext";
+        let errors = [
+            Error::NoSuchEpisode {
+                show: hostile.to_owned(),
+                season: 1,
+                episode: 9,
+                first: 1,
+                last: 2,
+            },
+            Error::NoSuchSeason {
+                show: hostile.to_owned(),
+                season: 9,
+                first: 1,
+                last: 2,
+            },
+            Error::NotAiredYet {
+                show: hostile.to_owned(),
+                season: 1,
+                episode: 1,
+                airs: None,
+            },
+        ];
+        for e in errors {
+            let stop = Stop::from_error(e);
+            assert_eq!(stop.code, 1);
+            assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
+            assert!(stop.line.contains("Evil?[31m?Show?next"), "{:?}", stop.line);
+        }
+    }
+
+    #[test]
+    fn a_bidi_override_in_a_show_name_is_printed_neutralised() {
+        let stop = Stop::from_error(Error::NoSuchSeason {
+            show: "\u{202E}4pm.exe".to_owned(),
+            season: 9,
+            first: 1,
+            last: 2,
+        });
+        assert!(stop.line.contains("?4pm.exe"), "{:?}", stop.line);
+        assert!(!stop.line.contains('\u{202E}'), "{:?}", stop.line);
     }
 
     #[test]
@@ -486,5 +909,113 @@ mod tests {
         assert_eq!(drawn(false, Vec::new())?, "");
         assert_eq!(drawn(true, Vec::new())?, "");
         Ok(())
+    }
+
+    #[test]
+    fn a_first_event_part_way_in_prints_one_resuming_line_before_any_progress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let line = progress_line(&event(100, 400));
+        let plain = drawn(
+            false,
+            vec![event(100, 400), event(250, 400), event(400, 400)],
+        )?;
+        assert_eq!(
+            plain,
+            format!("resuming from 25%\n{}\n", progress_line(&event(400, 400)))
+        );
+        let live = drawn(true, vec![event(100, 400), event(400, 400)])?;
+        assert!(
+            live.starts_with(&format!("resuming from 25%\n\r{line}\x1b[K")),
+            "{live:?}"
+        );
+        assert_eq!(live.matches("resuming").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_event_at_the_start_or_the_end_is_not_a_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for first in [event(0, 400), event(400, 400), event(0, 0)] {
+            assert!(!drawn(false, vec![first])?.contains("resuming"));
+        }
+        // Only the first event counts: a later one part way in is just progress.
+        assert!(!drawn(false, vec![event(0, 400), event(100, 400)])?.contains("resuming"));
+        assert!(resumed(&event(1, 400)) && resumed(&event(399, 400)));
+        assert!(!resumed(&event(0, 400)) && !resumed(&event(400, 400)));
+        Ok(())
+    }
+
+    fn report(episodes: Vec<(u32, EpisodeOutcome)>, interrupted: bool) -> SeasonReport {
+        SeasonReport {
+            episodes,
+            interrupted,
+            history_warning: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_line_notes_what_history_has_and_what_is_missing() {
+        assert_eq!(plan_notes(0, 0), "");
+        assert_eq!(plan_notes(3, 0), "  [3 already have]");
+        assert_eq!(plan_notes(0, 2), "  [2 missing]");
+        assert_eq!(plan_notes(3, 2), "  [3 already have, 2 missing]");
+    }
+
+    #[test]
+    fn a_season_exits_130_when_interrupted_1_when_an_episode_failed_and_0_otherwise() {
+        let saved = EpisodeOutcome::Saved(PathBuf::from("a"));
+        let failed = EpisodeOutcome::Failed("no".to_owned());
+        let ok = report(
+            vec![(1, saved.clone()), (2, EpisodeOutcome::AlreadyHave)],
+            false,
+        );
+        assert!(season_exit(&ok).is_ok());
+
+        let stop = season_exit(&report(
+            vec![(1, saved.clone()), (2, failed.clone())],
+            false,
+        ))
+        .err()
+        .map(|s| (s.code, s.line));
+        assert_eq!(stop, Some((1, "usenaut: 1 episode failed".to_owned())));
+        let stop = season_exit(&report(vec![(1, failed.clone()), (2, failed)], false))
+            .err()
+            .map(|s| (s.code, s.line));
+        assert_eq!(stop, Some((1, "usenaut: 2 episodes failed".to_owned())));
+
+        // Ctrl-C wins over a failure, and says how to go on.
+        let stop = season_exit(&report(
+            vec![(1, saved), (2, EpisodeOutcome::NotStarted)],
+            true,
+        ))
+        .err()
+        .map(|s| (s.code, s.line));
+        assert_eq!(
+            stop,
+            Some((
+                130,
+                "interrupted — run the same command again to resume".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_interrupt_exits_130_with_the_percent_reached_and_any_other_error_exits_1() {
+        let stop = Stop::from_error(Error::Interrupted {
+            bytes_done: 3,
+            total: 8,
+        });
+        assert_eq!(stop.code, 130);
+        assert_eq!(
+            stop.line,
+            "interrupted at 37% — run the same command again to resume"
+        );
+        let stop = Stop::from_error(Error::AuthExpired);
+        assert_eq!(stop.code, 1);
+        assert!(stop.line.starts_with("usenaut: "), "{}", stop.line);
+        assert_eq!(percent(0, 0), 100);
+        assert_eq!(percent(1, 3), 33);
+        // Huge numbers saturate instead of wrapping.
+        assert_eq!(percent(u64::MAX, 1), u64::MAX);
     }
 }

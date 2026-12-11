@@ -1,7 +1,7 @@
 //! An offline stand-in for the Easynews search endpoint, for the Try it steps.
 //!
 //! ```text
-//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N]
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off]
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
@@ -17,14 +17,38 @@
 //! responses and in what the farm serves, so a download fits in memory and on disk; scaled
 //! sizes fall outside the size bands, so the ranking can differ from the unscaled one.
 //!
+//! `--rate R` (such as `4MB/s`) paces the farm: each response is held back until its bytes
+//! would have gone out at `R`, with the rate shared across every response in flight, and
+//! prints `served <n> bytes <from>-<to>` to stderr as it is built. Throttling is per request,
+//! so a download made of many small `Range` requests lands chunk by chunk.
+//!
+//! TVmaze: `GET /search/shows?q=<text>` answers `search-<slug>.json` and
+//! `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, both from
+//! `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, trimmed, spaces turned
+//! to `-`); a missing file is a 404.
+//!
+//! TMDB: `GET /3/search/movie?query=<text>` answers the captured `search-dune-part-two.json` when
+//! the query, lower-cased with every non-alphanumeric run one space, is `dune part two`, and an
+//! empty result list for any other; `GET /3/movie/<id>` answers `movie-<id>.json`, a missing
+//! file being a 404. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the
+//! `api_key` value.
+//!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
+//!
+//! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
+//! `[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of the routes file as
+//! the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use usenaut_core::config::parse_rate;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -34,6 +58,47 @@ struct Routes {
     empty: String,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
+    #[serde(default)]
+    llm: LlmRoutes,
+}
+
+/// The canned answers of the LLM stand-in, by the name of the schema asked for.
+#[derive(Deserialize, Default)]
+struct LlmRoutes {
+    request: Option<toml::Value>,
+    advice: Option<toml::Value>,
+    did_you_mean: Option<toml::Value>,
+    poster_names: Option<toml::Value>,
+}
+
+/// `POST /v1/chat/completions`: the canned content for the schema named in the request.
+struct Chat {
+    routes: LlmRoutes,
+    /// `--llm off`: every call fails.
+    off: bool,
+}
+
+impl Respond for Chat {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.off {
+            return ResponseTemplate::new(503);
+        }
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
+            Some("request") => self.routes.request.as_ref(),
+            Some("advice") => self.routes.advice.as_ref(),
+            Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
+            Some("poster_names") => self.routes.poster_names.as_ref(),
+            _ => None,
+        };
+        let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
+            return ResponseTemplate::new(404);
+        };
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}}]
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +144,102 @@ impl Respond for Fixtures {
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The recorded TVmaze responses.
+fn tvmaze_dir() -> PathBuf {
+    repo_root().join("docs/specs/get/fixtures/tvmaze")
+}
+
+/// A recorded TVmaze response, or a 404 when there is none (or the name could name another
+/// file: only letters, digits and `-` are looked up).
+fn tvmaze_file(name: &str) -> ResponseTemplate {
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    match std::fs::read_to_string(tvmaze_dir().join(name)) {
+        Ok(body) if plain => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        _ => ResponseTemplate::new(404),
+    }
+}
+
+/// `GET /search/shows?q=<text>`: `search-<slug>.json`, the slug being the text lower-cased,
+/// trimmed, with spaces turned to `-`.
+struct TvmazeSearch;
+
+impl Respond for TvmazeSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let slug = q.trim().to_lowercase().replace(' ', "-");
+        tvmaze_file(&format!("search-{slug}.json"))
+    }
+}
+
+/// `GET /shows/<id>/episodes`: `show-<id>-episodes.json`.
+struct TvmazeEpisodes;
+
+impl Respond for TvmazeEpisodes {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().split('/').nth(2).unwrap_or_default();
+        tvmaze_file(&format!("show-{id}-episodes.json"))
+    }
+}
+
+/// The recorded TMDB responses.
+fn tmdb_dir() -> PathBuf {
+    repo_root().join("crates/usenaut-core/tests/fixtures/tmdb")
+}
+
+/// A recorded TMDB response, or a 404 when there is none (only digits name a movie).
+fn tmdb_file(name: &str) -> ResponseTemplate {
+    match std::fs::read_to_string(tmdb_dir().join(name)) {
+        Ok(body) => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        Err(_) => ResponseTemplate::new(404),
+    }
+}
+
+/// Lower-case, every run of non-alphanumeric characters one space, trimmed.
+fn normalised(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `GET /3/search/movie`: the captured search for `dune part two`, no results for any other.
+struct TmdbSearch;
+
+impl Respond for TmdbSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "query")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        if normalised(&q) == "dune part two" {
+            tmdb_file("search-dune-part-two.json")
+        } else {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"page": 1, "results": [], "total_results": 0}))
+        }
+    }
+}
+
+/// `GET /3/movie/<id>`: `movie-<id>.json`.
+struct TmdbMovie;
+
+impl Respond for TmdbMovie {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().rsplit('/').next().unwrap_or_default();
+        tmdb_file(&format!("movie-{id}.json"))
+    }
 }
 
 /// What a download serves, by the row's hash: its `rawSize` divided by `--scale`.
@@ -158,6 +319,42 @@ impl Respond for FirstHop {
 /// first hop's credentials) answers 401. Serves the row's bytes, honouring `Range`.
 struct Farm {
     sizes: Sizes,
+    /// `--rate`: bytes a second across every response together.
+    pacer: Option<Pacer>,
+}
+
+/// Hands out time on one shared timeline, so concurrent responses split the rate instead of
+/// each getting all of it.
+struct Pacer {
+    bytes_per_sec: u64,
+    free_at: Mutex<Instant>,
+}
+
+impl Pacer {
+    /// How long a response of `bytes` waits before it is sent: until the timeline has room
+    /// for it, plus the time its bytes take at the rate.
+    fn delay(&self, bytes: u64) -> Duration {
+        let now = Instant::now();
+        let Ok(mut free_at) = self.free_at.lock() else {
+            return Duration::ZERO;
+        };
+        let start = (*free_at).max(now);
+        let ready = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
+        *free_at = ready;
+        ready - now
+    }
+}
+
+impl Farm {
+    /// Say on stderr what a response carries, and how long it is held back.
+    fn serve(&self, template: ResponseTemplate, from: u64, to: u64) -> ResponseTemplate {
+        let bytes = to + 1 - from;
+        eprintln!("served {bytes} bytes {from}-{to}");
+        match &self.pacer {
+            Some(pacer) => template.set_delay(pacer.delay(bytes)),
+            None => template,
+        }
+    }
 }
 
 impl Respond for Farm {
@@ -184,13 +381,21 @@ impl Respond for Farm {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| parse_range(v, total));
         match range {
-            Some((from, to)) => ResponseTemplate::new(206)
-                .insert_header(
-                    "Content-Range",
-                    format!("bytes {from}-{to}/{total}").as_str(),
-                )
-                .set_body_bytes(pattern(from..to + 1)),
-            None => ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
+            Some((from, to)) => self.serve(
+                ResponseTemplate::new(206)
+                    .insert_header(
+                        "Content-Range",
+                        format!("bytes {from}-{to}/{total}").as_str(),
+                    )
+                    .set_body_bytes(pattern(from..to + 1)),
+                from,
+                to,
+            ),
+            None => self.serve(
+                ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
+                0,
+                total.saturating_sub(1),
+            ),
         }
     }
 }
@@ -200,6 +405,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut routes_file = None;
     let mut port: u16 = 8765;
     let mut scale: u64 = 1;
+    let mut rate: Option<u64> = None;
+    let mut llm_off = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -211,11 +418,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     return Err("--scale must be at least 1".into());
                 }
             }
+            "--rate" => {
+                let text = args.next().ok_or("--rate needs a value")?;
+                rate = Some(
+                    parse_rate(&text)
+                        .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
+                );
+            }
+            "--llm" => {
+                llm_off = match args.next().ok_or("--llm needs on or off")?.as_str() {
+                    "on" => false,
+                    "off" => true,
+                    other => return Err(format!("--llm {other:?} is not on or off").into()),
+                };
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
-    let routes_file =
-        routes_file.ok_or("usage: fixture_server --routes <file> [--port N] [--scale N]")?;
+    let routes_file = routes_file.ok_or(
+        "usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R] [--llm on|off]",
+    )?;
     let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
         .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
 
@@ -250,7 +472,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await;
     Mock::given(method("GET"))
         .and(path_regex("^/farm/"))
-        .respond_with(Farm { sizes })
+        .respond_with(Farm {
+            sizes,
+            pacer: rate.map(|bytes_per_sec| Pacer {
+                bytes_per_sec,
+                free_at: Mutex::new(Instant::now()),
+            }),
+        })
         .mount(&server)
         .await;
 
@@ -260,6 +488,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "object": "list",
             "data": [{"id": "fixture-model", "object": "model"}]
         })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(Chat {
+            routes: routes.llm,
+            off: llm_off,
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/shows"))
+        .respond_with(TvmazeSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/shows/[0-9]+/episodes$"))
+        .respond_with(TvmazeEpisodes)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .respond_with(TmdbSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/3/movie/[0-9]+$"))
+        .respond_with(TmdbMovie)
         .mount(&server)
         .await;
 

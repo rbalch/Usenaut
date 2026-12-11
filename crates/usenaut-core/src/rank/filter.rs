@@ -1,10 +1,11 @@
 //! The deterministic hard filter. It never consults the LLM and nothing can override it.
 
 use super::Candidate;
+use super::ScorePart;
 use super::candidate::{language_code, language_name};
 use crate::prefs::VideoPrefs;
-use crate::release::title_matches;
-use crate::request::{Request, RequestKind};
+use crate::release::{title_matches, title_year};
+use crate::request::{Overrides, Request, RequestKind};
 
 /// Every rule `c` fails for `request`, in a fixed order; empty means it passes. A reason
 /// never depends on which check ran first, because every check runs.
@@ -37,11 +38,97 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
     {
         out.push(reason);
     }
-    if !title_matches(&c.row.name, &request.title, request.year) {
+    // The year is not the filter's: a row labelled with another year ranks lower instead.
+    if !title_matches(&c.row.name, &request.title, None) {
         out.push("title mismatch".to_owned());
     }
     out.extend(tv_reason(c, request));
+    if excluded_by_request(c, &request.overrides) {
+        out.push("excluded by request".to_owned());
+    }
     out
+}
+
+/// `reasons`, plus `too short for the episode` for a row under half of `episode_runtime_mins`.
+/// TVmaze's runtime is the slot length, which a release runs shorter than, so this is a floor
+/// only: nothing is dropped for being long, and nothing without a runtime on either side.
+pub fn reasons_with_runtime(
+    c: &Candidate,
+    request: &Request,
+    prefs: &VideoPrefs,
+    episode_runtime_mins: Option<u32>,
+) -> Vec<String> {
+    let mut out = reasons(c, request, prefs);
+    if let (Some(secs), Some(mins)) = (c.runtime_secs, episode_runtime_mins)
+        && secs.saturating_mul(2) < u64::from(mins) * 60
+    {
+        out.push("too short for the episode".to_owned());
+    }
+    out
+}
+
+/// How many points a row labelled with a year other than the one asked for loses: more than any
+/// other component can earn, so such a row ranks below every row that is not.
+pub(super) const YEAR_DIFFERS_PENALTY: i32 = 1000;
+
+/// `year differs` when `request` has a year and `c`'s name labels another right after the
+/// title. A name with no year label is neither marked down nor dropped.
+pub(super) fn year_part(c: &Candidate, request: &Request) -> Option<ScorePart> {
+    let wanted = request.year?;
+    let found = title_year(&c.row.name, &request.title)??;
+    (found != wanted).then(|| ScorePart {
+        component: "year".to_owned(),
+        points: -YEAR_DIFFERS_PENALTY,
+        detail: "differs".to_owned(),
+    })
+}
+
+/// `reasons`, plus `runtime mismatch` for a row whose runtime is more than 25% off
+/// `movie_runtime_mins`. Nothing is dropped for it when either side is unknown.
+pub fn reasons_for_movie(
+    c: &Candidate,
+    request: &Request,
+    prefs: &VideoPrefs,
+    movie_runtime_mins: Option<u32>,
+) -> Vec<String> {
+    let mut out = reasons(c, request, prefs);
+    if let (Some(secs), Some(mins)) = (c.runtime_secs, movie_runtime_mins) {
+        let expected = u64::from(mins) * 60;
+        // More than a quarter off, either way.
+        if secs.abs_diff(expected).saturating_mul(4) > expected {
+            out.push("runtime mismatch".to_owned());
+        }
+    }
+    out
+}
+
+/// Does the user's own wording (`not 4k`, `under 10gb`) rule `c` out? A row whose resolution
+/// is unknown is never excluded by a resolution limit. 480 stands for SD: every known
+/// resolution below 720.
+fn excluded_by_request(c: &Candidate, o: &Overrides) -> bool {
+    if let Some(height) = c.resolution {
+        let named = |limit: u16| {
+            if limit <= 480 {
+                height < 720
+            } else {
+                height == limit
+            }
+        };
+        if o.exclude_resolutions.iter().any(|&limit| named(limit)) {
+            return true;
+        }
+        let above_cap = |cap: u16| {
+            if cap <= 480 {
+                height >= 720
+            } else {
+                height > cap
+            }
+        };
+        if o.max_resolution.is_some_and(above_cap) {
+            return true;
+        }
+    }
+    o.max_size_gb.is_some_and(|max| c.size_gib > max)
 }
 
 /// `too large` and `too small`, from the global limits with the media-kind overrides applied.

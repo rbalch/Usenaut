@@ -401,7 +401,16 @@ On approval, in the worktree, by you or by the builder under your instruction:
    HEAD, never from a branch name** (`git -C <wt> rev-parse HEAD`): a builder's worktree can end
    on a detached HEAD, so its branch lags it. Save the reviewed tree
    first (`T=$(git rev-parse 'HEAD^{tree}')`) and, after the squash commit, check that `git rev-parse 'HEAD^{tree}'`
-   equals `$T` before pushing. If HEAD is detached,
+   equals `$T` before pushing. The tree check cannot see a stale base, so also check that the
+   squash carries exactly the reviewed change. Pin both inputs before any reset or restack:
+   `V=$(git rev-parse HEAD)` (the reviewed tip) and `MB=$(git merge-base <base> "$V")`; after a
+   restack of a stacked task, `MB` is the old base tip it was reviewed on. Reset to `$MB`, commit,
+   then `git diff HEAD^ HEAD | git patch-id --stable` must equal
+   `git diff "$MB" "$V" | git patch-id --stable`. Never take `MB` from the squashed HEAD or from a
+   newer base tip: squashing onto a newer epic keeps the branch's old tree and silently reverts
+   what merged in between (`H-1210-squash-onto-a-moved-base-reverted-a-merged-pr`). Rebase only on
+   a conflict (section 0), then retake `T` only; keep `V` and `MB` from before the rebase, so a
+   mismatch shows a change that needs re-review. If HEAD is detached,
    create the task branch at the reviewed SHA before squashing (`git switch -c <id-lowercase>-<short-slug>`; it keeps
    any commits beyond the old branch tip), so step 3 has a branch to push; the lagging `worktree-agent-<hash>`
    branch is left for worktree cleanup. Subject `<type>(<id>): <title>`. The body is **bullets, not prose, hard cap
@@ -711,7 +720,7 @@ gh pr merge <n> --merge
 for c in $(gh pr list --base <branch> --state open --json number -q '.[].number'); do
   gh pr edit "$c" --base epic-<slug>
 done
-git push origin --delete <branch>   # GitHub does not auto-delete here; only after every child is retargeted
+git push origin --delete <branch> || true   # only after every child is retargeted; the repo's auto-delete may have done it
 ```
 
 **A merge commit, never squash or rebase.** The PR is already one commit, so the merge
@@ -813,10 +822,17 @@ until it is marked ready. The body, in this order:
 It is **not squashed**. It merges with a merge commit, so `develop` keeps one commit per
 task (section 8's one-commit exception). The human approves and merges it; you never do.
 Once it has merged, the freeze is over. If the spec is done, `git push origin --delete
-epic-<slug>`, remove `.claude/worktrees/epic-<slug>` and its local branch, and
+epic-<slug> || true` (auto-delete has usually done it), remove `.claude/worktrees/epic-<slug>` and its local branch, and
 `git fetch --prune`, so a landed epic stops feeding the id rule and the sighting counts.
-If work goes on (an earlier landing), merge `origin/develop` back into the epic, exactly as
-section 0 does, before any further merge into it.
+If work goes on (an earlier landing), the repo's auto-delete has already removed `epic-<slug>`
+(the human keeps it on, `P-1210-recut-the-epic-from-develop-after-each-landing`): cut it again from
+the new develop, `git fetch --prune && git push origin origin/develop:refs/heads/epic-<slug>`, and
+`git -C <wt> reset --hard origin/epic-<slug>` in the epic worktree, before any further merge into it.
+GitHub moved every PR still open against the epic onto `develop` when it deleted the branch: move
+each back, `gh pr edit <n> --base epic-<slug>`, for every open PR based on `develop` whose head is
+one of this plan's task, chore or control branches. The landed content is all on `develop`, so
+the recut epic holds it. If the branch still exists, merge `origin/develop`
+back into it, exactly as section 0 does.
 
 - **An outside bot's review on a landing PR starts no fix round.** Its threads repeat what the small PRs
   settled, so each gets an acknowledgement and is resolved, as `pr-feedback` step 1 says (its
@@ -842,4 +858,5 @@ section 0 does, before any further merge into it.
   view from above.
 - You merge into an epic branch, never into `develop` or `main`. Never rebase or
   force-push an epic branch; it is shared. The one exception is an empty epic cut before its
-  spec merged, deleted and recut (section 0).
+  spec merged, deleted and recut (section 0); recutting an epic the repo's auto-delete removed
+  at a landing (section 9) is a fresh branch, not a force-push.
