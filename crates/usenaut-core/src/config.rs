@@ -157,6 +157,13 @@ impl Config {
                 "must be an http:// or https:// URL",
             ));
         }
+        if !is_http_url(&self.metadata.tmdb_base_url) {
+            return Err(invalid(
+                path,
+                "metadata.tmdb_base_url",
+                "must be an http:// or https:// URL",
+            ));
+        }
         if self.llm.base_url.trim().is_empty() {
             return Err(invalid(path, "llm.base_url", "must not be empty"));
         }
@@ -206,17 +213,19 @@ impl Default for EasynewsConfig {
     }
 }
 
-/// `[metadata]`: where show names and episode lists come from.
+/// `[metadata]`: where show and film names, episode lists and runtimes come from.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetadataConfig {
     pub tvmaze_base_url: String,
+    pub tmdb_base_url: String,
 }
 
 impl Default for MetadataConfig {
     fn default() -> Self {
         Self {
             tvmaze_base_url: "https://api.tvmaze.com".to_owned(),
+            tmdb_base_url: "https://api.themoviedb.org/3".to_owned(),
         }
     }
 }

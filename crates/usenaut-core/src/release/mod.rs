@@ -3,4 +3,4 @@
 
 mod parse;
 
-pub use parse::{Codec, ParsedName, Source, parse, title_matches};
+pub use parse::{Codec, ParsedName, Source, parse, title_matches, title_year};

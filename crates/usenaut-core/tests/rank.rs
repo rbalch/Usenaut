@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use usenaut_core::config::BehaviourConfig;
 use usenaut_core::easynews::{Row, SearchPage};
 use usenaut_core::prefs::VideoPrefs;
-use usenaut_core::rank::{Candidate, Ranking, ScorePart, candidates, rank, reasons, score};
+use usenaut_core::rank::{
+    Candidate, Ranking, ScorePart, candidates, rank, rank_for_movie, reasons, score,
+};
 use usenaut_core::release::{Codec, title_matches};
 use usenaut_core::request::{Request, parse_request};
 
@@ -540,16 +542,41 @@ fn a_row_records_every_rule_it_fails_in_a_fixed_order() -> TestResult {
 }
 
 #[test]
-fn the_title_and_year_must_match_the_request() -> TestResult {
+fn the_title_must_match_the_request_and_a_different_year_only_ranks_lower() -> TestResult {
     let p = default_prefs()?;
+    // The year is no longer a filter: the 2019 row passes the hard filter...
     assert_eq!(
         movie_reasons(&row("Test.Movie.2019.1080p.WEB-DL.x264-GRP")?, &p),
-        ["title mismatch"]
+        Vec::<String>::new()
     );
     assert_eq!(
         movie_reasons(&row("Another.Test.Movie.2020.1080p.WEB-DL.x264-GRP")?, &p),
         ["title mismatch"]
     );
+    // ... and is ranked below the row of the year asked for, whatever else they earn, with
+    // `year differs` in its breakdown. A row with no year label is not marked.
+    let rows = [
+        row("Test.Movie.2019.2160p.BluRay.x265-GRP")?,
+        row(MOVIE)?,
+        row("Test.Movie.1080p.WEB-DL.x264-GRP")?,
+    ];
+    let ranking = rank_with(&rows, "test movie 2020", &p);
+    let order: Vec<&str> = ranking
+        .candidates
+        .iter()
+        .map(|s| s.candidate.row.name.as_str())
+        .collect();
+    assert_eq!(order.last(), Some(&"Test.Movie.2019.2160p.BluRay.x265-GRP"));
+    let marked: Vec<bool> = ranking
+        .candidates
+        .iter()
+        .map(|s| {
+            s.parts
+                .iter()
+                .any(|x| x.component == "year" && x.detail == "differs")
+        })
+        .collect();
+    assert_eq!(marked, [false, false, true]);
     Ok(())
 }
 
@@ -1218,5 +1245,38 @@ fn the_minimum_runtime_is_a_prefs_limit() -> TestResult {
     let exact = row_with(MOVIE, &[("runtime", json!(300))])?;
     assert!(movie_reasons(&exact, &p).is_empty());
     assert_eq!(default_prefs()?.limits.min_runtime_mins, 10);
+    Ok(())
+}
+
+/// `rank_for_movie` of one Dune row whose runtime is `secs`, against a film of `mins`.
+fn survives_runtime(secs: u64, mins: Option<u32>) -> Result<bool, Box<dyn Error>> {
+    let rows = [row_with(
+        "Dune.Part.Two.2024.1080p.WEB-DL.x264-GRP",
+        &[("runtime", json!(secs))],
+    )?];
+    let ranking = rank_for_movie(
+        &rows,
+        &parse_request("dune part two"),
+        &default_prefs()?,
+        &BehaviourConfig::default(),
+        mins,
+    );
+    let dropped_for_it = ranking
+        .dropped
+        .iter()
+        .any(|d| d.reasons.iter().any(|r| r == "runtime mismatch"));
+    assert_eq!(ranking.candidates.len() + ranking.dropped.len(), 1);
+    Ok(!dropped_for_it && ranking.candidates.len() == 1)
+}
+
+#[test]
+fn a_movie_row_more_than_a_quarter_off_the_runtime_is_a_runtime_mismatch() -> TestResult {
+    // 48 min is 2880 s: a quarter either way is 3600 s and 2160 s.
+    assert!(survives_runtime(3600, Some(48))?, "exactly +25% stays");
+    assert!(!survives_runtime(3601, Some(48))?, "just over +25% goes");
+    assert!(survives_runtime(2160, Some(48))?, "exactly -25% stays");
+    assert!(!survives_runtime(2159, Some(48))?, "just under -25% goes");
+    assert!(survives_runtime(2880, Some(48))?);
+    assert!(survives_runtime(3600, None)?, "no film runtime, no check");
     Ok(())
 }

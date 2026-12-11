@@ -11,7 +11,8 @@ use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
 pub use candidate::{Candidate, candidates};
-pub use filter::{reasons, reasons_with_runtime};
+use filter::year_part;
+pub use filter::{reasons, reasons_for_movie, reasons_with_runtime};
 pub use score::{ScorePart, score};
 
 /// A candidate that passed the filter, with its score and where the points came from.
@@ -46,7 +47,9 @@ pub fn rank(
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
 ) -> Ranking {
-    rank_with(rows, prefs, behaviour, |c| reasons(c, request, prefs))
+    rank_with(rows, request, prefs, behaviour, |c| {
+        reasons(c, request, prefs)
+    })
 }
 
 /// As [`rank`] for one TV episode: a row under half of `episode_runtime_mins` is also dropped
@@ -58,14 +61,30 @@ pub fn rank_for_episode(
     behaviour: &BehaviourConfig,
     episode_runtime_mins: Option<u32>,
 ) -> Ranking {
-    rank_with(rows, prefs, behaviour, |c| {
+    rank_with(rows, request, prefs, behaviour, |c| {
         reasons_with_runtime(c, request, prefs, episode_runtime_mins)
+    })
+}
+
+/// As [`rank`] for a movie whose runtime is known: a row more than 25% off
+/// `movie_runtime_mins` is also dropped (`runtime mismatch`). Without a runtime, nothing is
+/// dropped for it.
+pub fn rank_for_movie(
+    rows: &[Row],
+    request: &Request,
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    movie_runtime_mins: Option<u32>,
+) -> Ranking {
+    rank_with(rows, request, prefs, behaviour, |c| {
+        reasons_for_movie(c, request, prefs, movie_runtime_mins)
     })
 }
 
 /// Filter with `why`, score the survivors and sort them.
 fn rank_with(
     rows: &[Row],
+    request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
@@ -75,7 +94,8 @@ fn rank_with(
     for candidate in candidates(rows) {
         let why = why(&candidate);
         if why.is_empty() {
-            let parts = score(&candidate, prefs);
+            let mut parts = score(&candidate, prefs);
+            parts.extend(year_part(&candidate, request));
             kept.push(Scored {
                 score: parts.iter().map(|p| p.points).sum(),
                 candidate,
@@ -89,11 +109,15 @@ fn rank_with(
         }
     }
     kept.sort_by_key(|s| std::cmp::Reverse(s.score));
+    // A row marked down for its year is never a clear winner, whatever the gap: it is
+    // somebody else's film until the user says otherwise.
+    let year_differs = |s: &Scored| s.parts.iter().any(|p| p.component == "year");
     let clear_winner = match kept.as_slice() {
         [] => false,
-        [_] => true,
+        [first] => !year_differs(first),
         [first, second, ..] => {
-            f64::from(first.score - second.score) >= behaviour.clear_winner_margin
+            !year_differs(first)
+                && f64::from(first.score - second.score) >= behaviour.clear_winner_margin
         }
     };
     Ranking {

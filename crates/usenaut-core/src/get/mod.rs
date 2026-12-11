@@ -7,6 +7,7 @@
 //! prints or prompts.
 
 mod choice;
+mod movie;
 mod naming;
 mod season;
 mod sisters;
@@ -29,15 +30,18 @@ use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
 use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
+use crate::metadata::tmdb::{Tmdb, TmdbSetup};
 use crate::metadata::tvmaze::Tvmaze;
-use crate::metadata::{METADATA_UNAVAILABLE_BANNER, MetadataProvider, SystemCalendar};
+use crate::metadata::{
+    METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar, normalise_title,
+};
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
 use crate::rank::{Ranking, Scored, apply_advice, near_ties};
 use crate::request::{
     ParsedRequest, Request, RequestKind, parse_request_llm, refine_overrides, search_text,
 };
-use crate::secrets::{EasynewsCredentials, Secrets};
+use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 
 pub use choice::{Action, State};
 pub use season::{
@@ -104,11 +108,19 @@ impl Deps {
     pub fn production(
         config: &Config,
         credentials: &EasynewsCredentials,
+        tmdb_api_key: Option<Secret>,
         home: PathBuf,
         overrides: DownloadOverrides,
         llm: Option<Arc<dyn LlmClient>>,
     ) -> Result<Deps> {
         let clock = Arc::new(SystemClock::new());
+        // Without a key there is no TMDB: a movie then keeps the request's own words, under a
+        // `metadata unavailable` banner. Only a bad base URL is an error.
+        let tmdb = match Tmdb::new(&config.metadata.tmdb_base_url, tmdb_api_key) {
+            Ok(tmdb) => Some(tmdb),
+            Err(TmdbSetup::NotConfigured) => None,
+            Err(TmdbSetup::Client(e)) => return Err(e),
+        };
         let options = SegmentOptions {
             segments: config.downloads.segments,
             chunk_bytes: DOWNLOAD_CHUNK_BYTES,
@@ -132,10 +144,10 @@ impl Deps {
             clock,
             home,
             llm,
-            metadata: Arc::new(Tvmaze::new(
-                &config.metadata.tvmaze_base_url,
-                Arc::new(SystemCalendar),
-            )?),
+            metadata: Arc::new(Providers::new(
+                Tvmaze::new(&config.metadata.tvmaze_base_url, Arc::new(SystemCalendar))?,
+                tmdb,
+            )),
         })
     }
 }
@@ -175,6 +187,8 @@ pub struct Session {
     llm: Option<Arc<dyn LlmClient>>,
     /// Has the one banner about a failed LLM call been added?
     llm_failure_noted: bool,
+    /// An LLM suggestion stands in for the title the user typed.
+    title_swapped: bool,
     search: Found,
 }
 
@@ -196,8 +210,11 @@ struct Found {
     page: SearchPage,
     ranking: Ranking,
     offset: usize,
-    /// Who said "go" for this get; history records it.
+    /// Who said "go" for this get; history records it. `Asked` after a title swap, whatever
+    /// the caller said.
     auth: Authorisation,
+    /// The film TMDB resolved a movie request to; its runtime is checked on every ranking.
+    movie: Option<movie::MovieFound>,
 }
 
 impl Found {
@@ -211,6 +228,12 @@ impl Found {
 }
 
 impl Session {
+    /// Did the title change because TMDB did not know the typed one? Then nothing downloads
+    /// without a pick, whatever `--yes` and the user's preference say.
+    pub fn title_swapped(&self) -> bool {
+        self.title_swapped
+    }
+
     /// The request as parsed, with every `Refine` merged in.
     pub fn request(&self) -> &Request {
         &self.search.request
@@ -367,8 +390,25 @@ impl Usenaut {
             }
             None => None,
         };
-        // Easynews is sent the title words, never a clause of limits.
-        let query = search_text(&request);
+        // A movie is named by TMDB before anything is searched.
+        let looked_up = match request.kind {
+            RequestKind::Movie => {
+                movie::resolve(&*self.deps.metadata, llm.as_deref(), &request, text).await
+            }
+            _ => movie::Resolution::default(),
+        };
+        // A swapped title is never fetched without a pick: it is as if nobody said "go".
+        let swapped = looked_up.swapped;
+        let asked_for = auth;
+        let auth = if swapped { Authorisation::Asked } else { auth };
+        // Easynews is sent the title words, never a clause of limits: TMDB's spelling of them
+        // when it named the film.
+        let query = looked_up
+            .found
+            .as_ref()
+            .map(|f| normalise_title(&f.title, false))
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| search_text(&request));
         let page = search_all(
             &*self.deps.search,
             &SearchQuery::new(query.clone(), FileType::Video),
@@ -380,6 +420,7 @@ impl Usenaut {
             &page.rows,
             &request,
             tv.as_ref(),
+            looked_up.found.as_ref(),
             &self.prefs,
             &self.config.behaviour,
         );
@@ -412,34 +453,51 @@ impl Usenaut {
             confirmed: false,
             llm,
             llm_failure_noted: false,
+            title_swapped: swapped,
             search: Found {
                 request: request.clone(),
                 text: text.to_owned(),
                 query,
                 explained: None,
-                title: resolved
-                    .as_ref()
-                    .map_or_else(|| naming::title_case(&request.title), |r| r.title.clone()),
-                year: match &resolved {
-                    Some(r) => r.year,
-                    None => request
-                        .year
-                        .or_else(|| naming::common_year(&page.rows, &request.title)),
+                title: match (&resolved, &looked_up.found) {
+                    (Some(r), _) => r.title.clone(),
+                    (None, Some(film)) => film.title.clone(),
+                    (None, None) => naming::title_case(&request.title),
+                },
+                year: match (&resolved, &looked_up.found) {
+                    (Some(r), _) => r.year,
+                    (None, Some(film)) if film.year.is_some() => film.year,
+                    // TMDB gave no date: the rows agree on one, read under the film's title,
+                    // which after a swap is not the one typed.
+                    (None, found) => request.year.or_else(|| {
+                        let title = found.as_ref().map_or(&request.title, |f| &f.title);
+                        naming::common_year(&page.rows, title)
+                    }),
                 },
                 tv,
                 page,
                 ranking,
                 offset: 0,
                 auth,
+                movie: looked_up.found,
             },
         };
         session.show(0, self.page_size());
         if let Some(reason) = parsed.degraded {
             session.note_llm_failure(reason, parsed.ignored_clause.as_deref());
         }
+        if let Some(reason) = looked_up.llm_failure {
+            session.note_llm_failure(reason, None);
+        }
         session.note_advice();
         for note in parsed.notes {
             session.note(note);
+        }
+        for line in looked_up.banners {
+            session.note(line);
+        }
+        if swapped && asked_for == Authorisation::PreAuthorised {
+            session.note("--yes ignored: the title was changed, confirm the pick".to_owned());
         }
         if let Some(r) = resolved.filter(|r| r.degraded) {
             session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
@@ -530,6 +588,7 @@ impl Usenaut {
             &found.page.rows,
             &found.request,
             found.tv.as_ref(),
+            found.movie.as_ref(),
             &self.prefs,
             &self.config.behaviour,
         );

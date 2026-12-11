@@ -44,3 +44,7 @@ picks = [
   { id = "c2", reason = "canned: 2160p WEB-DL beats 1080p" },
   { id = "c1", reason = "canned: 1080p x264" },
 ]
+
+# What the LLM stand-in suggests when TMDB has no film under the typed title (`dune prat two`).
+[llm.did_you_mean]
+titles = ["dune part two"]

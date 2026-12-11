@@ -27,12 +27,18 @@
 //! `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, trimmed, spaces turned
 //! to `-`); a missing file is a 404.
 //!
+//! TMDB: `GET /3/search/movie?query=<text>` answers the captured `search-dune-part-two.json` when
+//! the query, lower-cased with every non-alphanumeric run one space, is `dune part two`, and an
+//! empty result list for any other; `GET /3/movie/<id>` answers `movie-<id>.json`, a missing
+//! file being a 404. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the
+//! `api_key` value.
+//!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
 //!
-//! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]` or
-//! the `[llm.advice]` table of the routes file as the message content, chosen by the request's
-//! `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
+//! `[llm.advice]` or `[llm.did_you_mean]` table of the routes file as the message content,
+//! chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
 //! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
@@ -61,6 +67,7 @@ struct Routes {
 struct LlmRoutes {
     request: Option<toml::Value>,
     advice: Option<toml::Value>,
+    did_you_mean: Option<toml::Value>,
 }
 
 /// `POST /v1/chat/completions`: the canned content for the schema named in the request.
@@ -79,6 +86,7 @@ impl Respond for Chat {
         let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
             Some("request") => self.routes.request.as_ref(),
             Some("advice") => self.routes.advice.as_ref(),
+            Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
             _ => None,
         };
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
@@ -177,6 +185,58 @@ impl Respond for TvmazeEpisodes {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let id = request.url.path().split('/').nth(2).unwrap_or_default();
         tvmaze_file(&format!("show-{id}-episodes.json"))
+    }
+}
+
+/// The recorded TMDB responses.
+fn tmdb_dir() -> PathBuf {
+    repo_root().join("crates/usenaut-core/tests/fixtures/tmdb")
+}
+
+/// A recorded TMDB response, or a 404 when there is none (only digits name a movie).
+fn tmdb_file(name: &str) -> ResponseTemplate {
+    match std::fs::read_to_string(tmdb_dir().join(name)) {
+        Ok(body) => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        Err(_) => ResponseTemplate::new(404),
+    }
+}
+
+/// Lower-case, every run of non-alphanumeric characters one space, trimmed.
+fn normalised(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `GET /3/search/movie`: the captured search for `dune part two`, no results for any other.
+struct TmdbSearch;
+
+impl Respond for TmdbSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "query")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        if normalised(&q) == "dune part two" {
+            tmdb_file("search-dune-part-two.json")
+        } else {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"page": 1, "results": [], "total_results": 0}))
+        }
+    }
+}
+
+/// `GET /3/movie/<id>`: `movie-<id>.json`.
+struct TmdbMovie;
+
+impl Respond for TmdbMovie {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().rsplit('/').next().unwrap_or_default();
+        tmdb_file(&format!("movie-{id}.json"))
     }
 }
 
@@ -446,6 +506,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Mock::given(method("GET"))
         .and(path_regex(r"^/shows/[0-9]+/episodes$"))
         .respond_with(TvmazeEpisodes)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .respond_with(TmdbSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/3/movie/[0-9]+$"))
+        .respond_with(TmdbMovie)
         .mount(&server)
         .await;
 

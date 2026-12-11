@@ -203,6 +203,7 @@ fn execute(
     let deps = Deps::production(
         &config,
         &secrets.easynews,
+        secrets.tmdb_api_key.clone(),
         home,
         DownloadOverrides {
             bytes_per_sec,
@@ -311,7 +312,10 @@ async fn drive(
                 OnClearWinner::Auto => "there is no clear winner",
             }
         };
-        let _ = writeln!(err, "usenaut: --yes ignored: {why}");
+        // A swapped title says its own reason, as a banner, and that is the only one.
+        if !session.title_swapped() {
+            let _ = writeln!(err, "usenaut: --yes ignored: {why}");
+        }
     }
     write_banners(&session, out);
     write_shortlist(&session, out);

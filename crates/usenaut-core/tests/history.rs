@@ -86,7 +86,13 @@ fn a_download_round_trips_and_is_found_whatever_the_titles_case() -> TestResult 
     );
     assert_eq!(
         h.previous_download(MediaKind::Movie, "dune part two", Some(2023), None, None)?,
-        None
+        Some(want.clone()),
+        "a year one off is a mistyped year, not another film"
+    );
+    assert_eq!(
+        h.previous_download(MediaKind::Movie, "dune part two", Some(2021), None, None)?,
+        None,
+        "three years off is another film"
     );
     assert_eq!(
         h.previous_download(MediaKind::Tv, "dune part two", Some(2024), None, None)?,
@@ -97,21 +103,53 @@ fn a_download_round_trips_and_is_found_whatever_the_titles_case() -> TestResult 
 }
 
 #[test]
-fn a_none_year_matches_only_a_null_year_and_a_some_year_never_does() -> TestResult {
+fn an_unknown_year_on_either_side_matches_and_known_years_must_be_within_one() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let h = History::open(&tmp.path().join("history.sqlite"))?;
     h.record_download(&download("Arrival", None, "/m/Arrival.mkv"))?;
     h.record_download(&download("Heat", Some(1995), "/m/Heat.mkv"))?;
-
-    let found = h.previous_download(MediaKind::Movie, "arrival", None, None, None)?;
-    assert_eq!(found.map(|p| p.path), Some(PathBuf::from("/m/Arrival.mkv")));
+    let path = |title, year| -> Result<Option<PathBuf>, Box<dyn Error>> {
+        Ok(
+            h.previous_download(MediaKind::Movie, title, year, None, None)?
+                .map(|p| p.path),
+        )
+    };
     assert_eq!(
-        h.previous_download(MediaKind::Movie, "arrival", Some(2016), None, None)?,
-        None
+        path("arrival", None)?,
+        Some(PathBuf::from("/m/Arrival.mkv"))
     );
     assert_eq!(
-        h.previous_download(MediaKind::Movie, "heat", None, None, None)?,
-        None
+        path("arrival", Some(2016))?,
+        Some(PathBuf::from("/m/Arrival.mkv")),
+        "a stored film with no year is any year"
+    );
+    assert_eq!(path("heat", None)?, Some(PathBuf::from("/m/Heat.mkv")));
+    assert_eq!(
+        path("heat", Some(1996))?,
+        Some(PathBuf::from("/m/Heat.mkv"))
+    );
+    assert_eq!(
+        path("heat", Some(1994))?,
+        Some(PathBuf::from("/m/Heat.mkv"))
+    );
+    assert_eq!(path("heat", Some(1997))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_leading_the_does_not_matter_and_a_remake_is_another_film() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let h = History::open(&tmp.path().join("history.sqlite"))?;
+    h.record_download(&download("The Matrix", Some(1999), "/m/Matrix.mkv"))?;
+    h.record_download(&download("Dune", Some(1984), "/m/Dune84.mkv"))?;
+    let found = h.previous_download(MediaKind::Movie, "matrix", Some(1999), None, None)?;
+    assert_eq!(found.map(|p| p.path), Some(PathBuf::from("/m/Matrix.mkv")));
+    let found = h.previous_download(MediaKind::Movie, "The Matrix", Some(1999), None, None)?;
+    assert!(found.is_some());
+    assert_eq!(
+        h.previous_download(MediaKind::Movie, "dune", Some(2021), None, None)?,
+        None,
+        "the 1984 film is not the 2021 one"
     );
     Ok(())
 }
