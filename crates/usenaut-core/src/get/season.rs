@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
-use super::sisters::{SisterKey, sister_key};
+use super::sisters::{SisterKey, sister_key_with, uncertain_posters};
 use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
 use crate::download::{CancelHandle, FetchedFile, ProgressEvent, ProgressSink};
 use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
 use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
+use crate::llm::{LlmClient, jobs::throwaway_posters};
 use crate::metadata::METADATA_UNAVAILABLE_BANNER;
 use crate::paths::expand_tilde;
 use crate::prefs::TvPrefs;
@@ -67,7 +68,7 @@ fn best(rows: &[Scored]) -> Option<&Scored> {
 
 /// The best plans for a season, best first, at most `max_plans`.
 ///
-/// Each release key (see [`sister_key`]) is scored by how many of the `aired` episodes it
+/// Each release key (see [`super::sister_key`]) is scored by how many of the `aired` episodes it
 /// covers, then by its mean row score. A key covering at least `prefs.min_primary_coverage` of
 /// the aired episodes counts as covering all of them, so among those the better mean score
 /// wins. Next come the keys not full but covering at least `1 - prefs.coverage_tolerance` of
@@ -83,6 +84,18 @@ pub fn plan_season(
     prefs: &TvPrefs,
     max_plans: usize,
 ) -> Vec<SeasonPlan> {
+    plan_season_with(rows_by_episode, aired, prefs, max_plans, &BTreeSet::new())
+}
+
+/// As [`plan_season`], with the posters of `also_throwaway` (shown texts, compared exactly)
+/// keyed as throwaway too, as [`sister_key_with`] does.
+pub fn plan_season_with(
+    rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    aired: &[u32],
+    prefs: &TvPrefs,
+    max_plans: usize,
+    also_throwaway: &BTreeSet<String>,
+) -> Vec<SeasonPlan> {
     let aired: BTreeSet<u32> = aired.iter().copied().collect();
     if aired.is_empty() || max_plans == 0 {
         return Vec::new();
@@ -90,7 +103,9 @@ pub fn plan_season(
     let mut by_key: BTreeMap<SisterKey, BTreeMap<u32, &Scored>> = BTreeMap::new();
     for episode in &aired {
         for scored in rows_by_episode.get(episode).into_iter().flatten() {
-            let slot = by_key.entry(sister_key(&scored.candidate)).or_default();
+            let slot = by_key
+                .entry(sister_key_with(&scored.candidate, also_throwaway))
+                .or_default();
             match slot.get(episode) {
                 Some(have) if have.score >= scored.score => {}
                 _ => {
@@ -317,11 +332,14 @@ pub struct SeasonSession {
     page_of: HashMap<String, usize>,
     /// Each row's score and where it came from, by hash, for history.
     details: HashMap<String, (i32, Vec<String>)>,
+    /// Poster names the LLM judged throwaway for this season, on top of G-22's rule.
+    also_throwaway: BTreeSet<String>,
 }
 
 /// The source of a file, for a person: its group, else its uploader, else what the key says.
-fn source_name(c: &Candidate) -> String {
-    let key = sister_key(c);
+/// `also_throwaway` is the season's set, so the name agrees with the plan's key.
+fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
+    let key = sister_key_with(c, also_throwaway);
     if key.name().is_empty() {
         key.describe()
     } else {
@@ -348,7 +366,7 @@ impl SeasonSession {
                 format!(
                     "E{:02} {how} {}: {}{}",
                     planned.episode,
-                    source_name(&planned.candidate),
+                    source_name(&planned.candidate, &self.also_throwaway),
                     row.name,
                     row.extension
                 ),
@@ -550,7 +568,7 @@ impl Run<'_> {
                 } else {
                     EpisodeOutcome::Diverged {
                         path: file.path,
-                        group: source_name(&planned.candidate),
+                        group: source_name(&planned.candidate, &self.session.also_throwaway),
                     }
                 }
             }
@@ -663,12 +681,16 @@ impl Usenaut {
     /// (up to `SEARCH_PAGES` pages), its rows are mapped to episodes, and a query per episode
     /// follows only for the aired episodes it did not cover. When metadata cannot answer, the
     /// request's own title is used and the season query's rows decide which episodes exist.
-    /// Planning downloads nothing; the LLM is not asked about a season's releases.
+    /// Planning downloads nothing. The LLM is asked once about the posters the rules cannot
+    /// judge (see [`uncertain_posters`]); its answer only decides which groupless posters
+    /// count as throwaway, never which release is chosen, and a failure keeps the rules' plans
+    /// and adds the usual banner.
     pub(super) async fn start_season(
         &self,
         text: &str,
         auth: Authorisation,
         parsed: ParsedRequest,
+        llm: Option<Arc<dyn LlmClient>>,
     ) -> Result<SeasonSession> {
         let request = parsed.request.clone();
         let season = request.season.ok_or_else(|| Error::Unsupported {
@@ -752,11 +774,15 @@ impl Usenaut {
                 })
                 .collect(),
             pages,
+            also_throwaway: BTreeSet::new(),
         };
+        // The request's own LLM failure, if any, is already said; the posters' is not said twice.
+        let mut llm_said = false;
         if let Some(reason) = parsed.degraded
             && let Some(line) = reason.banner(parsed.ignored_clause.as_deref())
         {
             session.banners.push(line);
+            llm_said = true;
         }
         session.banners.extend(parsed.notes);
         if degraded {
@@ -765,7 +791,27 @@ impl Usenaut {
                 session.banners.push(format!("TVmaze: {why}"));
             }
         }
-        session.plans = plan_season(&by_episode, &aired, &self.prefs.tv, self.page_size());
+        // Nothing is asked without uncertain posters or without an LLM: `throwaway_posters`
+        // answers those itself, and `Disabled` says nothing.
+        let uncertain = uncertain_posters(&by_episode, &aired);
+        match throwaway_posters(llm.as_deref(), &uncertain).await {
+            Ok(names) => session.also_throwaway = names,
+            Err(reason) => {
+                if let Some(line) = reason.banner(None)
+                    && !llm_said
+                    && !session.banners.contains(&line)
+                {
+                    session.banners.push(line);
+                }
+            }
+        }
+        session.plans = plan_season_with(
+            &by_episode,
+            &aired,
+            &self.prefs.tv,
+            self.page_size(),
+            &session.also_throwaway,
+        );
         if session.plans.is_empty() {
             session.failure = Some(if rows == 0 {
                 "no results".to_owned()

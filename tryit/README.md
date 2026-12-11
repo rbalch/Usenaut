@@ -33,9 +33,9 @@ value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key
 `metadata unavailable` banner.
 
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
-`[llm.advice]` or `[llm.did_you_mean]` table of `routes.toml` (each is the object returned as
-`message.content`), chosen by the schema name the request asks for (`request`, `advice` or
-`did_you_mean`). The Try-it config already
+`[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of `routes.toml` (each is the object returned as
+`message.content`), chosen by the schema name the request asks for (`request`, `advice`,
+`did_you_mean` or `poster_names`). The Try-it config already
 points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
 `dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside

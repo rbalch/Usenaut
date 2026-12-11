@@ -48,3 +48,7 @@ picks = [
 # What the LLM stand-in suggests when TMDB has no film under the typed title (`dune prat two`).
 [llm.did_you_mean]
 titles = ["dune part two"]
+
+# What the LLM stand-in says about uncertain poster names of a season: none is a throwaway.
+[llm.poster_names]
+throwaway = []
