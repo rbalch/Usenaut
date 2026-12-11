@@ -77,9 +77,18 @@ impl SisterKey {
             .unwrap_or("")
     }
 
-    /// The release as a line of a plan reads: `mmi DVD h264`, `bob <b@x.y> h264`.
+    /// What a plan line calls the release: its group, else its uploader's display name, else
+    /// `unknown uploader` for a bare address (which is often a throwaway), else the poster as is.
+    fn label(&self, in_full: bool) -> String {
+        match (&self.group, &self.uploader) {
+            (None, Some(poster)) => uploader_label(poster, in_full),
+            _ => self.name().to_owned(),
+        }
+    }
+
+    /// The release as a line of a plan reads: `mmi DVD h264`, `bob h264`.
     pub fn describe(&self) -> String {
-        let mut parts = vec![self.name().to_owned()];
+        let mut parts = vec![self.label(false)];
         if let Some(source) = self.source {
             parts.push(source.to_uppercase());
         }
@@ -93,7 +102,7 @@ impl SisterKey {
     /// As [`SisterKey::describe`], plus everything else that tells two keys apart: the
     /// resolution, the editions and, without a group, the bitrate band's centre.
     pub fn describe_in_full(&self) -> String {
-        let mut parts = vec![self.name().to_owned()];
+        let mut parts = vec![self.label(true)];
         if let Some(resolution) = self.resolution {
             parts.push(format!("{resolution}p"));
         }
@@ -109,5 +118,68 @@ impl SisterKey {
         }
         parts.retain(|p| !p.is_empty());
         parts.join(" ")
+    }
+}
+
+/// The longest local part `describe_in_full` shows for a bare address.
+const LOCAL_PART_CHARS: usize = 12;
+
+/// A poster as a plan line names it. `Name <addr@host>` reads as `Name`; a bare `addr@host`
+/// as `unknown uploader`, or in full as `uploader <local part>`; anything without an `@`
+/// as it is.
+fn uploader_label(poster: &str, in_full: bool) -> String {
+    let (display, addr) = match poster.split_once('<') {
+        Some((name, rest)) => (
+            name.trim().trim_matches('"').trim(),
+            rest.trim_end_matches('>'),
+        ),
+        None => ("", poster),
+    };
+    if !display.is_empty() {
+        return display.to_owned();
+    }
+    let Some((local, _)) = addr.trim().split_once('@') else {
+        return poster.to_owned();
+    };
+    if in_full && !local.is_empty() {
+        let local: String = local.chars().take(LOCAL_PART_CHARS).collect();
+        format!("uploader {local}")
+    } else {
+        "unknown uploader".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uploader_label;
+
+    #[test]
+    fn uploader_labels() {
+        // (poster, short, in full)
+        let table = [
+            ("bob <b@x.y>", "bob", "bob"),
+            ("\"bob smith\" <a@b>", "bob smith", "bob smith"),
+            ("  bob   <b@x.y>", "bob", "bob"),
+            ("bob <b@x.y", "bob", "bob"),
+            ("<a@b>", "unknown uploader", "uploader a"),
+            ("\"\" <a@b>", "unknown uploader", "uploader a"),
+            (
+                "nqhwlvxii0hcy@ngpost.com",
+                "unknown uploader",
+                "uploader nqhwlvxii0hc",
+            ),
+            (
+                "ééééééééééééééé@x.y",
+                "unknown uploader",
+                "uploader éééééééééééé",
+            ),
+            ("@x.y", "unknown uploader", "unknown uploader"),
+            ("<@x.y>", "unknown uploader", "unknown uploader"),
+            ("alice", "alice", "alice"),
+        ];
+        for (poster, short, full) in table {
+            assert_eq!(uploader_label(poster, false), short, "{poster}");
+            assert_eq!(uploader_label(poster, true), full, "{poster}");
+        }
     }
 }

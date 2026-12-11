@@ -105,6 +105,13 @@ fn finish(path: &Path, table: toml::Table) -> Result<VideoPrefs> {
             reason: "needs 0.0 <= min_primary_coverage <= 1.0".to_owned(),
         });
     }
+    if !(0.0..=1.0).contains(&prefs.tv.coverage_tolerance) {
+        return Err(Error::Invalid {
+            path: path.to_path_buf(),
+            key: "tv.coverage_tolerance".to_owned(),
+            reason: "needs 0.0 <= coverage_tolerance <= 1.0".to_owned(),
+        });
+    }
     for (tier, band) in &prefs.size_bands {
         let ok = band.min_gb_per_hour >= 0.0 && band.min_gb_per_hour <= band.max_gb_per_hour;
         if !ok {
@@ -220,6 +227,30 @@ pub struct TvPrefs {
     /// The share of a season's aired episodes a release must cover to count as covering all
     /// of it, 0.0 to 1.0.
     pub min_primary_coverage: f64,
+    /// How close, as a share, a release short of full coverage must come to the best such
+    /// release's episode count to be ranked by quality instead of by count, 0.0 to 1.0.
+    #[serde(default = "default_coverage_tolerance")]
+    pub coverage_tolerance: f64,
+}
+
+fn default_coverage_tolerance() -> f64 {
+    0.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tv_table_without_coverage_tolerance_gets_a_tenth() {
+        let tv =
+            toml::from_str::<TvPrefs>("match_sister_episodes = true\nmin_primary_coverage = 1.0\n");
+        assert_eq!(
+            tv.as_ref().map(|t| t.coverage_tolerance).ok(),
+            Some(0.1),
+            "{tv:?}"
+        );
+    }
 }
 
 /// `prefs/music.toml`. Parsed but unused in this plan.
