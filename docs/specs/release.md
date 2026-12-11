@@ -13,7 +13,7 @@ the human's NixOS boxes add Usenaut as a flake input, set
 ## Approach
 
 ```
-develop ──PR──▶ main ──push──▶ release.yml
+release-<date> ──PR──▶ main ──push──▶ release.yml
                                  ├─ build (x86_64-linux, ubuntu-latest)      nix build, nix flake check,
                                  ├─ build (aarch64-linux, ubuntu-24.04-arm)  ./result/bin/usenaut --version
                                  └─ release (needs both builds)
@@ -21,7 +21,7 @@ develop ──PR──▶ main ──push──▶ release.yml
                                       new: gh release create vX --target <sha> --generate-notes
                                       existing: no-op (a re-run never double-releases)
 
-(one-off, RL-02 PR only) dry run proved the pipeline; release builds now run on main only
+a PR into main runs the two build jobs only, never release (added 2026-12-11)
 ```
 
 - **The version comes from the commit, not from a file.** Nothing commits back to `main`.
