@@ -24,9 +24,18 @@ The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
 `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
 Try-it config points `[metadata] tvmaze_base_url` at it.
 
-The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`
-or `[llm.advice]` table of `routes.toml` (each is the object returned as `message.content`),
-chosen by the schema name the request asks for (`request` or `advice`). The Try-it config already
+The server also stands in for TMDB: `GET /3/search/movie?query=<text>` answers the captured
+`search-dune-part-two.json` when the query, normalised (lower-case, punctuation to single spaces),
+is `dune part two`, and an empty result list for any other; `GET /3/movie/<id>` answers
+`movie-<id>.json`. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key`
+value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
+`USENAUT_TMDB_API_KEY=tryit` to look films up, or leave it unset to see the
+`metadata unavailable` banner.
+
+The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
+`[llm.advice]` or `[llm.did_you_mean]` table of `routes.toml` (each is the object returned as
+`message.content`), chosen by the schema name the request asks for (`request`, `advice` or
+`did_you_mean`). The Try-it config already
 points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
 `dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside

@@ -24,7 +24,7 @@ CREATE TABLE downloads (
     at         TEXT    NOT NULL,        -- 'YYYY-MM-DD HH:MM', UTC
     kind       TEXT    NOT NULL,        -- 'movie' | 'tv'
     title      TEXT    NOT NULL,
-    title_key  TEXT    NOT NULL,        -- the title, lower-cased, for lookups
+    title_key  TEXT    NOT NULL,        -- the title, lower-cased: kept for existing rows, no longer read
     year       INTEGER,
     season     INTEGER,
     episode    INTEGER,

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::config::OnClearWinner;
 use crate::error::{Error, Result};
 use crate::get::Authorisation;
+use crate::metadata::normalise_title;
 
 /// The sqlite-backed store.
 pub struct History {
@@ -274,8 +275,10 @@ impl History {
         Ok(())
     }
 
-    /// The latest download of this title (compared case-insensitively), year, season and
-    /// episode. A `None` matches only a NULL.
+    /// The latest download of this title (compared as words, so case, punctuation, spacing
+    /// and a leading "the" do not matter: `Matrix` is `The Matrix`), season and episode,
+    /// whose year is within one of `year` or unknown on either side: a mistyped year is
+    /// still the film, a remake decades apart is not.
     pub fn previous_download(
         &self,
         kind: MediaKind,
@@ -284,22 +287,36 @@ impl History {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Result<Option<PreviousDownload>> {
-        self.conn()?
-            .query_row(
-                "SELECT at, path, release FROM downloads \
-                 WHERE kind = ?1 AND title_key = ?2 AND year IS ?3 AND season IS ?4 \
-                 AND episode IS ?5 ORDER BY id DESC LIMIT 1",
-                params![kind.as_text(), title.to_lowercase(), year, season, episode],
-                |row| {
-                    Ok(PreviousDownload {
-                        at: row.get(0)?,
-                        path: PathBuf::from(row.get::<_, String>(1)?),
-                        release: row.get(2)?,
-                    })
-                },
+        let wanted = normalise_title(title, true);
+        let conn = self.conn()?;
+        // SQL cannot read words or compare years loosely, so the rows of the kind, season
+        // and episode are read newest first and compared here. Entries written before this
+        // need no rewrite.
+        let mut stmt = conn
+            .prepare(
+                "SELECT at, path, release, title, year FROM downloads \
+                 WHERE kind = ?1 AND season IS ?2 AND episode IS ?3 ORDER BY id DESC",
             )
-            .optional()
-            .map_err(db_error)
+            .map_err(db_error)?;
+        let mut rows = stmt
+            .query(params![kind.as_text(), season, episode])
+            .map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let stored: String = row.get(3).map_err(db_error)?;
+            let stored_year: Option<i64> = row.get(4).map_err(db_error)?;
+            let near = match (year, stored_year) {
+                (Some(asked), Some(stored)) => (i64::from(asked) - stored).abs() <= 1,
+                _ => true,
+            };
+            if near && normalise_title(&stored, true) == wanted {
+                return Ok(Some(PreviousDownload {
+                    at: row.get(0).map_err(db_error)?,
+                    path: PathBuf::from(row.get::<_, String>(1).map_err(db_error)?),
+                    release: row.get(2).map_err(db_error)?,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// The `n` newest choices where the pick was not Usenaut's own #1, newest first.

@@ -3,6 +3,8 @@
 
 #[path = "support/fake_llm.rs"]
 mod fake_llm;
+#[path = "support/fake_tmdb.rs"]
+mod fake_tmdb;
 mod support;
 
 use std::error::Error;
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fake_llm::FakeLlm;
+use fake_tmdb::FakeTmdb;
 use serde_json::{Value, json};
 use support::{FakeClock, FakeMetadata, FakeSearch, FakeTransport, FixedCalendar, fixture_page};
 use usenaut_core::config::Config;
@@ -19,6 +22,7 @@ use usenaut_core::error::Error as CoreError;
 use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
 use usenaut_core::history::{DownloadRecord, History, MediaKind, PickedBy};
 use usenaut_core::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Unreachable};
+use usenaut_core::metadata::{MetadataProvider, MovieMatch};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
 
@@ -81,6 +85,25 @@ fn rig_full(
     step_secs: u64,
     llm: Option<Arc<dyn LlmClient>>,
 ) -> Result<Rig, Box<dyn Error>> {
+    rig_meta(
+        extra,
+        page,
+        failures,
+        step_secs,
+        llm,
+        Arc::new(FakeMetadata::failing()),
+    )
+}
+
+/// As `rig_full`, with a metadata provider.
+fn rig_meta(
+    extra: &str,
+    page: SearchPage,
+    failures: Vec<CoreError>,
+    step_secs: u64,
+    llm: Option<Arc<dyn LlmClient>>,
+    metadata: Arc<dyn MetadataProvider>,
+) -> Result<Rig, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let config = Config::from_toml_str(&format!(
         "[downloads]\nmovies = \"{}/movies\"\n{extra}",
@@ -105,7 +128,7 @@ fn rig_full(
             clock: Arc::new(FakeClock::new(step_secs)),
             home: tmp.path().join("home"),
             llm,
-            metadata: Arc::new(FakeMetadata::failing()),
+            metadata,
         },
     );
     Ok(Rig {
@@ -995,15 +1018,17 @@ async fn a_hit_is_found_by_the_derived_title_and_year_not_the_request_text() -> 
         .into_session()?;
     assert!(s.previous.is_some());
 
-    // A different year is a different film.
-    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
-    seed_dune(&db)?;
-    let s = r
-        .app
-        .start_get("dune part two 2023", Authorisation::Asked, noop())
-        .await?
-        .into_session()?;
-    assert!(s.previous.is_none());
+    // A year one off is a mistyped year, the same film; a year further off is another film.
+    for (text, found) in [("dune part two 2023", true), ("dune part two 2021", false)] {
+        let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+        seed_dune(&db)?;
+        let s = r
+            .app
+            .start_get(text, Authorisation::Asked, noop())
+            .await?
+            .into_session()?;
+        assert_eq!(s.previous.is_some(), found, "{text}");
+    }
     Ok(())
 }
 
@@ -1921,5 +1946,572 @@ async fn a_refine_that_leaves_nothing_keeps_the_list_and_still_downloads() -> Te
     assert!(s.banners.contains(&note), "{:?}", s.banners);
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(s.state, State::Done(r.kebab_path()));
+    Ok(())
+}
+
+// ---- G-08: TMDB names the movie and checks its runtime ----
+
+const NO_KEY: &str = "metadata unavailable: names from the request";
+const YEAR_FIXED: &str = "year fixed: you typed 2023, TMDB has Dune: Part Two as 2024";
+const SWAPPED: &str = "TMDB has no \"dune prat two\"; using \"Dune: Part Two (2024)\"";
+const NOT_FOUND: &str = "not found on TMDB: names from the request";
+const YES_IGNORED: &str = "--yes ignored: the title was changed, confirm the pick";
+
+fn dune_match() -> MovieMatch {
+    MovieMatch {
+        tmdb_id: 693_134,
+        title: "Dune: Part Two".to_owned(),
+        year: Some(2024),
+        popularity: 82.7,
+        runtime_mins: Some(167),
+    }
+}
+
+/// A TMDB that knows `dune part two` and nothing else (so `dune prat two` finds nothing).
+fn tmdb() -> Arc<FakeTmdb> {
+    Arc::new(FakeTmdb::with_movies(vec![(
+        "dune part two",
+        vec![dune_match()],
+    )]))
+}
+
+fn tmdb_rig(
+    extra: &str,
+    page: SearchPage,
+    llm: Option<Arc<dyn LlmClient>>,
+    metadata: &Arc<FakeTmdb>,
+) -> Result<Rig, Box<dyn Error>> {
+    rig_meta(extra, page, Vec::new(), 1, llm, metadata.clone())
+}
+
+fn tmdb_path(r: &Rig) -> PathBuf {
+    r.movies()
+        .join("Dune - Part Two (2024)")
+        .join("Dune - Part Two (2024).mkv")
+}
+
+async fn start(r: &Rig, text: &str, auth: Authorisation) -> Result<Session, Box<dyn Error>> {
+    Ok(r.app.start_get(text, auth, noop()).await?.into_session()?)
+}
+
+/// An LLM that answers `did_you_mean` calls with `titles` and fails every other call.
+fn suggesting(titles: &[&str]) -> FakeLlm {
+    let answer = json!({ "titles": titles });
+    FakeLlm::new(move |call| {
+        if call.schema_name == "did_you_mean" {
+            Ok(answer.clone())
+        } else {
+            Err(fake_llm::unreachable_error())
+        }
+    })
+}
+
+fn did_you_mean_calls(fake: &FakeLlm) -> Vec<fake_llm::Call> {
+    fake.calls()
+        .into_iter()
+        .filter(|c| c.schema_name == "did_you_mean")
+        .collect()
+}
+
+#[tokio::test]
+async fn tmdb_names_the_folder_and_the_search_is_the_canonical_title() -> TestResult {
+    let meta = tmdb();
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+    assert!(s.banners.is_empty(), "{:?}", s.banners);
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(tmdb_path(&r)));
+    assert!(tmdb_path(&r).is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_tmdb_fake_is_keyed_by_normalised_query() -> TestResult {
+    let meta = tmdb();
+    for same in ["dune part two", "Dune: Part Two", "  DUNE  part-two "] {
+        let found = meta.find_movie(same, None).await?;
+        assert_eq!(found, Some(vec![dune_match()]), "{same:?}");
+    }
+    assert_eq!(meta.find_movie("dune prat two", None).await?, Some(vec![]));
+    Ok(())
+}
+
+/// A row that passes every rule but one hour long, a clone of the Kebab row.
+fn short_page() -> Result<SearchPage, Box<dyn Error>> {
+    let mut page = dune_page()?;
+    let mut row = page
+        .rows
+        .iter()
+        .find(|r| r.name == KEBAB)
+        .cloned()
+        .ok_or("no Kebab row")?;
+    row.hash = "shorthash".to_owned();
+    row.name = format!("{KEBAB}-short");
+    row.runtime_secs = Some(3600);
+    page.rows.push(row);
+    Ok(page)
+}
+
+#[tokio::test]
+async fn a_row_far_from_the_tmdb_runtime_is_dropped_as_a_runtime_mismatch() -> TestResult {
+    let short = format!("{KEBAB}-short");
+    // Without a runtime to compare, the row is a candidate.
+    let r = rig_with("", short_page()?, Vec::new())?;
+    let s = start(&r, "dune part two", Authorisation::Asked).await?;
+    assert!(names(&s).contains(&short.as_str()), "{:?}", names(&s));
+
+    let meta = tmdb();
+    let r = tmdb_rig("", short_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+    assert!(!names(&s).contains(&short.as_str()), "{:?}", names(&s));
+    r.app.act(&mut s, Action::Explain(0), noop()).await?;
+    let explained = s.explanation.clone().unwrap_or_default().join("\n");
+    assert!(
+        explained.contains(&short) && explained.contains("runtime mismatch"),
+        "{explained}"
+    );
+
+    // A refine re-ranks with the filter still on.
+    r.app
+        .act(&mut s, Action::Refine("no 720p".to_owned()), noop())
+        .await?;
+    assert!(!names(&s).contains(&short.as_str()), "{:?}", names(&s));
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_no_tmdb_key_the_banner_says_so_and_the_request_names_the_files() -> TestResult {
+    let meta = Arc::new(FakeTmdb::failing());
+    let r = rig_meta("", dune_page()?, Vec::new(), 1, None, meta)?;
+    let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+    assert!(s.banners.contains(&NO_KEY.to_owned()), "{:?}", s.banners);
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(r.kebab_path()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_year_that_tmdb_corrects_is_fixed_and_said() -> TestResult {
+    let meta = tmdb();
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let plain = start(&r, "dune part two", Authorisation::Asked).await?;
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two 2023", Authorisation::Asked).await?;
+    assert_eq!(names(&s), names(&plain));
+    assert!(
+        s.banners.contains(&YEAR_FIXED.to_owned()),
+        "{:?}",
+        s.banners
+    );
+    assert!(!plain.banners.iter().any(|b| b.starts_with("year fixed")));
+    assert_eq!(
+        meta.queries().last(),
+        Some(&("dune part two".to_owned(), Some(2023))),
+        "the year is passed as a hint"
+    );
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    assert!(!s.title_swapped(), "a fixed year is not a swapped title");
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(tmdb_path(&r)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn did_you_mean_lets_the_llm_propose_and_tmdb_decide() -> TestResult {
+    let meta = tmdb();
+    let llm = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm.clone()), &meta)?;
+    let mut s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(s.banners.contains(&SWAPPED.to_owned()), "{:?}", s.banners);
+    assert!(s.title_swapped());
+    assert_eq!(r.search.queries(), ["dune part two"]);
+    assert_eq!(
+        meta.queries(),
+        [
+            ("dune prat two".to_owned(), None),
+            ("dune part two".to_owned(), None)
+        ]
+    );
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(tmdb_path(&r)));
+
+    let calls = did_you_mean_calls(&llm);
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert!(call.user.contains("dune prat two"), "{}", call.user);
+    for leaked in [KEBAB, "SIGSENTINEL", "http", "Kebab", ".mkv"] {
+        assert!(
+            !call.user.contains(leaked) && !call.system.contains(leaked),
+            "{leaked}"
+        );
+    }
+    assert_eq!(call.schema["type"], "object");
+    assert_eq!(call.schema["properties"]["titles"]["maxItems"], 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn did_you_mean_names_the_other_suggestions_and_prefers_the_most_popular() -> TestResult {
+    let other = MovieMatch {
+        tmdb_id: 1,
+        title: "Dune".to_owned(),
+        year: Some(2021),
+        popularity: 10.0,
+        runtime_mins: Some(155),
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![
+        ("dune", vec![other]),
+        ("dune part two", vec![dune_match()]),
+    ]));
+    let llm = Arc::new(suggesting(&["dune", "dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(s.banners.contains(&SWAPPED.to_owned()), "{:?}", s.banners);
+    assert!(
+        s.banners
+            .iter()
+            .any(|b| b.starts_with("also possible:") && b.contains("Dune (2021)")),
+        "{:?}",
+        s.banners
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_on_tmdb_and_a_down_llm_keeps_the_request_names_and_says_both() -> TestResult {
+    let meta = tmdb();
+    let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm::down());
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(s.banners.contains(&NOT_FOUND.to_owned()), "{:?}", s.banners);
+    assert!(s.banners.contains(&OFFLINE.to_owned()), "{:?}", s.banners);
+    assert!(!s.title_swapped());
+    assert_eq!(r.search.queries(), ["dune prat two"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_on_tmdb_with_the_llm_disabled_says_only_that() -> TestResult {
+    let meta = tmdb();
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert_eq!(s.banners, [NOT_FOUND]);
+    assert_eq!(r.search.queries(), ["dune prat two"]);
+    assert_eq!(meta.queries(), [("dune prat two".to_owned(), None)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_swapped_title_turns_auto_off_but_a_fixed_year_does_not() -> TestResult {
+    let auto = "[behaviour]\non_clear_winner = \"auto\"\n";
+    let meta = tmdb();
+    let llm: Arc<dyn LlmClient> = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig(auto, dune_page()?, Some(llm.clone()), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::PreAuthorised).await?;
+    assert_eq!(s.state, State::Choosing, "the swap waits for a choice");
+    assert_eq!(r.transport.fetches(), 0);
+    assert!(
+        s.banners.contains(&YES_IGNORED.to_owned()),
+        "{:?}",
+        s.banners
+    );
+
+    // Without --yes there is nothing to ignore.
+    let r = tmdb_rig(auto, dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        !s.banners.contains(&YES_IGNORED.to_owned()),
+        "{:?}",
+        s.banners
+    );
+
+    // A year fixed alone downloads as auto mode normally does.
+    let r = tmdb_rig(auto, dune_page()?, None, &meta)?;
+    let s = start(&r, "dune part two 2023", Authorisation::PreAuthorised).await?;
+    assert_eq!(done_path(&s)?, tmdb_path(&r));
+    assert!(!s.banners.contains(&YES_IGNORED.to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tmdb_film_with_no_date_is_named_with_the_year_the_rows_agree_on() -> TestResult {
+    let undated = MovieMatch {
+        year: None,
+        ..dune_match()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![(
+        "dune part two",
+        vec![undated],
+    )]));
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(tmdb_path(&r)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn suggestions_equally_popular_go_to_the_first() -> TestResult {
+    let dune = MovieMatch {
+        tmdb_id: 1,
+        title: "Dune".to_owned(),
+        year: Some(2021),
+        popularity: 50.0,
+        runtime_mins: None,
+    };
+    let part_two = MovieMatch {
+        popularity: 50.0,
+        ..dune_match()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![
+        ("dune", vec![dune]),
+        ("dune part two", vec![part_two]),
+    ]));
+    let llm = Arc::new(suggesting(&["dune", "dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    let said = "TMDB has no \"dune prat two\"; using \"Dune (2021)\"";
+    assert!(s.banners.contains(&said.to_owned()), "{:?}", s.banners);
+    Ok(())
+}
+
+// ---- G-08 round 1: the year ranks, an inexact match says so, history compares by words ----
+
+const ILD_NAME: &str = "Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2";
+
+/// Where `name` is on the shortlist, and what `Explain` says of it.
+async fn explained(
+    r: &Rig,
+    s: &mut Session,
+    name: &str,
+) -> Result<(usize, String), Box<dyn Error>> {
+    let at = names(s)
+        .iter()
+        .position(|n| *n == name)
+        .ok_or_else(|| format!("{name} was dropped: {:?}", names(s)))?;
+    r.app.act(s, Action::Explain(at), noop()).await?;
+    Ok((at, s.explanation.clone().unwrap_or_default().join("\n")))
+}
+
+#[tokio::test]
+async fn a_row_labelled_with_another_year_stays_and_ranks_below_with_year_differs() -> TestResult {
+    // TMDB says 2024; the Dune row labelled 2025 stays, last.
+    let meta = tmdb();
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+    let (at, why) = explained(&r, &mut s, ILD_NAME).await?;
+    assert_eq!(at, s.shortlist.len() - 1, "{:?}", names(&s));
+    assert!(why.contains("year differs"), "{why}");
+    let (_, other) = explained(&r, &mut s, KEBAB).await?;
+    assert!(
+        !other.contains("year differs"),
+        "no label, no mark: {other}"
+    );
+
+    // TMDB unavailable and 2023 typed: the typed year stands in.
+    let meta = Arc::new(FakeTmdb::failing());
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let mut s = start(&r, "dune part two 2023", Authorisation::Asked).await?;
+    let (at, why) = explained(&r, &mut s, ILD_NAME).await?;
+    assert_eq!(at, s.shortlist.len() - 1, "{:?}", names(&s));
+    assert!(why.contains("year differs"), "{why}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_match_that_is_not_the_typed_title_says_which_it_used() -> TestResult {
+    let frozen = MovieMatch {
+        tmdb_id: 7,
+        title: "Frozen II".to_owned(),
+        year: Some(2019),
+        popularity: 40.0,
+        runtime_mins: None,
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![("frozen 2", vec![frozen])]));
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let s = start(&r, "frozen 2", Authorisation::Asked).await?;
+    let said = "using \"Frozen II (2019)\" for \"frozen 2\"";
+    assert!(s.banners.contains(&said.to_owned()), "{:?}", s.banners);
+
+    // An exact match says nothing, and neither does a swap beyond its own banner.
+    let meta = tmdb();
+    let r = tmdb_rig("", dune_page()?, None, &meta)?;
+    let s = start(&r, "dune part two", Authorisation::Asked).await?;
+    assert!(
+        !s.banners.iter().any(|b| b.starts_with("using ")),
+        "{:?}",
+        s.banners
+    );
+    let llm: Arc<dyn LlmClient> = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        !s.banners.iter().any(|b| b.starts_with("using ")),
+        "{:?}",
+        s.banners
+    );
+    Ok(())
+}
+
+/// A rig with the history at `db`, over `meta`.
+fn history_rig(meta: &Arc<FakeTmdb>, db: &Path) -> Result<Rig, Box<dyn Error>> {
+    let mut r = tmdb_rig("", dune_page()?, None, meta)?;
+    r.app = r.app.with_history(History::open(db)?);
+    Ok(r)
+}
+
+#[tokio::test]
+async fn history_knows_a_film_by_its_words_whichever_spelling_downloaded_it() -> TestResult {
+    let db_dir = tempfile::tempdir()?;
+    let db = db_dir.path().join("history.sqlite");
+    for (first, second) in [
+        (Arc::new(FakeTmdb::failing()), tmdb()),
+        (tmdb(), Arc::new(FakeTmdb::failing())),
+    ] {
+        let _ = std::fs::remove_file(&db);
+        // Downloaded under one spelling (`Dune Part Two` or `Dune: Part Two`)...
+        let r = history_rig(&first, &db)?;
+        let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+        r.app.act(&mut s, Action::Pick(0), noop()).await?;
+        assert!(matches!(s.state, State::Done(_)));
+        // ... and asked for again under the other.
+        let r = history_rig(&second, &db)?;
+        let mut s = start(&r, "dune part two", Authorisation::Asked).await?;
+        assert!(s.previous.is_some(), "the earlier download is found");
+        r.app.act(&mut s, Action::Pick(0), noop()).await?;
+        assert_eq!(r.transport.fetches(), 0, "nothing downloads");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn after_a_swap_an_undated_film_takes_its_year_from_rows_read_under_its_own_title()
+-> TestResult {
+    let undated = MovieMatch {
+        year: None,
+        ..dune_match()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![(
+        "dune part two",
+        vec![undated],
+    )]));
+    let llm: Arc<dyn LlmClient> = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let mut s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(s.title_swapped());
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert_eq!(s.state, State::Done(tmdb_path(&r)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_film_suggested_twice_is_listed_once() -> TestResult {
+    let dune = MovieMatch {
+        tmdb_id: 1,
+        title: "Dune".to_owned(),
+        year: Some(2021),
+        popularity: 10.0,
+        runtime_mins: None,
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![
+        ("dune", vec![dune]),
+        ("dune part two", vec![dune_match()]),
+    ]));
+    let llm = Arc::new(suggesting(&["dune part two", "dune-part-two", "dune"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let s = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        s.banners.contains(&"also possible: Dune (2021)".to_owned()),
+        "{:?}",
+        s.banners
+    );
+    Ok(())
+}
+
+// ---- G-08 round 2: a year-differing row never wins clearly; history reads years loosely ----
+
+fn dune_2021() -> MovieMatch {
+    MovieMatch {
+        tmdb_id: 3,
+        title: "Dune".to_owned(),
+        year: Some(2021),
+        popularity: 50.0,
+        runtime_mins: None,
+    }
+}
+
+/// A page whose only row is a Dune labelled 1984.
+fn only_1984() -> Result<SearchPage, Box<dyn Error>> {
+    let mut page = dune_page()?;
+    let mut row = page
+        .rows
+        .iter()
+        .find(|r| r.name == KEBAB)
+        .cloned()
+        .ok_or("no Kebab row")?;
+    row.name = "Dune.1984.2160p.MAX.WEB-DL.DDP5.1.H.265-GRP".to_owned();
+    page.rows = vec![row];
+    Ok(page)
+}
+
+#[tokio::test]
+async fn a_year_differing_row_is_never_a_clear_winner_so_auto_and_yes_still_ask() -> TestResult {
+    let auto = "[behaviour]\non_clear_winner = \"auto\"\n";
+    let meta = Arc::new(FakeTmdb::with_movies(vec![("dune", vec![dune_2021()])]));
+    for auth in [Authorisation::PreAuthorised, Authorisation::Asked] {
+        let r = tmdb_rig(auto, only_1984()?, None, &meta)?;
+        let mut s = start(&r, "dune", auth).await?;
+        assert_eq!(s.state, State::Choosing, "{auth:?}");
+        assert_eq!(r.transport.fetches(), 0, "{auth:?}: nothing starts");
+        assert_eq!(s.preselected, None);
+        assert_eq!(s.shortlist.len(), 1);
+        r.app.act(&mut s, Action::Explain(0), noop()).await?;
+        let why = s.explanation.clone().unwrap_or_default().join("\n");
+        assert!(why.contains("year differs"), "{why}");
+        assert!(!r.app.would_fetch_at_once(&s));
+    }
+    // The same row with the year it is labelled with is a clear winner, as before.
+    let right = MovieMatch {
+        year: Some(1984),
+        ..dune_2021()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![("dune", vec![right])]));
+    let r = tmdb_rig(auto, only_1984()?, None, &meta)?;
+    let s = start(&r, "dune", Authorisation::PreAuthorised).await?;
+    assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_finds_a_film_whose_typed_year_tmdb_later_fixed() -> TestResult {
+    let db_dir = tempfile::tempdir()?;
+    let db = db_dir.path().join("history.sqlite");
+    for (first, text_first, second, text_second) in [
+        (
+            Arc::new(FakeTmdb::failing()),
+            "dune part two 2023",
+            tmdb(),
+            "dune part two",
+        ),
+        (
+            tmdb(),
+            "dune part two",
+            Arc::new(FakeTmdb::failing()),
+            "dune part two 2023",
+        ),
+    ] {
+        let _ = std::fs::remove_file(&db);
+        let r = history_rig(&first, &db)?;
+        let mut s = start(&r, text_first, Authorisation::Asked).await?;
+        r.app.act(&mut s, Action::Pick(0), noop()).await?;
+        assert!(matches!(s.state, State::Done(_)), "{text_first}");
+        let r = history_rig(&second, &db)?;
+        let mut s = start(&r, text_second, Authorisation::Asked).await?;
+        assert!(s.previous.is_some(), "{text_first} then {text_second}");
+        r.app.act(&mut s, Action::Pick(0), noop()).await?;
+        assert_eq!(r.transport.fetches(), 0, "nothing downloads");
+    }
     Ok(())
 }

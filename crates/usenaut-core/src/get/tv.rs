@@ -11,9 +11,10 @@ use crate::easynews::Row;
 use crate::error::{Error, Result};
 use crate::metadata::MetadataProvider;
 use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, rank, rank_for_episode};
+use crate::rank::{Ranking, rank_for_episode, rank_for_movie};
 use crate::request::Request;
 
+use super::movie::MovieFound;
 use super::naming::title_case;
 
 /// The one TV episode a session is about.
@@ -224,17 +225,29 @@ pub(super) async fn resolve_season(
     })
 }
 
-/// Rank `rows` for `request`: for an episode with the runtime floor and the canonical title,
-/// otherwise as a movie.
+/// Rank `rows` for `request`: for an episode with the runtime floor and the canonical title;
+/// otherwise as a movie, with TMDB's title, year and runtime when it knew the film.
 pub(super) fn rank_rows(
     rows: &[Row],
     request: &Request,
     tv: Option<&TvEpisode>,
+    movie: Option<&MovieFound>,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
 ) -> Ranking {
     let Some(tv) = tv else {
-        return rank(rows, request, prefs, behaviour);
+        let mut request = request.clone();
+        if let Some(film) = movie {
+            request.title = film.title.clone();
+            request.year = film.year.or(request.year);
+        }
+        return rank_for_movie(
+            rows,
+            &request,
+            prefs,
+            behaviour,
+            movie.and_then(|m| m.runtime_mins),
+        );
     };
     let mut request = request.clone();
     if let Some(name) = &tv.canonical {

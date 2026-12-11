@@ -1,15 +1,19 @@
-//! Show metadata: the names and episode lists a TV request is checked against.
+//! Show and film metadata: the names, episode lists and runtimes a request is checked against.
 //!
-//! [`MetadataProvider`] is the one seam to TVmaze; tests substitute a fake. What a provider
+//! [`MetadataProvider`] is the one seam to TVmaze and TMDB; tests substitute a fake. What a provider
 //! says is untrusted text: it is shown through the adapter's `printable`, and never reaches
 //! an LLM prompt outside the untrusted block.
 
+pub mod tmdb;
 pub mod tvmaze;
+
+use self::tmdb::Tmdb;
+use self::tvmaze::Tvmaze;
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A calendar date, as TVmaze writes air dates (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +81,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_title_is_normalised_to_lower_case_words() {
+        assert_eq!(normalise_title("Dune: Part Two", true), "dune part two");
+        assert_eq!(
+            normalise_title("  Dune -- Part   Two! ", false),
+            "dune part two"
+        );
+        assert_eq!(normalise_title("The Matrix", true), "matrix");
+        assert_eq!(normalise_title("The Matrix", false), "the matrix");
+        assert_eq!(normalise_title("the", true), "the");
+        assert_eq!(
+            normalise_title("Theory of Everything", true),
+            "theory of everything"
+        );
+        assert_eq!(normalise_title("Amélie", false), "amélie");
+        assert_eq!(normalise_title("", true), "");
+    }
+
+    #[test]
     fn a_date_reads_its_leading_day_and_nothing_malformed() {
         let day = Date {
             year: 1994,
@@ -142,6 +164,16 @@ pub struct ShowMatch {
     pub status: String,
 }
 
+/// A film a title search found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovieMatch {
+    pub tmdb_id: u32,
+    pub title: String,
+    pub year: Option<u16>,
+    pub popularity: f64,
+    pub runtime_mins: Option<u32>,
+}
+
 /// One episode of a show.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Episode {
@@ -163,6 +195,70 @@ pub trait MetadataProvider: Send + Sync {
     /// Seasons with at least one aired episode, ascending.
     async fn seasons(&self, show_id: u32) -> Result<Vec<u32>>;
     async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>>;
+    /// Films matching `title`, best first. `Ok(None)`: this provider does not look up movies.
+    /// `Ok(Some(vec![]))`: not found. `Err(_)`: unavailable.
+    async fn find_movie(
+        &self,
+        _title: &str,
+        _year: Option<u16>,
+    ) -> Result<Option<Vec<MovieMatch>>> {
+        Ok(None)
+    }
+}
+
+/// `title` in lower case with every run of non-alphanumeric characters one space, trimmed; with
+/// `drop_the`, also without a leading `the `. How a request and TMDB's spelling are compared,
+/// and, without `drop_the`, the words Easynews is searched for.
+pub(crate) fn normalise_title(title: &str, drop_the: bool) -> String {
+    let words = title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let skip = usize::from(drop_the && words.len() > 1 && words[0] == "the");
+    words[skip..].join(" ")
+}
+
+/// What `Deps::production` uses: TV questions go to TVmaze, `find_movie` to TMDB. Without a
+/// key `find_movie` fails, which the flow reports as `metadata unavailable`.
+pub(crate) struct Providers {
+    tvmaze: Tvmaze,
+    tmdb: Option<Tmdb>,
+}
+
+impl Providers {
+    pub(crate) fn new(tvmaze: Tvmaze, tmdb: Option<Tmdb>) -> Providers {
+        Providers { tvmaze, tmdb }
+    }
+}
+
+#[async_trait::async_trait]
+impl MetadataProvider for Providers {
+    async fn find_show(&self, title: &str, year: Option<u16>) -> Result<Vec<ShowMatch>> {
+        self.tvmaze.find_show(title, year).await
+    }
+
+    async fn episodes(&self, show_id: u32, season: u32) -> Result<Vec<Episode>> {
+        self.tvmaze.episodes(show_id, season).await
+    }
+
+    async fn seasons(&self, show_id: u32) -> Result<Vec<u32>> {
+        self.tvmaze.seasons(show_id).await
+    }
+
+    async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>> {
+        self.tvmaze.latest_aired_season(show_id).await
+    }
+
+    async fn find_movie(&self, title: &str, year: Option<u16>) -> Result<Option<Vec<MovieMatch>>> {
+        match &self.tmdb {
+            Some(tmdb) => tmdb.find_movie(title, year).await,
+            None => Err(Error::Metadata {
+                message: "no TMDB API key is configured".to_owned(),
+            }),
+        }
+    }
 }
 
 /// Shown when TVmaze could not be asked or knew no such show.

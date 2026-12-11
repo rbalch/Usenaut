@@ -16,6 +16,7 @@ use crate::paths::EnvLookup;
 
 const USER_ENV: &str = "USENAUT_EASYNEWS_USER";
 const PASS_ENV: &str = "USENAUT_EASYNEWS_PASS";
+const TMDB_ENV: &str = "USENAUT_TMDB_API_KEY";
 
 /// A secret string. Never printed; use [`Secret::expose`] at the point of use.
 #[derive(Clone, Deserialize)]
@@ -80,13 +81,14 @@ struct RawTmdb {
 }
 
 impl Secrets {
-    /// Load `<config_dir>/secrets.toml`, with `USENAUT_EASYNEWS_USER` and
-    /// `USENAUT_EASYNEWS_PASS` taking precedence. When both are set the file may be
+    /// Load `<config_dir>/secrets.toml`, with `USENAUT_EASYNEWS_USER`,
+    /// `USENAUT_EASYNEWS_PASS` and `USENAUT_TMDB_API_KEY` taking precedence. When both are set the file may be
     /// absent. An existing file must have mode exactly 0600.
     pub fn load(config_dir: &Path, env: EnvLookup<'_>) -> Result<Self> {
         let path = config_dir.join("secrets.toml");
         let env_user = env(USER_ENV).filter(|v| !v.is_empty());
         let env_pass = env(PASS_ENV).filter(|v| !v.is_empty());
+        let env_tmdb = env(TMDB_ENV).filter(|v| !v.is_empty());
 
         let raw = match std::fs::File::open(&path) {
             Ok(file) => {
@@ -159,7 +161,7 @@ impl Secrets {
 
         Ok(Self {
             easynews: EasynewsCredentials { username, password },
-            tmdb_api_key: tmdb,
+            tmdb_api_key: env_tmdb.map(Secret::new).or(tmdb),
         })
     }
 }

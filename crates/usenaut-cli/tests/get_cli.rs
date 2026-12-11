@@ -9,7 +9,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use usenaut_core::history::{DownloadRecord, History, MediaKind};
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -65,6 +65,8 @@ struct Setup<'a> {
     output_is_tty: bool,
     seed: Seed,
     llm: Llm,
+    /// A TMDB stand-in is served and a key is set: it knows `dune part two` and nothing else.
+    tmdb: bool,
 }
 
 impl Outcome {
@@ -108,6 +110,12 @@ fn scaled_fixture(uri: &str) -> Result<(String, HashMap<String, u64>), Box<dyn E
     Ok((json.to_string(), sizes))
 }
 
+fn tmdb_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../usenaut-core/tests/fixtures/tmdb")
+        .join(name)
+}
+
 fn body(n: u64) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8).collect()
 }
@@ -149,6 +157,7 @@ fn go_with_home(
         output_is_tty: false,
         seed: Seed::None,
         llm: Llm::Off,
+        tmdb: false,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -166,6 +175,14 @@ fn run_setup(
     let uri = server.uri();
     let (page, sizes) = scaled_fixture(&uri)?;
     let farm_base = uri.clone();
+    let (tmdb_search, tmdb_movie) = if setup.tmdb {
+        (
+            std::fs::read_to_string(tmdb_fixture("search-dune-part-two.json"))?,
+            std::fs::read_to_string(tmdb_fixture("movie-693134.json"))?,
+        )
+    } else {
+        (String::new(), String::new())
+    };
     rt.block_on(async {
         Mock::given(method("GET"))
             .and(path("/2.0/search/solr-search/advanced"))
@@ -181,6 +198,7 @@ fn run_setup(
                     let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
                         Some("request") => request.clone(),
                         Some("advice") => advice.clone(),
+                        Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
                         _ => None,
                     };
                     match canned {
@@ -191,6 +209,26 @@ fn run_setup(
                         None => ResponseTemplate::new(500),
                     }
                 })
+                .mount(&server)
+                .await;
+        }
+        if setup.tmdb {
+            Mock::given(method("GET"))
+                .and(path("/3/search/movie"))
+                .and(query_param("query", "dune part two"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(tmdb_search, "application/json"))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/3/search/movie"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"page": 1, "results": [], "total_results": 0}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/3/movie/693134"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(tmdb_movie, "application/json"))
                 .mount(&server)
                 .await;
         }
@@ -260,18 +298,24 @@ fn run_setup(
             } else {
                 format!("movies = \"{}\"\n", movies.display())
             }
-        ),
+        ) + &if setup.tmdb {
+            format!("\n[metadata]\ntmdb_base_url = \"{uri}/3\"\n")
+        } else {
+            String::new()
+        },
     )?;
     let xdg = cfg.path().to_string_lossy().into_owned();
     let data_home = cfg.path().join("data");
     let db = data_home.join("usenaut/history.sqlite");
     let data_home = seed_history(setup.seed, cfg.path(), &data_home, &movies)?;
+    let tmdb = setup.tmdb;
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
         "XDG_DATA_HOME" => Some(data_home.clone()),
         "HOME" => home.clone(),
         "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
         "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+        "USENAUT_TMDB_API_KEY" if tmdb => Some("tmdb-key-SENTINEL".to_owned()),
         _ => None,
     };
     let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
@@ -830,6 +874,7 @@ fn a_download_url_off_the_configured_host_is_refused_without_a_request() -> Test
         output_is_tty: false,
         seed: Seed::None,
         llm: Llm::Off,
+        tmdb: false,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 1, "{}{}", o.out, o.err);
@@ -858,6 +903,7 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
         output_is_tty: true,
         seed: Seed::None,
         llm: Llm::Off,
+        tmdb: false,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -1293,6 +1339,7 @@ fn seeded(
         output_is_tty: false,
         seed,
         llm: Llm::Off,
+        tmdb: false,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1587,6 +1634,7 @@ fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, B
         output_is_tty: false,
         seed: Seed::None,
         llm,
+        tmdb: false,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1640,6 +1688,12 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
     Ok(())
 }
 
+/// The first line of `out` that is not a banner. With no TMDB key, a movie's banners open with
+/// `metadata unavailable`.
+fn first_row_line(out: &str) -> Option<&str> {
+    out.lines().find(|l| !l.starts_with("metadata unavailable"))
+}
+
 #[test]
 fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_first() -> TestResult
 {
@@ -1665,12 +1719,7 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     );
     assert!(!lines[avi + 1].contains("LLM:"), "{lines:?}");
     assert!(!o.out.contains('\u{1b}'), "{:?}", o.out);
-    assert!(
-        o.out
-            .lines()
-            .next()
-            .is_some_and(|l| l.trim_start().starts_with("1 "))
-    );
+    assert!(first_row_line(&o.out).is_some_and(|l| l.trim_start().starts_with("1 ")));
     // `--pick 1` is the advised #1: Kebab, not the rule order's ildragonero2.
     assert_eq!(saved_bytes(&o)?, 24_700_140);
     Ok(())
@@ -1696,12 +1745,7 @@ fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResu
         "{}",
         o.err
     );
-    assert!(
-        o.out
-            .lines()
-            .next()
-            .is_some_and(|l| l.contains("ildragonero2"))
-    );
+    assert!(first_row_line(&o.out).is_some_and(|l| l.contains("ildragonero2")));
     // The rule order: ildragonero2 first.
     assert_eq!(saved_bytes(&o)?, 3_197_457);
     Ok(())
@@ -2086,4 +2130,43 @@ mod season {
         assert_eq!(o.episodes("Babylon 5 (1993)", "Season 05").len(), 22);
         Ok(())
     }
+}
+
+/// `--yes` with a title the LLM swapped: the core's banner is the only reason printed.
+#[test]
+fn a_swapped_title_says_why_yes_was_ignored_once_and_still_asks() -> TestResult {
+    let llm = Llm::Serves {
+        request: None,
+        advice: None,
+    };
+    for behaviour in [AUTO_CLEAR, "[behaviour]\non_clear_winner = \"ask\"\n"] {
+        let setup = Setup {
+            extra: behaviour,
+            farm: Farm::Serves,
+            home: Some("/nonexistent-home"),
+            base_host: "127.0.0.1",
+            output_is_tty: false,
+            seed: Seed::None,
+            llm: llm.clone(),
+            tmdb: true,
+        };
+        let o = run_setup(&setup, &["get", "dune prat two", "--yes"], "", false)?;
+        assert_eq!(o.code, 2, "no terminal, so the refusal: {}", o.err);
+        assert_eq!(o.dl_requests, 0, "nothing was fetched");
+        assert!(
+            o.out
+                .contains("TMDB has no \"dune prat two\"; using \"Dune: Part Two (2024)\""),
+            "{}",
+            o.out
+        );
+        assert!(
+            o.out
+                .contains("--yes ignored: the title was changed, confirm the pick"),
+            "{}",
+            o.out
+        );
+        assert!(!o.err.contains("--yes ignored"), "{}", o.err);
+        assert!(!o.err.contains("tmdb-key-SENTINEL") && !o.out.contains("tmdb-key-SENTINEL"));
+    }
+    Ok(())
 }

@@ -726,9 +726,22 @@ fn without_leading_the(mut w: Vec<String>) -> Vec<String> {
 /// `Hotel.Babylon` and `Babylon.Berlin` are not "Babylon 5". With `year`, a year right after
 /// the title that differs rules the name out; no year there is fine.
 pub fn title_matches(name: &str, canonical_title: &str, year: Option<u16>) -> bool {
+    match title_year(name, canonical_title) {
+        Some(label) => match (year, label) {
+            (Some(wanted), Some(found)) => wanted == found,
+            _ => true,
+        },
+        None => false,
+    }
+}
+
+/// Does `name` begin with `canonical_title` (as [`title_matches`] reads it)? `None` when it
+/// does not; otherwise the year labelled right after the title, which is `Some(None)` when
+/// there is none.
+pub fn title_year(name: &str, canonical_title: &str) -> Option<Option<u16>> {
     let want = without_leading_the(words(canonical_title)).concat();
     if want.is_empty() {
-        return false;
+        return None;
     }
     let got = without_leading_the(words(name));
     // Take whole words until they are as long as the title, then they must be equal.
@@ -742,10 +755,7 @@ pub fn title_matches(name: &str, canonical_title: &str, year: Option<u16>) -> bo
         used += 1;
     }
     if acc != want {
-        return false;
+        return None;
     }
-    match (year, got.get(used).and_then(|w| year_of(w))) {
-        (Some(wanted), Some(found)) => wanted == found,
-        _ => true,
-    }
+    Some(got.get(used).and_then(|w| year_of(w)))
 }
