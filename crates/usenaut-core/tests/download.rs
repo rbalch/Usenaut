@@ -835,6 +835,38 @@ async fn a_cap_of_n_bytes_a_second_makes_4n_bytes_take_four_to_five_clock_second
 }
 
 #[tokio::test]
+async fn the_cap_is_a_total_across_fetches_running_at_once() -> TestResult {
+    let n = MIB;
+    let rig = rig(2 * n, Mode::Ranged).await;
+    let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (clock, driver) = SimClock::start();
+    let t = SegmentedTransport::new(
+        SegmentOptions {
+            segments: 2,
+            bytes_per_sec: Some(n),
+            cancel: CancelHandle::new(),
+        },
+        clock.clone(),
+    )?;
+    let began = clock.now();
+    let (first, second) = tokio::join!(
+        t.fetch(rig.request(a.path()), noop()),
+        t.fetch(rig.request(b.path()), noop())
+    );
+    let took = clock.now() - began;
+    driver.abort();
+    first?;
+    second?;
+    // 4 MiB in all at 1 MiB/s: two files at once do not get a cap each.
+    assert!(
+        took >= Duration::from_secs(4),
+        "each file had its own cap: took {took:?}"
+    );
+    assert!(took <= Duration::from_secs(5), "took {took:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn time_passing_before_a_fetch_is_no_credit_toward_its_cap() -> TestResult {
     let n = MIB;
     let rig = rig(4 * n, Mode::Ranged).await;

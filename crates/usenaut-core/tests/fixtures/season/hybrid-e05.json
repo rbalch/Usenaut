@@ -1,0 +1,55 @@
+{
+ "sid": "synthetic-sid",
+ "results": 2,
+ "perPage": "250",
+ "numPages": 1,
+ "page": 1,
+ "returned": 2,
+ "downURL": "https://members.example.invalid/dl",
+ "dlFarm": "farm",
+ "dlPort": 443,
+ "data": [
+  {
+   "hash": "other-e05",
+   "fn": "Test.Show.S01E05.720p.HDTV.x264-OTHER",
+   "extension": ".mkv",
+   "rawSize": 700000005,
+   "size": "0.7 GB",
+   "runtime": 2700,
+   "xres": 1280,
+   "yres": 720,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  },
+  {
+   "hash": "other-e06",
+   "fn": "Test.Show.S01E06.720p.HDTV.x264-OTHER",
+   "extension": ".mkv",
+   "rawSize": 700000006,
+   "size": "0.7 GB",
+   "runtime": 2700,
+   "xres": 1280,
+   "yres": 720,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  }
+ ]
+}

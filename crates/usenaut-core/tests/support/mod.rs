@@ -23,11 +23,19 @@ pub fn fixture_page(name: &str) -> std::result::Result<SearchPage, Box<dyn StdEr
     Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)
 }
 
+/// What `FakeSearch::by_query` answers.
+struct Routes {
+    pages: Vec<(String, SearchPage)>,
+    empty: SearchPage,
+}
+
 /// Returns `page` on every call, every row signed `SIGSENTINEL-<call number>`, one page only.
 pub struct FakeSearch {
     page: SearchPage,
     /// What every call after the first returns, when it should differ.
     later: Option<SearchPage>,
+    /// Pages by query, lower-cased; an unlisted query gets `empty`. Set by `by_query`.
+    routes: Option<Routes>,
     calls: AtomicUsize,
     queries: Mutex<Vec<String>>,
 }
@@ -39,6 +47,35 @@ impl FakeSearch {
         Self {
             page,
             later: None,
+            routes: None,
+            calls: AtomicUsize::new(0),
+            queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Each query (compared lower-cased, any page number) gets its page; any other query gets
+    /// an empty page (made from the first one, so at least one is needed). Every page is the
+    /// only one of its query.
+    pub fn by_query(pages: Vec<(&str, SearchPage)>) -> Self {
+        let pages: Vec<(String, SearchPage)> = pages
+            .into_iter()
+            .map(|(q, mut p)| {
+                p.num_pages = 1;
+                p.page = 1;
+                (q.to_lowercase(), p)
+            })
+            .collect();
+        let Some((_, first)) = pages.first() else {
+            panic!("by_query needs at least one page");
+        };
+        let mut empty = first.clone();
+        empty.rows.clear();
+        empty.total = 0;
+        empty.returned = 0;
+        Self {
+            page: empty.clone(),
+            later: None,
+            routes: Some(Routes { pages, empty }),
             calls: AtomicUsize::new(0),
             queries: Mutex::new(Vec::new()),
         }
@@ -68,8 +105,17 @@ impl SearchBackend for FakeSearch {
         if let Ok(mut queries) = self.queries.lock() {
             queries.push(q.text.clone());
         }
-        let mut page = match (&self.later, n) {
-            (Some(later), 2..) => later.clone(),
+        let mut page = match (&self.routes, &self.later, n) {
+            (Some(routes), ..) => {
+                let wanted = q.text.to_lowercase();
+                routes
+                    .pages
+                    .iter()
+                    .find(|(query, _)| *query == wanted)
+                    .map_or(&routes.empty, |(_, page)| page)
+                    .clone()
+            }
+            (None, Some(later), 2..) => later.clone(),
             _ => self.page.clone(),
         };
         for row in &mut page.rows {

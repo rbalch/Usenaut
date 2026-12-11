@@ -15,7 +15,10 @@ use tokio::sync::mpsc::unbounded_channel;
 use usenaut_core::config::{Config, OnClearWinner, parse_rate};
 use usenaut_core::download::{CancelHandle, ProgressEvent, ProgressSink};
 use usenaut_core::error::Error;
-use usenaut_core::get::{Action, Authorisation, Deps, DownloadOverrides, Session, State, Usenaut};
+use usenaut_core::get::{
+    Action, Authorisation, Deps, DownloadOverrides, SeasonReport, SeasonSession, Session, Started,
+    State, Usenaut,
+};
 use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::VideoPrefs;
@@ -62,6 +65,10 @@ struct Ctx {
     ask: Ask,
     /// Has the "history unavailable" line been printed? It is, at most once per run.
     history_noted: Cell<bool>,
+    /// Input is a terminal: a prompt can be answered.
+    input_is_tty: bool,
+    /// Ctrl-C asks a season not to start more episodes.
+    cancel: CancelHandle,
 }
 
 impl Ctx {
@@ -211,6 +218,8 @@ fn execute(
         live: terminals.output,
         ask,
         history_noted: Cell::new(false),
+        input_is_tty: terminals.input,
+        cancel,
     };
     // History is a convenience: without it `get` carries on, saying so once.
     let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
@@ -225,7 +234,7 @@ fn execute(
         .enable_all()
         .build()
         .map_err(|e| Stop::failed(format!("cannot start the async runtime: {e}")))?;
-    runtime.block_on(drive(&app, args, &ctx, input, terminals.input, out, err))
+    runtime.block_on(drive(&app, args, &ctx, input, out, err))
 }
 
 async fn drive(
@@ -233,10 +242,10 @@ async fn drive(
     args: &Args,
     ctx: &Ctx,
     input: &mut dyn BufRead,
-    input_is_tty: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    let input_is_tty = ctx.input_is_tty;
     let text = args.text.join(" ");
     // `--pick` is the explicit choice: it wins over `--yes`.
     let auth = if args.yes && args.pick.is_none() {
@@ -251,7 +260,12 @@ async fn drive(
             with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink)),
         )
         .await;
-    let mut session = started.map_err(Stop::from_error)?;
+    let mut session = match started.map_err(Stop::from_error)? {
+        Started::Single(session) => *session,
+        Started::Season(season) => {
+            return drive_season(app, args, ctx, *season, input, out, err).await;
+        }
+    };
     ctx.note_session(&session, err);
     if args.no_llm
         && let Some(clause) = &session.ignored_clause
@@ -326,6 +340,149 @@ async fn drive(
     }
     prompt_loop(app, &mut session, input, ctx, out, err).await?;
     finish(&session, out)
+}
+
+/// A season: show the plans, take a pick (never `--yes`: a season is not fetched at once),
+/// download that plan and report each episode.
+async fn drive_season(
+    app: &Usenaut,
+    args: &Args,
+    ctx: &Ctx,
+    season: SeasonSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    if let Some(reason) = &season.history_warning {
+        ctx.note_history(reason, err);
+    }
+    if args.no_llm
+        && let Some(clause) = &season.ignored_clause
+    {
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
+    for banner in &season.banners {
+        let _ = writeln!(out, "{}", printable(banner));
+    }
+    if season.plans.is_empty() {
+        let why = season.failure.as_deref().unwrap_or("no results");
+        return Err(Stop::failed(why));
+    }
+    write_plans(&season, out);
+    if args.yes && args.pick.is_none() {
+        let _ = writeln!(
+            err,
+            "usenaut: --yes ignored: a season is never fetched without a pick"
+        );
+    }
+
+    let shown = season.plans.len();
+    let (index, by) = match args.pick {
+        Some(n) if (1..=shown).contains(&n) => (n - 1, PickedBy::PickFlag),
+        Some(_) => {
+            return Err(Stop::usage(format!(
+                "usenaut: --pick must be between 1 and {shown}"
+            )));
+        }
+        None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
+        None => match season_prompt(&season, input, out, err)? {
+            Some(chosen) => chosen,
+            None => {
+                let _ = writeln!(out, "skipped");
+                return Ok(());
+            }
+        },
+    };
+    let report = with_progress(out, ctx.live, |sink| {
+        season.pick(index, by, args.redownload, app, sink, &ctx.cancel)
+    })
+    .await
+    .map_err(Stop::from_error)?;
+    if let Some(reason) = &report.history_warning {
+        ctx.note_history(reason, err);
+    }
+    for line in report.lines() {
+        let _ = writeln!(out, "{}", printable(&line));
+    }
+    season_exit(&report)
+}
+
+/// How a season's report ends the command: Ctrl-C exits as a process killed by SIGINT does,
+/// any failed episode exits 1, and anything else is a success.
+fn season_exit(report: &SeasonReport) -> Result<(), Stop> {
+    if report.interrupted {
+        return Err(Stop {
+            code: INTERRUPTED,
+            line: "interrupted — run the same command again to resume".to_owned(),
+        });
+    }
+    match report.failed() {
+        0 => Ok(()),
+        n => Err(Stop::failed(format!(
+            "{n} episode{} failed",
+            if n == 1 { "" } else { "s" }
+        ))),
+    }
+}
+
+/// The plans, numbered, as the rows of a shortlist are.
+fn write_plans(season: &SeasonSession, out: &mut dyn Write) {
+    for (i, plan) in season.plans.iter().enumerate() {
+        let notes = plan_notes(plan.already_have.len(), plan.missing.len());
+        let _ = writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary));
+    }
+}
+
+/// What a plan line says besides its summary: `  [3 already have, 1 missing]`, or nothing.
+fn plan_notes(already_have: usize, missing: usize) -> String {
+    let mut notes = Vec::new();
+    if already_have > 0 {
+        notes.push(format!("{already_have} already have"));
+    }
+    if missing > 0 {
+        notes.push(format!("{missing} missing"));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", notes.join(", "))
+    }
+}
+
+/// Ask until the user picks a plan or skips (or the input ends, which skips). `x N` explains
+/// plan N.
+fn season_prompt(
+    season: &SeasonSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Option<(usize, PickedBy)>, Stop> {
+    let shown = season.plans.len();
+    let valid = |n: usize| (1..=shown).contains(&n);
+    loop {
+        let _ = write!(out, "Pick 1-{shown}, x N to explain, s to skip: ");
+        let _ = out.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+        let answer = line.trim();
+        if read == 0 || answer == "s" {
+            return Ok(None);
+        }
+        if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
+            && valid(n)
+        {
+            for line in season.explain(n - 1) {
+                let _ = writeln!(out, "  {}", printable(&line));
+            }
+        } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
+            return Ok(Some((n - 1, PickedBy::Typed)));
+        } else {
+            let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
+        }
+    }
 }
 
 /// `already downloaded on <date>: <path> (<release>)`, for the earlier download.
@@ -624,6 +781,7 @@ fn human(bytes: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use usenaut_core::get::EpisodeOutcome;
 
     fn event(done: u64, total: u64) -> ProgressEvent {
         ProgressEvent {
@@ -769,6 +927,60 @@ mod tests {
         assert!(resumed(&event(1, 400)) && resumed(&event(399, 400)));
         assert!(!resumed(&event(0, 400)) && !resumed(&event(400, 400)));
         Ok(())
+    }
+
+    fn report(episodes: Vec<(u32, EpisodeOutcome)>, interrupted: bool) -> SeasonReport {
+        SeasonReport {
+            episodes,
+            interrupted,
+            history_warning: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_line_notes_what_history_has_and_what_is_missing() {
+        assert_eq!(plan_notes(0, 0), "");
+        assert_eq!(plan_notes(3, 0), "  [3 already have]");
+        assert_eq!(plan_notes(0, 2), "  [2 missing]");
+        assert_eq!(plan_notes(3, 2), "  [3 already have, 2 missing]");
+    }
+
+    #[test]
+    fn a_season_exits_130_when_interrupted_1_when_an_episode_failed_and_0_otherwise() {
+        let saved = EpisodeOutcome::Saved(PathBuf::from("a"));
+        let failed = EpisodeOutcome::Failed("no".to_owned());
+        let ok = report(
+            vec![(1, saved.clone()), (2, EpisodeOutcome::AlreadyHave)],
+            false,
+        );
+        assert!(season_exit(&ok).is_ok());
+
+        let stop = season_exit(&report(
+            vec![(1, saved.clone()), (2, failed.clone())],
+            false,
+        ))
+        .err()
+        .map(|s| (s.code, s.line));
+        assert_eq!(stop, Some((1, "usenaut: 1 episode failed".to_owned())));
+        let stop = season_exit(&report(vec![(1, failed.clone()), (2, failed)], false))
+            .err()
+            .map(|s| (s.code, s.line));
+        assert_eq!(stop, Some((1, "usenaut: 2 episodes failed".to_owned())));
+
+        // Ctrl-C wins over a failure, and says how to go on.
+        let stop = season_exit(&report(
+            vec![(1, saved), (2, EpisodeOutcome::NotStarted)],
+            true,
+        ))
+        .err()
+        .map(|s| (s.code, s.line));
+        assert_eq!(
+            stop,
+            Some((
+                130,
+                "interrupted — run the same command again to resume".to_owned()
+            ))
+        );
     }
 
     #[test]

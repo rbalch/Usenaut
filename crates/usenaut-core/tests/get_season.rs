@@ -1,0 +1,1598 @@
+//! Acceptance tests for G-11, whole seasons from one release: `start_get` for a season, the
+//! plans, the pick and the report, over fakes only. Nothing here touches the network, TVmaze,
+//! Easynews or the clock.
+
+mod support;
+
+use std::collections::{BTreeMap, HashSet};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use support::{FakeClock, FakeMetadata, FakeSearch, FakeTransport, FixedCalendar, fixture_page};
+use usenaut_core::config::Config;
+use usenaut_core::download::{
+    CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport,
+};
+use usenaut_core::easynews::{Row, SearchBackend, SearchPage, SearchQuery};
+use usenaut_core::error::Error as CoreError;
+use usenaut_core::get::{
+    Authorisation, Deps, EpisodeOutcome, SeasonReport, SeasonSession, Started, Usenaut,
+    plan_season, sister_key,
+};
+use usenaut_core::history::{DownloadRecord, History, MediaKind, PickedBy};
+use usenaut_core::metadata::{Calendar, Date, Episode, METADATA_UNAVAILABLE_BANNER, ShowMatch};
+use usenaut_core::prefs::{TvPrefs, VideoPrefs};
+use usenaut_core::rank::{Candidate, Scored};
+use usenaut_core::release::title_matches;
+use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const TODAY: Date = Date {
+    year: 2026,
+    month: 12,
+    day: 9,
+};
+const PAST: Date = Date {
+    year: 1998,
+    month: 3,
+    day: 1,
+};
+const FUTURE: Date = Date {
+    year: 2999,
+    month: 1,
+    day: 15,
+};
+
+fn noop() -> ProgressSink {
+    Arc::new(|_| {})
+}
+
+// --- rigs -------------------------------------------------------------------------------------
+
+struct Rig {
+    app: Usenaut,
+    search: Arc<FakeSearch>,
+    tmp: tempfile::TempDir,
+}
+
+impl Rig {
+    fn tv(&self) -> PathBuf {
+        self.tmp.path().join("tv")
+    }
+
+    fn data(&self) -> PathBuf {
+        self.tmp.path().join("data")
+    }
+
+    /// A second handle on the history the app writes.
+    fn history(&self) -> Result<History, Box<dyn Error>> {
+        Ok(History::open_in(&self.data())?)
+    }
+
+    fn b5(&self, n: u32, ext: &str) -> PathBuf {
+        self.tv()
+            .join("Babylon 5 (1993)")
+            .join("Season 05")
+            .join(format!("Babylon 5 (1993) - s05e{n:02}.{ext}"))
+    }
+}
+
+fn rig(
+    metadata: impl Into<Arc<FakeMetadata>>,
+    search: FakeSearch,
+    transport: Arc<dyn Transport>,
+    extra: &str,
+) -> Result<Rig, Box<dyn Error>> {
+    let search = Arc::new(search);
+    rig_over(metadata, search.clone(), search, transport, extra)
+}
+
+/// As `rig`, with Easynews searched through `backend`, which may wrap `search`.
+fn rig_over(
+    metadata: impl Into<Arc<FakeMetadata>>,
+    search: Arc<FakeSearch>,
+    backend: Arc<dyn SearchBackend>,
+    transport: Arc<dyn Transport>,
+    extra: &str,
+) -> Result<Rig, Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::from_toml_str(&format!(
+        "[downloads]\ntv = \"{}/tv\"\n{extra}",
+        tmp.path().display()
+    ))?;
+    let secrets = Secrets {
+        easynews: EasynewsCredentials {
+            username: "tester".to_owned(),
+            password: Secret::new("pw-SENTINEL"),
+        },
+        tmdb_api_key: None,
+    };
+    std::fs::create_dir_all(tmp.path().join("data"))?;
+    let history = History::open_in(&tmp.path().join("data"))?;
+    let app = Usenaut::new(
+        config,
+        secrets,
+        VideoPrefs::defaults()?,
+        Deps {
+            search: backend,
+            transport,
+            clock: Arc::new(FakeClock::new(1)),
+            home: tmp.path().join("home"),
+            llm: None,
+            metadata: metadata.into(),
+        },
+    )
+    .with_history(history);
+    Ok(Rig { app, search, tmp })
+}
+
+fn ep(season: u32, number: u32, airdate: Option<Date>) -> Episode {
+    let today = FixedCalendar(TODAY).today();
+    Episode {
+        season,
+        number,
+        name: format!("Episode {number}"),
+        airdate,
+        runtime_mins: Some(45),
+        aired: airdate.is_some_and(|d| d <= today),
+    }
+}
+
+fn show(id: u32, name: &str, year: u16) -> ShowMatch {
+    ShowMatch {
+        tvmaze_id: id,
+        name: name.to_owned(),
+        premiered_year: Some(year),
+        status: "Ended".to_owned(),
+    }
+}
+
+/// Babylon 5: season 5 with its 22 aired episodes, and the first episode of season 1.
+fn babylon5() -> FakeMetadata {
+    let mut episodes: Vec<Episode> = (1..=22).map(|n| ep(5, n, Some(PAST))).collect();
+    episodes.push(ep(1, 1, Some(PAST)));
+    FakeMetadata::with_show(show(475, "Babylon 5", 1993), episodes)
+}
+
+fn the_bear() -> FakeMetadata {
+    let episodes: Vec<Episode> = (1..=10).map(|n| ep(2, n, Some(PAST))).collect();
+    FakeMetadata::with_show(show(54198, "The Bear", 2022), episodes)
+}
+
+/// A made-up show with `n` aired episodes in season 1.
+fn test_show(n: u32) -> FakeMetadata {
+    let episodes: Vec<Episode> = (1..=n).map(|i| ep(1, i, Some(PAST))).collect();
+    FakeMetadata::with_show(show(9, "Test Show", 2020), episodes)
+}
+
+fn synthetic(name: &str) -> Result<SearchPage, Box<dyn Error>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/season")
+        .join(name);
+    Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)
+}
+
+fn b5_rig(extra: &str) -> Result<(Rig, Arc<FakeTransport>), Box<dyn Error>> {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = FakeSearch::by_query(vec![(
+        "babylon 5 s05",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]);
+    let r = rig(babylon5(), search, transport.clone(), extra)?;
+    Ok((r, transport))
+}
+
+fn gap_rig(transport: Arc<dyn Transport>, extra: &str) -> Result<Rig, Box<dyn Error>> {
+    let search = FakeSearch::by_query(vec![("test show s01", synthetic("gap-season.json")?)]);
+    rig(test_show(4), search, transport, extra)
+}
+
+/// As `gap_rig`, with the season page on every call and a fresh signature on the second.
+fn gap_rig_twice(transport: Arc<dyn Transport>) -> Result<Rig, Box<dyn Error>> {
+    let page = synthetic("gap-season.json")?;
+    let search = FakeSearch::with_page(page.clone()).then_returning(page);
+    rig(test_show(4), search, transport, "")
+}
+
+async fn season_of(
+    r: &Rig,
+    text: &str,
+    auth: Authorisation,
+) -> Result<SeasonSession, Box<dyn Error>> {
+    Ok(r.app.start_get(text, auth, noop()).await?.into_season()?)
+}
+
+async fn pick(
+    s: SeasonSession,
+    r: &Rig,
+    i: usize,
+    redownload: bool,
+) -> Result<SeasonReport, Box<dyn Error>> {
+    Ok(s.pick(
+        i,
+        PickedBy::Typed,
+        redownload,
+        &r.app,
+        noop(),
+        &CancelHandle::new(),
+    )
+    .await?)
+}
+
+fn outcome(report: &SeasonReport, n: u32) -> Result<&EpisodeOutcome, Box<dyn Error>> {
+    report
+        .episodes
+        .iter()
+        .find(|(e, _)| *e == n)
+        .map(|(_, o)| o)
+        .ok_or_else(|| format!("no outcome for episode {n}").into())
+}
+
+fn last_line(report: &SeasonReport) -> String {
+    report.lines().last().cloned().unwrap_or_default()
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+// --- Babylon 5 S05 ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn babylon_5_s05_plans_the_mmi_release_for_all_22_episodes_with_one_search() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let plan = s.plans.first().ok_or("no plan")?;
+    assert_eq!(plan.summary, "22/22 from mmi DVD h264");
+    let numbers: Vec<u32> = plan.episodes.iter().map(|e| e.episode).collect();
+    assert_eq!(numbers, (1..=22).collect::<Vec<_>>(), "E04 is there once");
+    assert!(plan.episodes.iter().all(|e| e.from_primary));
+    assert!(plan.missing.is_empty() && plan.already_have.is_empty());
+    for e in &plan.episodes {
+        assert!(
+            e.candidate.row.name.contains("MMI"),
+            "{}",
+            e.candidate.row.name
+        );
+    }
+    // The set was posted by two uploaders, with `H264` on some rows and `AVC1` on others:
+    // still one release.
+    let posters: HashSet<&str> = plan
+        .episodes
+        .iter()
+        .map(|e| e.candidate.row.poster.as_str())
+        .collect();
+    let codecs: HashSet<&str> = plan
+        .episodes
+        .iter()
+        .filter_map(|e| e.candidate.row.vcodec.as_deref())
+        .collect();
+    assert_eq!(posters.len(), 2, "{posters:?}");
+    assert_eq!(codecs, HashSet::from(["H264", "AVC1"]));
+    // The German `S05Exx - <title>` rows are in no plan at all.
+    for plan in &s.plans {
+        for e in &plan.episodes {
+            assert!(
+                title_matches(&e.candidate.row.name, "Babylon 5", None),
+                "{}",
+                e.candidate.row.name
+            );
+            assert!(!e.candidate.row.poster.contains("Harpyie"));
+        }
+    }
+    // The season page answered everything: one search, no per-episode query.
+    assert_eq!(s.searches, 1);
+    assert_eq!(r.search.calls(), 1);
+    assert_eq!(r.search.queries().len(), 1);
+    assert_eq!(r.search.queries()[0].to_lowercase(), "babylon 5 s05");
+    assert_eq!(transport.fetches(), 0, "planning downloads nothing");
+    assert!(s.plans.len() >= 2, "other releases are offered too");
+    Ok(())
+}
+
+#[tokio::test]
+async fn s05e01_lands_at_the_plex_path_and_every_saved_episode_is_in_history() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let report = pick(s, &r, 0, false).await?;
+    assert!(!report.interrupted);
+    assert_eq!(transport.fetches(), 22);
+    assert_eq!(
+        outcome(&report, 1)?,
+        &EpisodeOutcome::Saved(r.b5(1, "mkv")),
+        "{report}"
+    );
+    assert!(r.b5(1, "mkv").is_file());
+    assert_eq!(
+        last_line(&report),
+        "22 saved, 0 diverged, 0 missing, 0 failed"
+    );
+    assert_eq!(files_under(&r.tv()).len(), 22);
+    let seen = transport.seen();
+    assert_eq!(seen.len(), 22);
+    for one in &seen {
+        assert_eq!(one.username, "tester");
+        assert!(one.expected_size > 0);
+        assert_eq!(one.dest_dir, r.b5(1, "mkv").parent().ok_or("no parent")?);
+        assert!(
+            one.file_name.starts_with("Babylon 5 (1993) - s05e"),
+            "{}",
+            one.file_name
+        );
+    }
+    let history = r.history()?;
+    for n in 1..=22 {
+        let previous = history
+            .previous_download(MediaKind::Tv, "babylon 5", Some(1993), Some(5), Some(n))?
+            .ok_or_else(|| format!("episode {n} is not in history"))?;
+        assert_eq!(previous.path, r.b5(n, "mkv"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_lists_each_episode_and_where_it_comes_from() -> TestResult {
+    let (r, _) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let lines = s.explain(0);
+    assert_eq!(lines.len(), 22);
+    assert!(lines[0].starts_with("E01"), "{}", lines[0]);
+    assert!(lines[0].contains("mmi"), "{}", lines[0]);
+    assert!(lines[21].starts_with("E22"), "{}", lines[21]);
+    assert!(s.explain(99).is_empty(), "no such plan");
+    Ok(())
+}
+
+// --- The Bear S02 -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_bear_s02_is_covered_from_one_key_by_the_season_page_alone() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    // Every query would get the season page: the test counts the queries instead.
+    let search = FakeSearch::with_page(fixture_page("season-the-bear-s02-p1.json")?);
+    let r = rig(the_bear(), search, transport, "")?;
+    let s = season_of(&r, "the bear s02", Authorisation::Asked).await?;
+    let plan = s.plans.first().ok_or("no plan")?;
+    assert!(plan.summary.starts_with("10/10 from "), "{}", plan.summary);
+    assert_eq!(plan.episodes.len(), 10);
+    assert!(plan.episodes.iter().all(|e| e.from_primary));
+    let keys: HashSet<_> = plan
+        .episodes
+        .iter()
+        .map(|e| sister_key(&e.candidate))
+        .collect();
+    assert_eq!(keys.len(), 1, "one release key");
+    assert_eq!(s.searches, 1);
+    assert_eq!(r.search.calls(), 1);
+    // No off-title show anywhere: not Masha and the Bear, not The Island with Bear Grylls.
+    for plan in &s.plans {
+        for e in &plan.episodes {
+            assert!(
+                title_matches(&e.candidate.row.name, "The Bear", None),
+                "{}",
+                e.candidate.row.name
+            );
+        }
+    }
+    Ok(())
+}
+
+// --- hybrid search, gaps, failures ------------------------------------------------------------
+
+#[tokio::test]
+async fn the_hybrid_search_asks_per_episode_only_for_what_the_season_page_missed() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = FakeSearch::by_query(vec![
+        ("test show s01", synthetic("hybrid-season.json")?),
+        ("test show s01e04", synthetic("hybrid-e04.json")?),
+        ("test show s01e05", synthetic("hybrid-e05.json")?),
+    ]);
+    let r = rig(test_show(6), search, transport.clone(), "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let queries: Vec<String> = r
+        .search
+        .queries()
+        .iter()
+        .map(|q| q.to_lowercase())
+        .collect();
+    assert_eq!(
+        queries,
+        [
+            "test show s01",
+            "test show s01e04",
+            "test show s01e05",
+            "test show s01e06"
+        ]
+    );
+    assert_eq!(s.searches, 4);
+    let plan = s.plans.first().ok_or("no plan")?;
+    let numbers: Vec<u32> = plan.episodes.iter().map(|e| e.episode).collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5]);
+    let primary: Vec<bool> = plan.episodes.iter().map(|e| e.from_primary).collect();
+    assert_eq!(primary, [true, true, true, true, false]);
+    assert_eq!(plan.missing, [6]);
+    assert!(plan.summary.starts_with("4/6 from grp"), "{}", plan.summary);
+    assert!(plan.summary.ends_with("+ 1 filled"), "{}", plan.summary);
+
+    let report = pick(s, &r, 0, false).await?;
+    assert_eq!(transport.fetches(), 5);
+    assert_eq!(*outcome(&report, 6)?, EpisodeOutcome::Missing);
+    assert!(matches!(outcome(&report, 4)?, EpisodeOutcome::Saved(_)));
+    assert!(
+        matches!(outcome(&report, 5)?, EpisodeOutcome::Diverged { group, .. } if group == "other")
+    );
+    assert_eq!(
+        last_line(&report),
+        "4 saved, 1 diverged, 1 missing, 0 failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_in_the_release_is_filled_from_the_ranking_and_named_as_diverged() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = gap_rig(transport.clone(), "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert_eq!(s.searches, 1, "the season page covered every episode");
+    let plan = s.plans.first().ok_or("no plan")?;
+    assert!(plan.summary.starts_with("3/4 from grp"), "{}", plan.summary);
+    assert!(plan.summary.ends_with("+ 1 filled"), "{}", plan.summary);
+    let third = plan.episodes.get(2).ok_or("no third episode")?;
+    assert_eq!(third.episode, 3);
+    assert!(!third.from_primary);
+    assert!(third.candidate.row.name.ends_with("OTHER"));
+    assert!(s.explain(0)[2].contains("filled"), "{:?}", s.explain(0));
+
+    let report = pick(s, &r, 0, false).await?;
+    assert!(
+        matches!(outcome(&report, 3)?, EpisodeOutcome::Diverged { group, .. } if group == "other")
+    );
+    assert!(
+        report
+            .lines()
+            .iter()
+            .any(|l| l.contains("E03") && l.contains("diverged (from other)")),
+        "{report}"
+    );
+    assert_eq!(
+        last_line(&report),
+        "3 saved, 1 diverged, 0 missing, 0 failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_failed_episode_does_not_stop_the_others() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(vec![CoreError::EasynewsHttp {
+        status: 500,
+    }]));
+    let r = gap_rig(transport.clone(), "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let report = pick(s, &r, 0, false).await?;
+    assert_eq!(transport.fetches(), 4, "every episode was tried");
+    // Which one failed depends on arrival order: count, do not name.
+    let failed = report
+        .episodes
+        .iter()
+        .filter(|(_, o)| matches!(o, EpisodeOutcome::Failed(_)))
+        .count();
+    let saved = report
+        .episodes
+        .iter()
+        .filter(|(_, o)| {
+            matches!(
+                o,
+                EpisodeOutcome::Saved(_) | EpisodeOutcome::Diverged { .. }
+            )
+        })
+        .count();
+    assert_eq!((failed, saved), (1, 3), "{report}");
+    assert!(last_line(&report).ends_with(", 1 failed"), "{report}");
+    let text = report.to_string();
+    assert!(text.contains("failed: "), "{text}");
+    assert!(
+        !text.contains("SIGSENTINEL") && !text.contains("pw-SENTINEL"),
+        "{text}"
+    );
+    assert_eq!(files_under(&r.tv()).len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_signature_is_retried_from_a_fresh_season_search() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(vec![CoreError::AuthOrStaleSig]));
+    let r = gap_rig_twice(transport.clone())?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let report = pick(s, &r, 0, false).await?;
+    assert_eq!(
+        last_line(&report),
+        "3 saved, 1 diverged, 0 missing, 0 failed"
+    );
+    assert_eq!(
+        r.search.queries().len(),
+        2,
+        "the season query ran again once"
+    );
+    assert!(
+        transport
+            .seen()
+            .iter()
+            .any(|s| s.url.contains("SIGSENTINEL-2")),
+        "the retry used the fresh signature"
+    );
+    Ok(())
+}
+
+/// Counts how many fetches run at once.
+struct Gate {
+    inner: FakeTransport,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait]
+impl Transport for Gate {
+    async fn fetch(
+        &self,
+        req: FetchRequest,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile, CoreError> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let done = self.inner.fetch(req, progress).await;
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        done
+    }
+}
+
+#[tokio::test]
+async fn episodes_are_fetched_two_at_a_time_by_default_and_as_configured() -> TestResult {
+    for (extra, most) in [
+        ("", 2),
+        ("[downloads]\nconcurrent_files = 3\n", 3),
+        ("[downloads]\nconcurrent_files = 1\n", 1),
+    ] {
+        let gate = Arc::new(Gate {
+            inner: FakeTransport::failing(Vec::new()),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        // `extra` repeats the `[downloads]` table the rig opens: merge them by hand.
+        let extra = extra.replace("[downloads]\n", "");
+        let r = gap_rig(gate.clone(), &extra)?;
+        let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+        let report = pick(s, &r, 0, false).await?;
+        assert_eq!(
+            last_line(&report),
+            "3 saved, 1 diverged, 0 missing, 0 failed"
+        );
+        assert_eq!(gate.most.load(Ordering::SeqCst), most, "{extra:?}");
+    }
+    Ok(())
+}
+
+// --- never at once ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_season_is_never_fetched_at_once_whoever_pre_authorised_it() -> TestResult {
+    let (r, transport) = b5_rig("[behaviour]\non_clear_winner = \"auto\"\n")?;
+    let started = r
+        .app
+        .start_get("babylon 5 s05", Authorisation::PreAuthorised, noop())
+        .await?;
+    let Started::Season(s) = started else {
+        return Err("expected a season".into());
+    };
+    assert!(!s.plans.is_empty());
+    assert_eq!(transport.fetches(), 0);
+    assert!(files_under(&r.tv()).is_empty());
+    Ok(())
+}
+
+// --- history ----------------------------------------------------------------------------------
+
+fn seed_b5(r: &Rig, episodes: &[u32]) -> TestResult {
+    let history = r.history()?;
+    for &n in episodes {
+        history.record_download(&DownloadRecord {
+            at: "2026-12-09 20:00".to_owned(),
+            choice: None,
+            kind: MediaKind::Tv,
+            title: "Babylon 5".to_owned(),
+            year: Some(1993),
+            season: Some(5),
+            episode: Some(n),
+            path: r.b5(n, "mkv"),
+            size: 4,
+            release: "earlier.mkv".to_owned(),
+            group: None,
+            score: 1,
+            breakdown: Vec::new(),
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn episodes_already_in_history_are_skipped_and_reported() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    seed_b5(&r, &[1, 2, 3])?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    assert_eq!(s.plans[0].already_have, [1, 2, 3]);
+    let report = pick(s, &r, 0, false).await?;
+    assert_eq!(transport.fetches(), 19);
+    for n in 1..=3 {
+        assert_eq!(
+            *outcome(&report, n)?,
+            EpisodeOutcome::AlreadyHave,
+            "E{n:02}"
+        );
+    }
+    assert_eq!(
+        last_line(&report),
+        "19 saved, 0 diverged, 0 missing, 0 failed, 3 already had"
+    );
+    let history = r.history()?;
+    for n in 4..=22 {
+        let previous = history
+            .previous_download(MediaKind::Tv, "babylon 5", Some(1993), Some(5), Some(n))?
+            .ok_or_else(|| format!("episode {n} is not in history"))?;
+        assert_eq!(previous.path, r.b5(n, "mkv"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn redownload_fetches_the_episodes_history_already_has() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    seed_b5(&r, &[1, 2, 3])?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let report = pick(s, &r, 0, true).await?;
+    assert_eq!(transport.fetches(), 22);
+    assert_eq!(
+        last_line(&report),
+        "22 saved, 0 diverged, 0 missing, 0 failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_choice_is_recorded_per_season_pick_with_the_plans_as_the_shortlist() -> TestResult {
+    let (r, _) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let shown: Vec<String> = s.plans.iter().map(|p| p.summary.clone()).collect();
+    assert!(shown.len() >= 2);
+    let report = pick(s, &r, 1, false).await?;
+    assert!(!report.interrupted);
+    let choices = r.history()?.recent_overrides(10)?;
+    assert_eq!(choices.len(), 1, "one choice, however many episodes");
+    let c = &choices[0];
+    assert_eq!(c.picked_rank, 1);
+    assert!(c.overrode);
+    assert_eq!(
+        c.shown.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+        shown
+    );
+    assert_eq!(c.request, "babylon 5 s05");
+    // Each plan is shown with the mean score of its release: they differ, and the margin is
+    // the first's over the second's.
+    assert!(c.shown[0].score > 1, "{:?}", c.shown);
+    assert_ne!(c.shown[0].score, c.shown[1].score, "{:?}", c.shown);
+    assert_eq!(c.margin, Some(c.shown[0].score - c.shown[1].score));
+    assert_eq!(c.top, c.shown[0]);
+    Ok(())
+}
+
+// --- Ctrl-C -----------------------------------------------------------------------------------
+
+/// The first fetch finishes and then cancels; every later one waits for the cancel, leaves a
+/// `.part.state` as an interrupted fetch does, and is interrupted.
+struct Interrupting {
+    cancel: CancelHandle,
+    calls: AtomicUsize,
+    started_after_cancel: AtomicUsize,
+}
+
+#[async_trait]
+impl Transport for Interrupting {
+    async fn fetch(&self, req: FetchRequest, _p: ProgressSink) -> Result<FetchedFile, CoreError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.cancel.is_cancelled() {
+            self.started_after_cancel.fetch_add(1, Ordering::SeqCst);
+        }
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| CoreError::Io { path, source }
+        };
+        std::fs::create_dir_all(&req.dest_dir).map_err(io(&req.dest_dir))?;
+        if n == 1 {
+            // Let the other worker start its fetch before this one finishes.
+            tokio::task::yield_now().await;
+            let path = req.dest_dir.join(&req.file_name);
+            std::fs::write(&path, b"fake").map_err(io(&path))?;
+            self.cancel.cancel();
+            return Ok(FetchedFile { path, bytes: 4 });
+        }
+        self.cancel.cancelled().await;
+        let state = req.dest_dir.join(format!("{}.part.state", req.file_name));
+        std::fs::write(&state, b"{}").map_err(io(&state))?;
+        Err(CoreError::Interrupted {
+            bytes_done: 1,
+            total: 2,
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_stops_new_episodes_and_keeps_what_finished() -> TestResult {
+    let cancel = CancelHandle::new();
+    let transport = Arc::new(Interrupting {
+        cancel: cancel.clone(),
+        calls: AtomicUsize::new(0),
+        started_after_cancel: AtomicUsize::new(0),
+    });
+    let (r, _) = {
+        let search = FakeSearch::by_query(vec![(
+            "babylon 5 s05",
+            fixture_page("season-babylon5-s05-p1.json")?,
+        )]);
+        (rig(babylon5(), search, transport.clone(), "")?, ())
+    };
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let report = s
+        .pick(0, PickedBy::Typed, false, &r.app, noop(), &cancel)
+        .await?;
+    assert!(report.interrupted);
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        2,
+        "one finished, one in flight"
+    );
+    assert_eq!(transport.started_after_cancel.load(Ordering::SeqCst), 0);
+    assert_eq!(*outcome(&report, 1)?, EpisodeOutcome::Saved(r.b5(1, "mkv")));
+    assert!(
+        matches!(outcome(&report, 2)?, EpisodeOutcome::Failed(why) if why.contains("interrupted")),
+        "{report}"
+    );
+    for n in 3..=22 {
+        assert_eq!(*outcome(&report, n)?, EpisodeOutcome::NotStarted, "E{n:02}");
+    }
+    assert!(r.b5(1, "mkv").is_file());
+    assert!(
+        files_under(&r.tv())
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".part.state")),
+        "the episode in flight keeps its resume state"
+    );
+    let history = r.history()?;
+    let recorded =
+        |n| history.previous_download(MediaKind::Tv, "babylon 5", Some(1993), Some(5), Some(n));
+    assert!(recorded(1)?.is_some());
+    assert!(recorded(2)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_cancel_handle_stays_armed_until_the_last_fetch_is_done() {
+    let handle = CancelHandle::new();
+    assert!(!handle.is_armed());
+    let first = handle.armed();
+    let second = handle.armed();
+    drop(first);
+    assert!(
+        handle.is_armed(),
+        "one fetch finishing does not disarm the other"
+    );
+    drop(second);
+    assert!(!handle.is_armed());
+}
+
+// --- metadata ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn without_metadata_the_season_page_decides_which_episodes_exist() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = FakeSearch::by_query(vec![(
+        "babylon 5 s05",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]);
+    let r = rig(FakeMetadata::failing(), search, transport, "")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    assert!(s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER));
+    assert_eq!(s.plans[0].summary, "22/22 from mmi DVD h264");
+    assert_eq!(s.searches, 1);
+    let report = pick(s, &r, 0, false).await?;
+    assert_eq!(
+        outcome(&report, 1)?,
+        &EpisodeOutcome::Saved(
+            r.tv()
+                .join("Babylon 5")
+                .join("Season 05")
+                .join("Babylon 5 - s05e01.mkv")
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_season_the_show_does_not_have_or_has_not_aired_searches_nothing() -> TestResult {
+    let (r, _) = b5_rig("")?;
+    let err = r
+        .app
+        .start_get("babylon 5 s09", Authorisation::Asked, noop())
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    assert!(
+        matches!(err, CoreError::NoSuchSeason { season: 9, .. }),
+        "{err}"
+    );
+    assert_eq!(r.search.calls(), 0);
+
+    let unaired = FakeMetadata::with_show(
+        show(9, "Test Show", 2020),
+        vec![ep(1, 1, Some(FUTURE)), ep(1, 2, Some(FUTURE))],
+    );
+    let search = FakeSearch::by_query(vec![("test show s01", synthetic("gap-season.json")?)]);
+    let r = rig(
+        unaired,
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "",
+    )?;
+    let err = r
+        .app
+        .start_get("test show s01", Authorisation::Asked, noop())
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    assert!(matches!(err, CoreError::NotAiredYet { .. }), "{err}");
+    assert_eq!(r.search.calls(), 0);
+    Ok(())
+}
+
+// --- the sister key ---------------------------------------------------------------------------
+
+fn candidate(
+    name: &str,
+    poster: &str,
+    vcodec: &str,
+    xres: u32,
+    bits_per_sec: u64,
+) -> Result<Candidate, serde_json::Error> {
+    let runtime = 1000_u64;
+    let row: Row = serde_json::from_value(serde_json::json!({
+        "hash": format!("{name}-{poster}"), "fn": name, "extension": ".mkv",
+        "rawSize": bits_per_sec * runtime / 8, "runtime": runtime, "sig": "s",
+        "poster": poster, "vcodec": vcodec, "xres": xres,
+    }))?;
+    Ok(Candidate::from_row(&row))
+}
+
+#[test]
+fn with_a_group_the_key_ignores_the_uploader_and_the_codec_spelling() -> Result<(), Box<dyn Error>>
+{
+    let name = "Show.S01E01.NTSC.DVD.DD5.1.x264-MMI";
+    let a = candidate(name, "alice <a@x.y>", "H264", 708, 800_000)?;
+    let b = candidate(name, "bob <b@x.y>", "AVC1", 708, 800_000)?;
+    let c = candidate(
+        "Show.S01E02.NTSC.DVD.DD5.1.x264-MMI",
+        "carol",
+        "H264",
+        708,
+        2_000_000,
+    )?;
+    assert_eq!(sister_key(&a), sister_key(&b));
+    assert_eq!(
+        sister_key(&a),
+        sister_key(&c),
+        "the bitrate is not part of a group's key"
+    );
+    let other_group = candidate(
+        "Show.S01E01.NTSC.DVD.DD5.1.x264-OTHER",
+        "alice",
+        "H264",
+        708,
+        800_000,
+    )?;
+    let other_res = candidate(
+        "Show.S01E01.720p.NTSC.DVD.DD5.1.x264-MMI",
+        "alice",
+        "H264",
+        708,
+        800_000,
+    )?;
+    let other_codec = candidate(
+        "Show.S01E01.NTSC.DVD.DD5.1.x265-MMI",
+        "alice",
+        "HEVC",
+        708,
+        800_000,
+    )?;
+    let other_source = candidate(
+        "Show.S01E01.NTSC.BluRay.DD5.1.x264-MMI",
+        "alice",
+        "H264",
+        708,
+        800_000,
+    )?;
+    for different in [&other_group, &other_res, &other_codec, &other_source] {
+        assert_ne!(
+            sister_key(&a),
+            sister_key(different),
+            "{}",
+            different.row.name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edition_that_changes_the_encode_is_part_of_the_key() -> Result<(), Box<dyn Error>> {
+    let plain = candidate(
+        "Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "a",
+        "H264",
+        1920,
+        5_000_000,
+    )?;
+    let remastered = candidate(
+        "Show.S01E01.REMASTERED.1080p.WEB-DL.x264-GRP",
+        "a",
+        "H264",
+        1920,
+        5_000_000,
+    )?;
+    let twin = candidate(
+        "Show.S01E02.1080p.WEB-DL.x264-GRP",
+        "b",
+        "AVC1",
+        1920,
+        5_000_000,
+    )?;
+    assert_eq!(sister_key(&plain), sister_key(&twin));
+    assert_ne!(sister_key(&plain), sister_key(&remastered));
+    Ok(())
+}
+
+#[test]
+fn without_a_group_the_key_is_uploader_width_codec_and_a_bitrate_band() -> Result<(), Box<dyn Error>>
+{
+    // 1.04 Mb/s is a band's centre: 1.1 Mb/s is inside it, 1.6 Mb/s is not.
+    let a = candidate("Show 1x01", "alice <a@x.y>", "H264", 1920, 1_040_000)?;
+    let near = candidate("Show 1x02", "alice <a@x.y>", "AVC1", 1920, 1_100_000)?;
+    let far = candidate("Show 1x03", "alice <a@x.y>", "H264", 1920, 1_600_000)?;
+    let other_uploader = candidate("Show 1x04", "bob <b@x.y>", "H264", 1920, 1_040_000)?;
+    let other_width = candidate("Show 1x05", "alice <a@x.y>", "H264", 1280, 1_040_000)?;
+    let other_codec = candidate("Show 1x06", "alice <a@x.y>", "HEVC", 1920, 1_040_000)?;
+    assert_eq!(sister_key(&a), sister_key(&near));
+    for different in [&far, &other_uploader, &other_width, &other_codec] {
+        assert_ne!(
+            sister_key(&a),
+            sister_key(different),
+            "{}",
+            different.row.name
+        );
+    }
+    Ok(())
+}
+
+// --- plan_season ------------------------------------------------------------------------------
+
+fn tv_prefs(min_primary_coverage: f64) -> TvPrefs {
+    TvPrefs {
+        match_sister_episodes: true,
+        min_size_gb: None,
+        max_size_gb: None,
+        min_primary_coverage,
+    }
+}
+
+/// A scored row of group `group` for episode `n`, `size` bytes, scored `score`.
+fn scored(group: &str, n: u32, size: u64, score: i32) -> Result<Scored, serde_json::Error> {
+    let name = format!("Show.S01E{n:02}.1080p.WEB-DL.x264-{group}");
+    let row: Row = serde_json::from_value(serde_json::json!({
+        "hash": name, "fn": name, "extension": ".mkv", "rawSize": size, "sig": "s",
+        "xres": 1920, "vcodec": "H264", "runtime": 2700,
+    }))?;
+    Ok(Scored {
+        candidate: Candidate::from_row(&row),
+        score,
+        parts: Vec::new(),
+    })
+}
+
+/// Rows by episode: each `(group, episodes, size, score)` covers its episodes.
+fn pool(
+    releases: &[(&str, &[u32], u64, i32)],
+) -> Result<BTreeMap<u32, Vec<Scored>>, serde_json::Error> {
+    let mut by_episode: BTreeMap<u32, Vec<Scored>> = BTreeMap::new();
+    for (group, episodes, size, score) in releases {
+        for &n in *episodes {
+            by_episode
+                .entry(n)
+                .or_default()
+                .push(scored(group, n, *size, *score)?);
+        }
+    }
+    for rows in by_episode.values_mut() {
+        rows.sort_by_key(|s| std::cmp::Reverse(s.score));
+    }
+    Ok(by_episode)
+}
+
+fn groups(plan: &usenaut_core::get::SeasonPlan) -> Vec<Option<String>> {
+    plan.episodes
+        .iter()
+        .map(|e| e.candidate.parsed.group.clone())
+        .collect()
+}
+
+const G: u64 = 1_000_000_000;
+
+#[test]
+fn a_release_covering_more_beats_one_that_scores_better_and_covers_less() -> TestResult {
+    let rows = pool(&[("AAA", &[1, 2, 3, 4], G, 10), ("BBB", &[1, 2, 3], G, 90)])?;
+    let plans = plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 2);
+    assert!(
+        plans[0].summary.starts_with("4/4 from aaa"),
+        "{}",
+        plans[0].summary
+    );
+    assert!(
+        plans[1].summary.starts_with("3/4 from bbb"),
+        "{}",
+        plans[1].summary
+    );
+    assert!(
+        plans[1].summary.ends_with("+ 1 filled"),
+        "{}",
+        plans[1].summary
+    );
+    // BBB's plan fills episode 4 from the only row there is, and marks it so.
+    let primary: Vec<bool> = plans[1].episodes.iter().map(|e| e.from_primary).collect();
+    assert_eq!(primary, [true, true, true, false]);
+    assert_eq!(
+        groups(&plans[1]),
+        [
+            Some("bbb".into()),
+            Some("bbb".into()),
+            Some("bbb".into()),
+            Some("aaa".into())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_coverage_knob_lets_a_better_release_that_covers_enough_win() -> TestResult {
+    let rows = pool(&[("AAA", &[1, 2, 3, 4], G, 10), ("BBB", &[1, 2, 3], G, 90)])?;
+    // 3 of 4 is 0.75: at 0.75 it counts as covering all, and its better score decides.
+    let plans = plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(0.75), 5);
+    assert!(
+        plans[0].summary.starts_with("3/4 from bbb"),
+        "{}",
+        plans[0].summary
+    );
+    let plans = plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(0.76), 5);
+    assert!(
+        plans[0].summary.starts_with("4/4 from aaa"),
+        "{}",
+        plans[0].summary
+    );
+    Ok(())
+}
+
+#[test]
+fn among_full_coverage_the_better_mean_score_wins() -> TestResult {
+    let rows = pool(&[("AAA", &[1, 2], G, 50), ("BBB", &[1, 2], G, 60)])?;
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert!(plans[0].summary.contains("bbb"), "{}", plans[0].summary);
+    Ok(())
+}
+
+#[test]
+fn ties_go_to_the_larger_total_size_then_the_group_name() -> TestResult {
+    let rows = pool(&[("BBB", &[1, 2], 2 * G, 50), ("AAA", &[1, 2], G, 50)])?;
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert!(
+        plans[0].summary.contains("bbb"),
+        "bigger first: {}",
+        plans[0].summary
+    );
+    let rows = pool(&[("BBB", &[1, 2], G, 50), ("AAA", &[1, 2], G, 50)])?;
+    for _ in 0..3 {
+        let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+        assert!(
+            plans[0].summary.contains("aaa"),
+            "by name: {}",
+            plans[0].summary
+        );
+        assert!(plans[1].summary.contains("bbb"));
+    }
+    Ok(())
+}
+
+#[test]
+fn at_most_max_plans_come_back_and_an_empty_pool_has_none() -> TestResult {
+    let rows = pool(&[
+        ("AAA", &[1], G, 50),
+        ("BBB", &[1], G, 40),
+        ("CCC", &[1], G, 30),
+    ])?;
+    assert_eq!(plan_season(&rows, &[1], &tv_prefs(1.0), 2).len(), 2);
+    assert_eq!(plan_season(&rows, &[1], &tv_prefs(1.0), 1).len(), 1);
+    assert!(plan_season(&BTreeMap::new(), &[1, 2], &tv_prefs(1.0), 5).is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_episode_with_no_row_is_missing_and_an_unaired_one_is_ignored() -> TestResult {
+    let rows = pool(&[("AAA", &[1, 2, 9], G, 50)])?;
+    let plans = plan_season(&rows, &[1, 2, 3], &tv_prefs(1.0), 5);
+    let plan = &plans[0];
+    assert_eq!(plan.missing, [3]);
+    let numbers: Vec<u32> = plan.episodes.iter().map(|e| e.episode).collect();
+    assert_eq!(numbers, [1, 2]);
+    assert!(plan.summary.starts_with("2/3 from aaa"), "{}", plan.summary);
+    Ok(())
+}
+
+#[test]
+fn a_release_supplies_its_best_row_for_an_episode() -> TestResult {
+    let mut rows = pool(&[("AAA", &[1, 2], G, 50)])?;
+    // A second AAA row for episode 1 with a better score (a different name: a repack).
+    let mut better = scored("AAA", 1, G + 1, 80)?;
+    better.candidate.row.name = "Show.S01E01.REPACK.1080p.WEB-DL.x264-AAA".to_owned();
+    better.candidate.row.hash = "better".to_owned();
+    better.candidate = Candidate::from_row(&better.candidate.row);
+    let first = rows.get_mut(&1).ok_or("no rows")?;
+    first.insert(0, better);
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert!(plans[0].episodes.iter().all(|e| e.from_primary));
+    assert_eq!(plans[0].episodes[0].candidate.row.hash, "better");
+    Ok(())
+}
+
+// --- prefs ------------------------------------------------------------------------------------
+
+#[test]
+fn min_primary_coverage_defaults_to_all_and_is_a_fraction() -> TestResult {
+    assert_eq!(VideoPrefs::defaults()?.tv.min_primary_coverage, 1.0);
+    let set = VideoPrefs::from_toml_str("[tv]\nmin_primary_coverage = 0.8\n")?;
+    assert_eq!(set.tv.min_primary_coverage, 0.8);
+    for bad in ["1.5", "-0.1"] {
+        let err = VideoPrefs::from_toml_str(&format!("[tv]\nmin_primary_coverage = {bad}\n"))
+            .err()
+            .ok_or("expected an error")?;
+        assert!(
+            err.to_string().contains("min_primary_coverage"),
+            "{bad}: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_is_for_the_whole_season_and_ends_complete() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()).reporting(vec![500, 1000]));
+    let r = gap_rig(transport, "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let total: u64 = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| e.candidate.row.raw_size)
+        .sum();
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e.total == total), "{events:?}");
+    let last = events.last().ok_or("no events")?;
+    assert_eq!(last.bytes_done, total);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].bytes_done <= w[1].bytes_done),
+        "progress never goes backwards: {events:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn when_tvmaze_knows_no_such_show_the_names_come_from_the_request() -> TestResult {
+    let metadata = Arc::new(FakeMetadata::no_match());
+    let search = FakeSearch::by_query(vec![(
+        "babylon 5 s05",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]);
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig(metadata.clone(), search, transport, "")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    assert!(metadata.calls() > 0, "the show was looked up");
+    assert!(s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER));
+    assert_eq!(s.plans[0].summary, "22/22 from mmi DVD h264");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pick_outside_the_plans_is_no_such_choice() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let err = s
+        .pick(
+            99,
+            PickedBy::Typed,
+            false,
+            &r.app,
+            noop(),
+            &CancelHandle::new(),
+        )
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    assert!(
+        matches!(err, CoreError::NoSuchChoice { number: 100 }),
+        "{err}"
+    );
+    assert_eq!(transport.fetches(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pick_after_ctrl_c_starts_nothing_and_reports_it() -> TestResult {
+    let (r, transport) = b5_rig("")?;
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let report = s
+        .pick(0, PickedBy::Typed, false, &r.app, noop(), &cancel)
+        .await?;
+    assert!(report.interrupted);
+    assert_eq!(transport.fetches(), 0);
+    assert!(
+        report
+            .episodes
+            .iter()
+            .all(|(_, o)| *o == EpisodeOutcome::NotStarted)
+    );
+    assert_eq!(report.episodes.len(), 22);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_rate_is_what_the_files_in_flight_move() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()).reporting(vec![500, 1000]));
+    let r = gap_rig(transport, "concurrent_files = 1\n")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    assert!(events.iter().all(|e| e.bytes_per_sec >= 0.0), "{events:?}");
+    assert!(events.iter().any(|e| e.bytes_per_sec > 0.0), "{events:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_season_with_no_rows_or_none_that_pass_says_which() -> TestResult {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let empty = fixture_page("search-empty.json")?;
+    let search = FakeSearch::by_query(vec![("test show s01", empty)]);
+    let r = rig(test_show(4), search, transport.clone(), "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert!(s.plans.is_empty());
+    assert_eq!(s.failure.as_deref(), Some("no results"));
+
+    // Rows that are another show's: found, and none passes the filter.
+    let search = FakeSearch::by_query(vec![(
+        "test show s01",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]);
+    let r = rig(test_show(4), search, transport, "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert!(s.plans.is_empty());
+    assert_eq!(
+        s.failure.as_deref(),
+        Some("no candidates passed the filter")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rows_are_matched_against_the_shows_own_name_not_the_typed_one() -> TestResult {
+    let (r, _) = b5_rig("")?;
+    // `b5` is nothing the rows say; TVmaze says Babylon 5, and the search goes by that.
+    let s = season_of(&r, "b5 s05", Authorisation::Asked).await?;
+    assert_eq!(s.plans[0].summary, "22/22 from mmi DVD h264");
+    assert_eq!(r.search.queries()[0].to_lowercase(), "babylon 5 s05");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_for_another_episode_on_a_per_episode_page_does_not_stand_in_for_it() -> TestResult {
+    // hybrid-e05.json also carries an E06 row. E06 still gets its own query, which finds
+    // nothing, so the episode is missing.
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = FakeSearch::by_query(vec![
+        ("test show s01", synthetic("hybrid-season.json")?),
+        ("test show s01e04", synthetic("hybrid-e04.json")?),
+        ("test show s01e05", synthetic("hybrid-e05.json")?),
+    ]);
+    let r = rig(test_show(6), search, transport, "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert_eq!(s.searches, 4);
+    assert_eq!(s.plans[0].missing, [6]);
+    Ok(())
+}
+
+#[test]
+fn a_filled_episode_takes_the_highest_scored_row_and_the_first_of_equals() -> TestResult {
+    // No release covers episode 4 with more than a stray row: the pool is in no order.
+    let mut rows = pool(&[("AAA", &[1, 2, 3], G, 50)])?;
+    rows.insert(
+        4,
+        vec![
+            scored("LOW", 4, G, 10)?,
+            scored("HIGH", 4, G, 90)?,
+            scored("MID", 4, G, 40)?,
+        ],
+    );
+    let plans = plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(1.0), 1);
+    assert_eq!(
+        plans[0].episodes[3].candidate.parsed.group.as_deref(),
+        Some("high")
+    );
+    rows.insert(4, vec![scored("ONE", 4, G, 70)?, scored("TWO", 4, G, 70)?]);
+    let plans = plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(1.0), 1);
+    assert_eq!(
+        plans[0].episodes[3].candidate.parsed.group.as_deref(),
+        Some("one")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_release_with_two_rows_for_an_episode_supplies_the_better_one_wherever_it_is() -> TestResult {
+    let mut rows = pool(&[("AAA", &[1, 2], G, 50)])?;
+    let mut better = scored("AAA", 1, G + 1, 80)?;
+    better.candidate.row.name = "Show.S01E01.REPACK.1080p.WEB-DL.x264-AAA".to_owned();
+    better.candidate.row.hash = "better".to_owned();
+    better.candidate = Candidate::from_row(&better.candidate.row);
+    rows.get_mut(&1).ok_or("no rows")?.push(better);
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert_eq!(plans[0].episodes[0].candidate.row.hash, "better");
+    Ok(())
+}
+
+#[test]
+fn a_bitrate_is_a_rate_so_the_length_of_the_file_does_not_change_its_band()
+-> Result<(), Box<dyn Error>> {
+    let band = |runtime: Option<u64>, size: u64| -> Result<_, Box<dyn Error>> {
+        let row: Row = serde_json::from_value(serde_json::json!({
+            "hash": format!("h{size}{runtime:?}"), "fn": "Show 1x01", "extension": ".mkv",
+            "rawSize": size, "runtime": runtime, "sig": "s", "poster": "alice", "xres": 1920,
+        }))?;
+        Ok(sister_key(&Candidate::from_row(&row)))
+    };
+    // 1.04 Mb/s for 1000 s and for 2000 s.
+    assert_eq!(
+        band(Some(1000), 130_000_000)?,
+        band(Some(2000), 260_000_000)?
+    );
+    // A row that says nothing usable about its length has no band, whatever its size.
+    let none = band(None, 130_000_000)?;
+    assert_eq!(band(Some(0), 130_000_000)?, none);
+    assert_eq!(band(Some(1000), 0)?, none);
+    assert_ne!(band(Some(1000), 130_000_000)?, none);
+    Ok(())
+}
+
+/// Searches through `inner`, except that one query fails.
+struct FailingOn {
+    inner: Arc<FakeSearch>,
+    query: &'static str,
+}
+
+#[async_trait]
+impl SearchBackend for FailingOn {
+    async fn search(&self, q: &SearchQuery) -> Result<SearchPage, CoreError> {
+        if q.text.to_lowercase() == self.query {
+            return Err(CoreError::EasynewsHttp { status: 503 });
+        }
+        self.inner.search(q).await
+    }
+}
+
+fn hybrid_search() -> Result<Arc<FakeSearch>, Box<dyn Error>> {
+    Ok(Arc::new(FakeSearch::by_query(vec![
+        ("test show s01", synthetic("hybrid-season.json")?),
+        ("test show s01e04", synthetic("hybrid-e04.json")?),
+        ("test show s01e05", synthetic("hybrid-e05.json")?),
+    ])))
+}
+
+#[tokio::test]
+async fn one_failing_gap_query_makes_that_episode_missing_and_says_so() -> TestResult {
+    let search = hybrid_search()?;
+    let backend = Arc::new(FailingOn {
+        inner: search.clone(),
+        query: "test show s01e05",
+    });
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig_over(test_show(6), search, backend, transport, "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert_eq!(s.searches, 4, "the failed query counts");
+    let plan = s.plans.first().ok_or("the plans survived")?;
+    assert_eq!(plan.missing, [5, 6]);
+    let numbers: Vec<u32> = plan.episodes.iter().map(|e| e.episode).collect();
+    assert_eq!(numbers, [1, 2, 3, 4]);
+    let banner = s
+        .banners
+        .iter()
+        .find(|b| b.starts_with("search failed for E05: "))
+        .ok_or_else(|| format!("no banner in {:?}", s.banners))?;
+    assert!(banner.contains("503"), "{banner}");
+    assert!(!banner.contains("http"), "no URL: {banner}");
+    assert_eq!(s.banners.len(), 1, "only the failed one is announced");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_season_query_still_fails_the_get() -> TestResult {
+    let search = hybrid_search()?;
+    let backend = Arc::new(FailingOn {
+        inner: search.clone(),
+        query: "test show s01",
+    });
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig_over(test_show(6), search, backend, transport, "")?;
+    let err = r
+        .app
+        .start_get("test show s01", Authorisation::Asked, noop())
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    assert!(
+        matches!(err, CoreError::EasynewsHttp { status: 503 }),
+        "{err}"
+    );
+    Ok(())
+}
+
+fn scored_candidate(c: Candidate, score: i32) -> Scored {
+    Scored {
+        candidate: c,
+        score,
+        parts: Vec::new(),
+    }
+}
+
+#[test]
+fn keys_that_differ_only_in_resolution_or_band_are_described_differently()
+-> Result<(), Box<dyn Error>> {
+    let hd = candidate(
+        "Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "a",
+        "H264",
+        1920,
+        5_000_000,
+    )?;
+    let sd = candidate(
+        "Show.S01E01.720p.WEB-DL.x264-GRP",
+        "a",
+        "H264",
+        1280,
+        5_000_000,
+    )?;
+    assert_ne!(
+        sister_key(&hd).describe_in_full(),
+        sister_key(&sd).describe_in_full()
+    );
+    let slow = candidate("Show 1x01", "alice", "H264", 1920, 1_040_000)?;
+    let fast = candidate("Show 1x01", "alice", "H264", 1920, 1_600_000)?;
+    assert_ne!(
+        sister_key(&slow).describe_in_full(),
+        sister_key(&fast).describe_in_full()
+    );
+    assert!(sister_key(&slow).describe_in_full().contains("1.0 Mb/s"));
+    Ok(())
+}
+
+#[test]
+fn two_plans_never_print_the_same_summary() -> Result<(), Box<dyn Error>> {
+    let mut rows: BTreeMap<u32, Vec<Scored>> = BTreeMap::new();
+    for n in 1..=2 {
+        let hd = candidate(
+            &format!("Show.S01E0{n}.1080p.WEB-DL.x264-GRP"),
+            "a",
+            "H264",
+            1920,
+            5_000_000,
+        )?;
+        let sd = candidate(
+            &format!("Show.S01E0{n}.720p.WEB-DL.x264-GRP"),
+            "a",
+            "H264",
+            1280,
+            5_000_000,
+        )?;
+        rows.insert(n, vec![scored_candidate(hd, 50), scored_candidate(sd, 40)]);
+    }
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 2);
+    assert_ne!(plans[0].summary, plans[1].summary);
+    assert!(plans[0].summary.contains("1080p"), "{}", plans[0].summary);
+    assert!(plans[1].summary.contains("720p"), "{}", plans[1].summary);
+
+    // Without a group, two bitrates of one uploader's encodes.
+    let mut rows: BTreeMap<u32, Vec<Scored>> = BTreeMap::new();
+    for n in 1..=2 {
+        let slow = candidate(&format!("Show 1x0{n}"), "alice", "H264", 1920, 1_040_000)?;
+        let fast = candidate(&format!("Show 1x0{n}"), "alice", "H264", 1920, 1_600_000)?;
+        rows.insert(
+            n,
+            vec![scored_candidate(slow, 50), scored_candidate(fast, 40)],
+        );
+    }
+    let plans = plan_season(&rows, &[1, 2], &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 2);
+    assert_ne!(plans[0].summary, plans[1].summary);
+    // Plans that already differ keep the short form.
+    let rows = pool(&[("AAA", &[1], G, 50), ("BBB", &[1], G, 40)])?;
+    let plans = plan_season(&rows, &[1], &tv_prefs(1.0), 5);
+    assert_eq!(plans[0].summary, "1/1 from aaa WEB-DL h264");
+    Ok(())
+}

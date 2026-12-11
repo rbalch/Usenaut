@@ -8,6 +8,8 @@
 
 mod choice;
 mod naming;
+mod season;
+mod sisters;
 mod tv;
 
 use std::path::PathBuf;
@@ -19,7 +21,7 @@ use crate::download::{
     SegmentedTransport, Transport,
 };
 use crate::easynews::{
-    Clock, FileType, HttpsSearch, SearchBackend, SearchPage, SearchQuery, SystemClock,
+    Clock, FileType, HttpsSearch, Row, SearchBackend, SearchPage, SearchQuery, SystemClock,
     download_url, search_all,
 };
 use crate::error::{Error, Result};
@@ -32,10 +34,45 @@ use crate::metadata::{METADATA_UNAVAILABLE_BANNER, MetadataProvider, SystemCalen
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
 use crate::rank::{Ranking, Scored, apply_advice, near_ties};
-use crate::request::{Request, RequestKind, parse_request_llm, refine_overrides, search_text};
+use crate::request::{
+    ParsedRequest, Request, RequestKind, parse_request_llm, refine_overrides, search_text,
+};
 use crate::secrets::{EasynewsCredentials, Secrets};
 
 pub use choice::{Action, State};
+pub use season::{
+    EpisodeOutcome, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession, plan_season,
+};
+pub use sisters::{SisterKey, sister_key};
+
+/// What `start_get` found: one movie or episode to choose among, or a season to plan.
+pub enum Started {
+    /// Boxed, both: either is far larger than a pointer.
+    Single(Box<Session>),
+    Season(Box<SeasonSession>),
+}
+
+impl Started {
+    /// The session of a movie or an episode; a season is `Error::Unsupported`.
+    pub fn into_session(self) -> Result<Session> {
+        match self {
+            Started::Single(session) => Ok(*session),
+            Started::Season(_) => Err(Error::Unsupported {
+                what: "expected a movie or an episode, found a season".to_owned(),
+            }),
+        }
+    }
+
+    /// The session of a season; anything else is `Error::Unsupported`.
+    pub fn into_season(self) -> Result<SeasonSession> {
+        match self {
+            Started::Season(session) => Ok(*session),
+            Started::Single(_) => Err(Error::Unsupported {
+                what: "expected a season, found a movie or an episode".to_owned(),
+            }),
+        }
+    }
+}
 
 /// Result pages a search reads at most.
 const SEARCH_PAGES: u32 = 3;
@@ -271,8 +308,10 @@ impl Usenaut {
         }
     }
 
-    /// Search for `text` and rank what comes back. A movie or one TV episode; a season or a
-    /// range of episodes is `Error::Unsupported`, before any request.
+    /// Search for `text` and rank what comes back. A movie or one TV episode gives a
+    /// [`Session`]; a season gives a [`SeasonSession`] of plans, which is never fetched at
+    /// once whoever pre-authorised it (see [`SeasonSession::pick`]). A range of episodes is
+    /// `Error::Unsupported`, before any request.
     ///
     /// An episode is checked against metadata first, and nothing is searched when it fails:
     /// `NoSuchSeason`, `NoSuchEpisode` or `NotAiredYet`. When metadata cannot answer, the
@@ -288,19 +327,37 @@ impl Usenaut {
         text: &str,
         auth: Authorisation,
         progress: ProgressSink,
-    ) -> Result<Session> {
+    ) -> Result<Started> {
         let llm = self.session_llm();
         let parsed = parse_request_llm(text, llm.as_deref()).await;
         let request = parsed.request.clone();
-        // A movie, or one episode: seasons and ranges of episodes wait for G-11.
+        match (request.kind, request.season, request.episodes.as_slice()) {
+            (RequestKind::Season, Some(_), []) => self
+                .start_season(text, auth, parsed)
+                .await
+                .map(|s| Started::Season(Box::new(s))),
+            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self
+                .start_single(text, auth, progress, llm, parsed)
+                .await
+                .map(|s| Started::Single(Box::new(s))),
+            _ => Err(Error::Unsupported {
+                what: "TV episode ranges are not supported yet".to_owned(),
+            }),
+        }
+    }
+
+    async fn start_single(
+        &self,
+        text: &str,
+        auth: Authorisation,
+        progress: ProgressSink,
+        llm: Option<Arc<dyn LlmClient>>,
+        parsed: ParsedRequest,
+    ) -> Result<Session> {
+        let request = parsed.request.clone();
         let episode = match (request.kind, request.season, request.episodes.as_slice()) {
-            (RequestKind::Movie, ..) => None,
             (RequestKind::Episode, Some(season), [number]) => Some((season, *number)),
-            _ => {
-                return Err(Error::Unsupported {
-                    what: "TV is not supported yet".to_owned(),
-                });
-            }
+            _ => None,
         };
         // The show is resolved, and the episode checked, before anything is searched.
         let resolved = match episode {
@@ -628,8 +685,7 @@ impl Usenaut {
         self.config.behaviour.max_choices.max(1)
     }
 
-    /// Fetch `pick` to its Plex path. A refusal re-runs the search once for a fresh sig and
-    /// retries once; a second refusal is `AuthExpired`.
+    /// Fetch `pick` to its Plex path.
     async fn fetch(
         &self,
         found: &Found,
@@ -656,8 +712,27 @@ impl Usenaut {
             ),
         };
         target.file = naming::unused_name(&target.dir, &target.file);
-        let progress = self.timed(progress);
-        let request = |page: &SearchPage, row: &crate::easynews::Row| FetchRequest {
+        self.fetch_row(
+            &target,
+            &found.query,
+            &found.page,
+            row,
+            self.timed(progress),
+        )
+        .await
+    }
+
+    /// Fetch `row`, found by `query` on `page`, into `target`. A refusal re-runs the search
+    /// once for a fresh sig and retries once; a second refusal is `AuthExpired`.
+    async fn fetch_row(
+        &self,
+        target: &naming::Target,
+        query: &str,
+        page: &SearchPage,
+        row: &Row,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
+        let request = |page: &SearchPage, row: &Row| FetchRequest {
             url: download_url(row, page),
             credentials: self.secrets.easynews.clone(),
             expected_size: row.raw_size,
@@ -669,13 +744,13 @@ impl Usenaut {
         match self
             .deps
             .transport
-            .fetch(request(&found.page, row), progress.clone())
+            .fetch(request(page, row), progress.clone())
             .await
         {
             Err(Error::AuthOrStaleSig) => {}
             done => return done,
         }
-        let query = SearchQuery::new(found.query.clone(), FileType::Video);
+        let query = SearchQuery::new(query.to_owned(), FileType::Video);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);

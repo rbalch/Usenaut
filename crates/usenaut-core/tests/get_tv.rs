@@ -253,7 +253,8 @@ async fn a_refine_keeps_the_runtime_floor_and_the_title_anchoring() -> TestResul
     let mut s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let before: Vec<String> = s
         .shortlist
         .iter()
@@ -284,7 +285,8 @@ async fn an_earlier_pick_of_the_same_episode_is_found_and_another_episode_is_not
     let app = r.app.with_history(History::open(&db)?);
     let mut first = app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(first.previous.is_none());
     app.act(&mut first, Action::Pick(0), noop()).await?;
     let picked = done_path(&first)?;
@@ -296,7 +298,8 @@ async fn an_earlier_pick_of_the_same_episode_is_found_and_another_episode_is_not
 
     let again = app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let previous = again.previous.ok_or("history missed the earlier pick")?;
     assert_eq!(previous.path, picked);
 
@@ -305,7 +308,8 @@ async fn an_earlier_pick_of_the_same_episode_is_found_and_another_episode_is_not
     let other_app = other.app.with_history(History::open(&db)?);
     let second = other_app
         .start_get("babylon 5 s03e02", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(second.state, State::Choosing);
     assert!(second.previous.is_none());
     Ok(())
@@ -318,7 +322,8 @@ async fn a_pick_is_recorded_as_a_tv_download_under_the_canonical_title() -> Test
     let app = r.app.with_history(History::open(&db)?);
     let mut s = app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     app.act(&mut s, Action::Pick(0), noop()).await?;
     let path = done_path(&s)?;
 
@@ -351,7 +356,8 @@ async fn the_shortlist_holds_only_babylon_5_s03e01() -> TestResult {
     let s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.state, State::Choosing);
     assert_eq!(r.search.queries(), ["babylon 5 s03e01"]);
     assert!(s.shortlist.len() > 3);
@@ -374,7 +380,8 @@ async fn pick_writes_the_plex_path_and_a_second_pick_gets_a_number() -> TestResu
     let mut s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let ext = extension_of(&s)?;
     let size = s.shortlist[0].candidate.row.raw_size;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
@@ -394,7 +401,8 @@ async fn pick_writes_the_plex_path_and_a_second_pick_gets_a_number() -> TestResu
     let mut again = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut again, Action::Pick(0), noop()).await?;
     let numbered = r
         .tv()
@@ -564,7 +572,8 @@ async fn unreachable_metadata_degrades_to_the_requests_own_names_with_a_banner()
     let mut s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(r.metadata.calls() > 0);
     assert!(
         s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER),
@@ -586,7 +595,8 @@ async fn a_show_tvmaze_does_not_know_degrades_the_same_way() -> TestResult {
     let mut s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER));
     let ext = extension_of(&s)?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
@@ -607,7 +617,8 @@ async fn a_failed_lookup_says_why_and_an_unknown_show_does_not() -> TestResult {
     let s = down
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(
         s.banners
             .iter()
@@ -619,7 +630,8 @@ async fn a_failed_lookup_says_why_and_an_unknown_show_does_not() -> TestResult {
     let s = unknown
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER));
     assert!(!s.banners.iter().any(|b| b.starts_with("TVmaze:")));
     Ok(())
@@ -674,7 +686,8 @@ async fn a_show_that_metadata_knows_carries_no_banner() -> TestResult {
     let s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(!s.banners.iter().any(|b| b == METADATA_UNAVAILABLE_BANNER));
     Ok(())
 }
@@ -685,7 +698,8 @@ async fn a_hostile_show_name_cannot_leave_the_tv_directory() -> TestResult {
     let mut s = r
         .app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     let path = done_path(&s)?;
     let inside = path.strip_prefix(r.tv())?;
@@ -734,7 +748,8 @@ async fn a_stale_sig_retries_the_tv_download_with_a_fresh_search() -> TestResult
     );
     let mut s = app
         .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink: ProgressSink = {
         let events = events.clone();
@@ -751,5 +766,52 @@ async fn a_stale_sig_retries_the_tv_download_with_a_fresh_search() -> TestResult
     assert_eq!(events.lock().map_or(0, |e| e.len()), 2);
     let path = done_path(&s)?;
     assert!(path.starts_with(tmp.path().join("tv").join("Babylon 5 (1993)")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_is_searched_by_its_marker_and_a_search_keyed_by_query_answers_only_that()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::from_toml_str(&format!(
+        "[downloads]\ntv = \"{}/tv\"\n",
+        tmp.path().display()
+    ))?;
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("babylon 5 s03e01", page("tv-babylon5-s03e01.json")?),
+        ("babylon 5 s03e02", page("tv-babylon5-s03e02.json")?),
+    ]));
+    let app = Usenaut::new(
+        config,
+        Secrets {
+            easynews: EasynewsCredentials {
+                username: "tester".to_owned(),
+                password: Secret::new("pw-SENTINEL"),
+            },
+            tmdb_api_key: None,
+        },
+        VideoPrefs::defaults()?,
+        Deps {
+            search: search.clone(),
+            transport: Arc::new(FakeTransport::failing(Vec::new())),
+            clock: Arc::new(FakeClock::new(1)),
+            home: tmp.path().join("home"),
+            llm: None,
+            metadata: Arc::new(babylon5()),
+        },
+    );
+    let s = app
+        .start_get("babylon 5 s03e01", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    assert!(!s.shortlist.is_empty());
+    assert!(
+        s.shortlist
+            .iter()
+            .all(|c| c.candidate.parsed.episodes == [1]),
+        "only the E01 page answered"
+    );
+    let queries: Vec<String> = search.queries().iter().map(|q| q.to_lowercase()).collect();
+    assert_eq!(queries, ["babylon 5 s03e01"]);
     Ok(())
 }

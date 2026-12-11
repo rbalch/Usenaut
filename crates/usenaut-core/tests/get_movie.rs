@@ -141,7 +141,8 @@ async fn start_get_preselects_the_kebab_row_and_searches_the_text_unchanged() ->
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(names(&s).first(), Some(&KEBAB));
     assert_eq!(s.shortlist.len(), 3, "Dune has three survivors");
     assert_eq!(s.preselected, Some(0));
@@ -158,7 +159,8 @@ async fn nothing_is_preselected_without_a_clear_winner() -> TestResult {
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.preselected, None);
     assert_eq!(s.shortlist.len(), 3);
     Ok(())
@@ -170,7 +172,8 @@ async fn pick_writes_the_plex_path_through_the_transport() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(s.state, State::Done(r.kebab_path()));
     assert!(r.kebab_path().is_file());
@@ -195,7 +198,11 @@ async fn pick_writes_the_plex_path_through_the_transport() -> TestResult {
 async fn on_clear_winner_ask_never_fetches_before_pick_whoever_authorised() -> TestResult {
     for auth in [Authorisation::Asked, Authorisation::PreAuthorised] {
         let r = rig("[behaviour]\non_clear_winner = \"ask\"\n")?;
-        let mut s = r.app.start_get("dune part two", auth, noop()).await?;
+        let mut s = r
+            .app
+            .start_get("dune part two", auth, noop())
+            .await?
+            .into_session()?;
         assert_eq!(s.state, State::Choosing, "{auth:?}");
         assert_eq!(r.transport.fetches(), 0, "{auth:?}");
         r.app.act(&mut s, Action::Pick(0), noop()).await?;
@@ -210,7 +217,8 @@ async fn auto_with_a_clear_winner_fetches_only_when_pre_authorised() -> TestResu
     let s = r
         .app
         .start_get("dune part two", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(done_path(&s)?, r.kebab_path());
     assert_eq!(r.transport.fetches(), 1);
 
@@ -218,7 +226,8 @@ async fn auto_with_a_clear_winner_fetches_only_when_pre_authorised() -> TestResu
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.state, State::Choosing);
     assert_eq!(r.transport.fetches(), 0);
     Ok(())
@@ -228,7 +237,11 @@ async fn auto_with_a_clear_winner_fetches_only_when_pre_authorised() -> TestResu
 async fn auto_without_a_clear_winner_never_fetches() -> TestResult {
     for auth in [Authorisation::Asked, Authorisation::PreAuthorised] {
         let r = rig("[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 1000000.0\n")?;
-        let s = r.app.start_get("dune part two", auth, noop()).await?;
+        let s = r
+            .app
+            .start_get("dune part two", auth, noop())
+            .await?
+            .into_session()?;
         assert_eq!(s.state, State::Choosing, "{auth:?}");
         assert_eq!(r.transport.fetches(), 0, "{auth:?}");
     }
@@ -265,7 +278,8 @@ async fn skip_ends_skipped_and_later_actions_do_nothing() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Skip, noop()).await?;
     assert_eq!(s.state, State::Skipped);
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
@@ -280,7 +294,8 @@ async fn a_finished_session_is_never_fetched_twice() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     r.app.act(&mut s, Action::Pick(1), noop()).await?;
     assert_eq!(r.transport.fetches(), 1);
@@ -294,7 +309,8 @@ async fn more_shows_the_next_candidates_and_picks_are_relative_to_the_page() -> 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let first: Vec<String> = names(&s).iter().map(|n| (*n).to_owned()).collect();
     assert_eq!(first.len(), 2);
     assert_eq!(s.preselected, Some(0));
@@ -326,7 +342,8 @@ async fn explain_gives_the_breakdown_and_the_three_nearest_dropped_rows() -> Tes
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.explanation.is_none());
     r.app.act(&mut s, Action::Explain(0), noop()).await?;
     let lines = s.explanation.clone().ok_or("no explanation")?;
@@ -376,7 +393,8 @@ async fn a_stale_sig_re_searches_once_and_retries_with_the_fresh_one() -> TestRe
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(done_path(&s)?, r.kebab_path());
     assert_eq!(
@@ -404,7 +422,8 @@ async fn two_refusals_are_auth_expired_without_the_sig_in_the_text() -> TestResu
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let err = r
         .app
         .act(&mut s, Action::Pick(0), noop())
@@ -437,7 +456,8 @@ async fn other_failures_are_not_retried() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let err = r.app.act(&mut s, Action::Pick(0), noop()).await.err();
     assert!(matches!(
         err,
@@ -462,7 +482,8 @@ async fn an_existing_target_is_never_overwritten() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(done_path(&s)?, dir.join("Dune Part Two (2024) (2).mkv"));
     assert_eq!(
@@ -477,25 +498,28 @@ async fn an_existing_target_is_never_overwritten() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(done_path(&s)?, dir.join("Dune Part Two (2024) (3).mkv"));
     Ok(())
 }
 
 #[tokio::test]
-async fn tv_requests_are_not_supported_yet_and_search_nothing() -> TestResult {
+async fn episode_ranges_are_not_supported_yet_and_search_nothing() -> TestResult {
     let r = rig("")?;
-    for text in ["babylon 5 s03", "babylon 5 s03e01-e03"] {
-        let err = r
-            .app
-            .start_get(text, Authorisation::Asked, noop())
-            .await
-            .err()
-            .ok_or("expected an error")?;
-        assert!(matches!(err, CoreError::Unsupported { .. }), "{text}");
-        assert!(err.to_string().contains("TV is not supported yet"));
-    }
+    let err = r
+        .app
+        .start_get("babylon 5 s03e01-e03", Authorisation::Asked, noop())
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    assert!(matches!(err, CoreError::Unsupported { .. }));
+    assert!(
+        err.to_string()
+            .contains("TV episode ranges are not supported yet"),
+        "{err}"
+    );
     assert_eq!(r.search.calls(), 0);
     Ok(())
 }
@@ -540,7 +564,7 @@ async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
             },
             VideoPrefs::defaults()?,
             Deps {
-                search: Arc::new(FakeSearch::with_page(dune_page()?)),
+                search: Arc::new(FakeSearch::by_query(vec![("dune part two", dune_page()?)])),
                 transport: Arc::new(FakeTransport::failing(Vec::new())),
                 clock: Arc::new(FakeClock::new(1)),
                 home: tmp.path().to_path_buf(),
@@ -550,7 +574,8 @@ async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
         );
         let s = app
             .start_get("dune part two", Authorisation::Asked, noop())
-            .await?;
+            .await?
+            .into_session()?;
         assert!(!s.shortlist.is_empty());
         assert_eq!(fake.calls(), 0);
     }
@@ -565,7 +590,8 @@ async fn the_year_is_the_requests_else_the_most_common_among_all_returned_rows()
     let mut s = r
         .app
         .start_get("dune part two 2025", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(
         done_path(&s)?,
@@ -585,7 +611,8 @@ async fn with_no_year_anywhere_the_template_drops_it() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(
         done_path(&s)?,
@@ -604,7 +631,11 @@ async fn names_are_sanitised_and_the_download_directory_is_tilde_expanded() -> T
         // Names match the title whatever the punctuation, so the rows still rank.
         page.rows.retain(|r| r.name == KEBAB);
         let r = rig_with("", page, Vec::new())?;
-        let mut s = r.app.start_get(text, Authorisation::Asked, noop()).await?;
+        let mut s = r
+            .app
+            .start_get(text, Authorisation::Asked, noop())
+            .await?
+            .into_session()?;
         r.app.act(&mut s, Action::Pick(0), noop()).await?;
         let path = done_path(&s)?.to_path_buf();
         let rel = path.strip_prefix(r.movies())?;
@@ -645,7 +676,8 @@ async fn a_leading_tilde_in_the_movies_directory_is_the_home_directory() -> Test
     );
     let mut s = app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(
         transport.seen()[0].dest_dir,
@@ -660,7 +692,8 @@ async fn progress_rate_comes_from_the_injected_clock() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::default();
     let sink: ProgressSink = {
         let events = events.clone();
@@ -692,7 +725,8 @@ async fn rates_with_clock_step(step_secs: u64) -> Result<Vec<f64>, Box<dyn Error
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::default();
     let sink: ProgressSink = {
         let events = events.clone();
@@ -744,7 +778,8 @@ async fn rates_for_reports(bytes_done: Vec<u64>) -> Result<Vec<f64>, Box<dyn Err
     );
     let mut s = app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::default();
     let sink: ProgressSink = {
         let events = events.clone();
@@ -776,7 +811,8 @@ async fn more_with_exactly_one_page_of_candidates_has_nothing_more() -> TestResu
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.shortlist.len(), 3);
     r.app.act(&mut s, Action::More, noop()).await?;
     assert_eq!(s.shortlist.len(), 3, "an empty page is not a next page");
@@ -790,7 +826,8 @@ async fn no_results_and_no_candidates_end_failed_with_a_reason() -> TestResult {
     let s = r
         .app
         .start_get("dune part two", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.state, State::Failed("no results".to_owned()));
     assert!(s.shortlist.is_empty());
     assert_eq!(s.preselected, None);
@@ -799,7 +836,8 @@ async fn no_results_and_no_candidates_end_failed_with_a_reason() -> TestResult {
     let s = r
         .app
         .start_get("zzz qqq", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(
         s.state,
         State::Failed("no candidates passed the filter".to_owned())
@@ -842,7 +880,8 @@ async fn a_refusal_when_the_fresh_search_no_longer_lists_the_release_is_release_
     );
     let mut s = app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let err = app
         .act(&mut s, Action::Pick(0), noop())
         .await
@@ -919,7 +958,8 @@ async fn a_history_hit_sets_previous_and_a_pick_waits_for_the_confirmation() -> 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let previous = s.previous.clone().ok_or("no previous")?;
     assert_eq!(
         previous.path,
@@ -951,7 +991,8 @@ async fn a_hit_is_found_by_the_derived_title_and_year_not_the_request_text() -> 
     let s = r
         .app
         .start_get("DUNE PART TWO 2024", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.previous.is_some());
 
     // A different year is a different film.
@@ -960,7 +1001,8 @@ async fn a_hit_is_found_by_the_derived_title_and_year_not_the_request_text() -> 
     let s = r
         .app
         .start_get("dune part two 2023", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.previous.is_none());
     Ok(())
 }
@@ -976,7 +1018,8 @@ async fn a_hit_never_fetches_at_once_even_when_pre_authorised_auto_and_clear() -
     let s = r
         .app
         .start_get("dune part two", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.state, State::Choosing);
     assert!(s.previous.is_some());
     assert_eq!(r.transport.fetches(), 0);
@@ -991,7 +1034,8 @@ async fn without_a_hit_or_without_history_nothing_changes() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.previous.is_none());
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(r.transport.fetches(), 1);
@@ -1001,7 +1045,8 @@ async fn without_a_hit_or_without_history_nothing_changes() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.previous.is_none() && s.history_warning.is_none());
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(r.transport.fetches(), 1);
@@ -1015,7 +1060,8 @@ async fn a_completed_pick_writes_one_choice_and_one_download_linked_to_it() -> T
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(
         count(&db, "choices")?,
         0,
@@ -1072,7 +1118,8 @@ async fn the_recorded_breakdown_is_the_score_parts_and_total_and_nothing_else() 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Explain(0), noop()).await?;
     let lines = s.explanation.clone().ok_or("no explanation")?;
     let total = format!("= {} total", s.shortlist[0].score);
@@ -1120,7 +1167,8 @@ async fn a_pick_on_the_second_page_records_its_absolute_rank_and_every_page_show
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let first_page = on_show(&s);
     assert_eq!(first_page.len(), 2);
     r.app.act(&mut s, Action::More, noop()).await?;
@@ -1164,7 +1212,8 @@ async fn pick_via_records_how_the_pick_was_made() -> TestResult {
         let mut s = r
             .app
             .start_get("dune part two", Authorisation::Asked, noop())
-            .await?;
+            .await?
+            .into_session()?;
         r.app.act(&mut s, Action::PickVia(1, by), noop()).await?;
         assert!(matches!(s.state, State::Done(_)), "{by:?}");
         let got = History::open(&db)?.recent_overrides(5)?;
@@ -1185,7 +1234,8 @@ async fn an_automatic_fetch_records_auto_the_authorisation_and_the_preference() 
     let s = r
         .app
         .start_get("dune part two", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(done_path(&s)?, r.kebab_path());
     assert_eq!(count(&db, "choices")?, 1);
     assert_eq!(count(&db, "downloads")?, 1);
@@ -1226,7 +1276,8 @@ async fn the_history_file_never_holds_a_sig_a_url_or_the_password() -> TestResul
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert!(matches!(s.state, State::Done(_)));
     assert_eq!(count(&db, "downloads")?, 1);
@@ -1264,7 +1315,8 @@ async fn a_failed_or_interrupted_pick_records_nothing() -> TestResult {
         let mut s = r
             .app
             .start_get("dune part two", Authorisation::Asked, noop())
-            .await?;
+            .await?
+            .into_session()?;
         assert!(r.app.act(&mut s, Action::Pick(0), noop()).await.is_err());
         assert_eq!(r.transport.fetches(), 1);
         assert_eq!(count(&db, "choices")?, 0);
@@ -1306,7 +1358,8 @@ async fn a_history_that_cannot_be_used_warns_but_never_fails_the_get() -> TestRe
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.state, State::Choosing, "the shortlist still shows");
     assert_eq!(s.shortlist.len(), 3);
     assert!(s.history_warning.is_some(), "the failed lookup is reported");
@@ -1333,7 +1386,8 @@ async fn the_latest_history_failure_is_the_one_kept() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.history_warning, None);
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     assert_eq!(s.state, State::Done(r.kebab_path()));
@@ -1351,7 +1405,8 @@ async fn the_shown_list_is_every_row_up_to_the_page_picked_from() -> TestResult 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(1), noop()).await?;
     let got = History::open(&db)?.recent_overrides(5)?;
     assert_eq!((got[0].shown.len(), got[0].picked_rank), (3, 1));
@@ -1360,7 +1415,8 @@ async fn the_shown_list_is_every_row_up_to_the_page_picked_from() -> TestResult 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::More, noop()).await?;
     assert_eq!(s.shortlist.len(), 1);
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
@@ -1375,7 +1431,8 @@ async fn a_pick_is_stamped_with_the_current_utc_minute() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(0), noop()).await?;
     let e = History::open(&db)?
         .explain(&r.kebab_path())?
@@ -1404,7 +1461,11 @@ async fn would_fetch_at_once_follows_the_authorisation_the_preference_and_the_wi
         // A hit, so `start_get` itself fetches nothing whatever the answer is.
         let (r, db) = hist_rig(extra, dune_page()?, Vec::new())?;
         seed_dune(&db)?;
-        let s = r.app.start_get("dune part two", auth, noop()).await?;
+        let s = r
+            .app
+            .start_get("dune part two", auth, noop())
+            .await?
+            .into_session()?;
         assert_eq!(s.state, State::Choosing);
         assert_eq!(r.app.would_fetch_at_once(&s), expected, "{extra} {auth:?}");
     }
@@ -1454,7 +1515,8 @@ async fn refine_no_2160p_re_ranks_the_rows_already_found_with_the_llm_down() -> 
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(resolutions(&s), [Some(2160), Some(1080), Some(720)]);
     r.app
         .act(&mut s, Action::Refine("no 2160p".to_owned()), noop())
@@ -1505,7 +1567,8 @@ async fn a_refine_that_removes_the_clear_winner_leaves_nothing_preselected_on_pa
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.preselected, Some(0));
     r.app.act(&mut s, Action::More, noop()).await?;
     assert_eq!(s.preselected, None);
@@ -1539,7 +1602,8 @@ async fn a_refine_that_leaves_one_survivor_makes_it_the_clear_winner() -> TestRe
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::PreAuthorised, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(s.preselected, None);
     assert!(!r.app.would_fetch_at_once(&s));
     r.app
@@ -1570,7 +1634,8 @@ async fn with_the_llm_down_the_clause_is_ignored_one_banner_says_so_and_pick_sti
     let mut s = r
         .app
         .start_get("dune part two but not 4k", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(r.search.queries(), ["dune part two"]);
     assert_eq!(s.banners, [format!("{OFFLINE} (ignored: \"but not 4k\")")]);
     assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
@@ -1599,7 +1664,8 @@ async fn an_llm_that_understood_the_clause_removes_the_rows_it_excludes() -> Tes
     let s = r
         .app
         .start_get("dune part two but not 4k", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(r.search.queries(), ["dune part two"], "never the clause");
     assert_eq!(names(&s), [ILD, "Dune - Part two"]);
     assert!(s.banners.is_empty());
@@ -1618,7 +1684,8 @@ async fn near_ties_are_sent_in_one_call_and_a_valid_reorder_is_shown_with_its_re
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let calls = fake.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].schema_name, "advice");
@@ -1651,7 +1718,8 @@ async fn near_ties_are_sent_in_one_call_and_a_valid_reorder_is_shown_with_its_re
     let r = llm_rig(&format!("{}max_choices = 2\n", margin(40)), &fake)?;
     r.app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(prompt_ids(&fake.calls()[0].user)?, ["c1", "c2"]);
     Ok(())
 }
@@ -1665,7 +1733,8 @@ async fn advice_that_repeats_an_id_is_discarded_with_a_banner_and_the_rule_order
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(names(&s), [KEBAB, ILD, "Dune - Part two"]);
     assert_eq!(s.banners, [DISCARDED]);
     assert_eq!(
@@ -1683,7 +1752,8 @@ async fn a_margin_equal_to_the_gap_is_a_clear_winner_with_no_advice_call() -> Te
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(fake.calls().is_empty());
     assert_eq!(s.advice, None);
     assert_eq!(s.reason(0), None);
@@ -1699,7 +1769,8 @@ async fn a_down_llm_costs_one_call_for_the_whole_session() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two but not 4k", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app
         .act(&mut s, Action::Refine("nothing huge".to_owned()), noop())
         .await?;
@@ -1725,7 +1796,8 @@ async fn the_history_measures_a_pick_against_the_advised_order() -> TestResult {
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Pick(1), noop()).await?;
     let got = History::open(&db)?.recent_overrides(5)?;
     assert_eq!(got.len(), 1);
@@ -1747,7 +1819,8 @@ async fn an_unreachable_client_gives_rules_only_with_its_banner_and_pick_still_d
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(
         s.advice.as_ref().map(|a| a.source),
         Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))
@@ -1765,7 +1838,8 @@ async fn no_llm_at_all_is_silent_and_a_request_is_searched_without_its_year() ->
     let s = r
         .app
         .start_get("dune part two 2024", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert_eq!(r.search.queries(), ["dune part two"]);
     assert!(s.banners.is_empty());
     assert_eq!(s.advice, None);
@@ -1775,7 +1849,8 @@ async fn no_llm_at_all_is_silent_and_a_request_is_searched_without_its_year() ->
     let s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.banners.is_empty(), "off by choice says nothing");
     assert_eq!(
         s.advice.as_ref().map(|a| a.source),
@@ -1786,7 +1861,8 @@ async fn no_llm_at_all_is_silent_and_a_request_is_searched_without_its_year() ->
     let s = r
         .app
         .start_get("dune part two but not 4k", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     assert!(s.banners.is_empty());
     assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
     assert_eq!(r.search.queries(), ["dune part two"]);
@@ -1800,7 +1876,8 @@ async fn an_explanation_follows_its_row_through_a_refine_and_goes_with_a_removed
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     // ildragonero2 (37) is row 2 now; after the Refine it is still row 2 of [Kebab, ild].
     r.app.act(&mut s, Action::Explain(1), noop()).await?;
     r.app
@@ -1814,7 +1891,8 @@ async fn an_explanation_follows_its_row_through_a_refine_and_goes_with_a_removed
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     r.app.act(&mut s, Action::Explain(0), noop()).await?;
     assert!(s.explanation.is_some());
     r.app
@@ -1830,7 +1908,8 @@ async fn a_refine_that_leaves_nothing_keeps_the_list_and_still_downloads() -> Te
     let mut s = r
         .app
         .start_get("dune part two", Authorisation::Asked, noop())
-        .await?;
+        .await?
+        .into_session()?;
     let before = names(&s).into_iter().map(str::to_owned).collect::<Vec<_>>();
     let text = "no 2160p no 1080p no 720p";
     r.app

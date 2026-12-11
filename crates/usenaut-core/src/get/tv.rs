@@ -38,6 +38,9 @@ pub(super) struct Resolved {
     pub degraded: bool,
     /// Why, when metadata failed (as opposed to knowing no such show). Never has a URL.
     pub reason: Option<String>,
+    /// The season's aired episode numbers, ascending; empty for a single episode, and when
+    /// metadata could not say.
+    pub aired: Vec<u32>,
 }
 
 /// Resolve `request`'s show and check that season `season` and episode `number` exist and
@@ -58,6 +61,7 @@ pub(super) async fn resolve(
             canonical: None,
         },
         degraded: true,
+        aired: Vec::new(),
         reason: why.map(|e| match e {
             Error::Metadata { message } => message,
             other => other.to_string(),
@@ -126,6 +130,97 @@ pub(super) async fn resolve(
         title: show.name,
         degraded: false,
         reason: None,
+        aired: Vec::new(),
+    })
+}
+
+/// Resolve `request`'s show and the aired episodes of `season`. Asks metadata before
+/// anything is searched. `Resolved::episode` has no episode of its own here (number 0) and
+/// carries the shortest aired runtime; `Resolved::aired` lists the aired episodes.
+///
+/// The season's rules follow [`resolve`]'s: a season the show has not aired is `NoSuchSeason`,
+/// a show with nothing aired (or a season whose episodes have all yet to air) is
+/// `NotAiredYet`, and metadata that cannot answer degrades to the request's own words with no
+/// episode list.
+pub(super) async fn resolve_season(
+    metadata: &dyn MetadataProvider,
+    request: &Request,
+    season: u32,
+) -> Result<Resolved> {
+    let from_the_request = |why: Option<Error>| Resolved {
+        title: title_case(&request.title),
+        year: None,
+        episode: TvEpisode {
+            season,
+            episode: 0,
+            runtime_mins: None,
+            canonical: None,
+        },
+        degraded: true,
+        reason: why.map(|e| match e {
+            Error::Metadata { message } => message,
+            other => other.to_string(),
+        }),
+        aired: Vec::new(),
+    };
+    let shows = match metadata.find_show(&request.title, request.year).await {
+        Ok(shows) => shows,
+        Err(e) => return Ok(from_the_request(Some(e))),
+    };
+    let Some(show) = shows.into_iter().next() else {
+        return Ok(from_the_request(None));
+    };
+    let seasons = match metadata.seasons(show.tvmaze_id).await {
+        Ok(seasons) => seasons,
+        Err(e) => return Ok(from_the_request(Some(e))),
+    };
+    let episodes = match metadata.episodes(show.tvmaze_id, season).await {
+        Ok(episodes) => episodes,
+        Err(e) => return Ok(from_the_request(Some(e))),
+    };
+
+    if let (Some(&first), Some(&last)) = (seasons.first(), seasons.last())
+        && !seasons.contains(&season)
+    {
+        return Err(Error::NoSuchSeason {
+            show: show.name,
+            season,
+            first,
+            last,
+        });
+    }
+    let mut aired: Vec<u32> = episodes
+        .iter()
+        .filter(|e| e.aired)
+        .map(|e| e.number)
+        .collect();
+    aired.sort_unstable();
+    aired.dedup();
+    if aired.is_empty() {
+        let first = episodes.iter().min_by_key(|e| e.number);
+        return Err(Error::NotAiredYet {
+            show: show.name,
+            season,
+            episode: first.map_or(1, |e| e.number),
+            airs: first.and_then(|e| e.airdate),
+        });
+    }
+    Ok(Resolved {
+        year: show.premiered_year,
+        episode: TvEpisode {
+            season,
+            episode: 0,
+            runtime_mins: episodes
+                .iter()
+                .filter(|e| e.aired)
+                .filter_map(|e| e.runtime_mins)
+                .min(),
+            canonical: Some(show.name.clone()),
+        },
+        title: show.name,
+        degraded: false,
+        reason: None,
+        aired,
     })
 }
 

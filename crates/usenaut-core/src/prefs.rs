@@ -98,6 +98,13 @@ fn finish(path: &Path, table: toml::Table) -> Result<VideoPrefs> {
         path: path.to_path_buf(),
         message: describe_toml_error("", &e),
     })?;
+    if !(0.0..=1.0).contains(&prefs.tv.min_primary_coverage) {
+        return Err(Error::Invalid {
+            path: path.to_path_buf(),
+            key: "tv.min_primary_coverage".to_owned(),
+            reason: "needs 0.0 <= min_primary_coverage <= 1.0".to_owned(),
+        });
+    }
     for (tier, band) in &prefs.size_bands {
         let ok = band.min_gb_per_hour >= 0.0 && band.min_gb_per_hour <= band.max_gb_per_hour;
         if !ok {
@@ -210,6 +217,9 @@ pub struct TvPrefs {
     pub match_sister_episodes: bool,
     pub min_size_gb: Option<f64>,
     pub max_size_gb: Option<f64>,
+    /// The share of a season's aired episodes a release must cover to count as covering all
+    /// of it, 0.0 to 1.0.
+    pub min_primary_coverage: f64,
 }
 
 /// `prefs/music.toml`. Parsed but unused in this plan.
