@@ -131,7 +131,7 @@ impl Stop {
                     percent(bytes_done, total)
                 ),
             },
-            // A show's name comes from outside: control characters are replaced.
+            // A show's name comes from outside: control and format (Cf) characters are replaced.
             other => Stop::failed(printable(&other.to_string())),
         }
     }
@@ -686,7 +686,7 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
             "{}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
         );
-        // Model output: shown as data, with control characters replaced.
+        // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = session.reason(i) {
             let _ = writeln!(out, "      LLM: {}", printable(reason));
         }
@@ -821,6 +821,18 @@ mod tests {
             assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
             assert!(stop.line.contains("Evil?[31m?Show?next"), "{:?}", stop.line);
         }
+    }
+
+    #[test]
+    fn a_bidi_override_in_a_show_name_is_printed_neutralised() {
+        let stop = Stop::from_error(Error::NoSuchSeason {
+            show: "\u{202E}4pm.exe".to_owned(),
+            season: 9,
+            first: 1,
+            last: 2,
+        });
+        assert!(stop.line.contains("?4pm.exe"), "{:?}", stop.line);
+        assert!(!stop.line.contains('\u{202E}'), "{:?}", stop.line);
     }
 
     #[test]
