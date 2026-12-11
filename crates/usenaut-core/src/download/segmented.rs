@@ -1,6 +1,6 @@
 //! Parallel `Range` segments into a `.part` file: resumable, with a bandwidth cap.
 //!
-//! The file is fetched in 1 MiB chunks, each its own `Range` request; `segments` workers pull
+//! The file is fetched in chunks (8 MiB in production), each its own `Range` request; `segments` workers pull
 //! the next chunk to fetch from one queue. A chunk counts as done once all its bytes are
 //! written, and the done ranges go to the sidecar `<name>.part.state` after every chunk, so a
 //! rerun fetches only what is missing. The sidecar holds the size, the row hash and the done
@@ -27,14 +27,20 @@ use crate::easynews::{Clock, request_error};
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
 
-/// Bytes per `Range` request, and the most a resume refetches per segment.
-const CHUNK: u64 = 1024 * 1024;
+/// What a `chunk_bytes` of 0 is read as.
+const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// Bytes per `Range` request in production: 8 MiB.
+pub const DOWNLOAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// How a segmented fetch runs.
 #[derive(Clone)]
 pub struct SegmentOptions {
     /// Chunks fetched at once (`downloads.segments`).
     pub segments: u32,
+    /// Bytes per `Range` request, and the most a resume refetches per segment; 0 is read as
+    /// 1 MiB.
+    pub chunk_bytes: u64,
     /// The cap shared by every segment; `None` is no cap.
     pub bytes_per_sec: Option<u64>,
     /// Stops the fetch, keeping what it has.
@@ -46,6 +52,7 @@ pub struct SegmentedTransport {
     http: reqwest::Client,
     credential_host: Option<CredentialHost>,
     segments: usize,
+    chunk_bytes: u64,
     cancel: CancelHandle,
     throttle: Option<Arc<Throttle>>,
     clock: Arc<dyn Clock>,
@@ -78,6 +85,11 @@ impl SegmentedTransport {
             http: http_client()?,
             credential_host,
             segments: opts.segments.max(1) as usize,
+            chunk_bytes: if opts.chunk_bytes == 0 {
+                MIN_CHUNK_BYTES
+            } else {
+                opts.chunk_bytes
+            },
             cancel: opts.cancel,
             throttle: opts
                 .bytes_per_sec
@@ -117,7 +129,7 @@ impl Transport for SegmentedTransport {
         };
         let began = self.clock.now();
         let resumed = done.covered();
-        let cursor = Cursor::new(done.missing(total));
+        let cursor = Cursor::new(done.missing(total), self.chunk_bytes);
         let job = Arc::new(Job {
             http: self.http.clone(),
             credential_host: self.credential_host.clone(),
@@ -699,19 +711,22 @@ impl RangeSet {
 }
 
 /// What is left to fetch, handed out one chunk at a time: the next piece of the missing ranges,
-/// cut at the 1 MiB marks of the file. Nothing is listed up front, so what it costs does not
+/// cut at the chunk-size marks of the file. Nothing is listed up front, so what it costs does not
 /// depend on the size of the file.
 struct Cursor {
     ranges: Vec<(u64, u64)>,
+    /// Bytes per chunk; never 0.
+    chunk: u64,
     /// Which range, and where in it the next chunk starts.
     at: Mutex<(usize, u64)>,
 }
 
 impl Cursor {
-    fn new(ranges: Vec<(u64, u64)>) -> Cursor {
+    fn new(ranges: Vec<(u64, u64)>, chunk: u64) -> Cursor {
         let start = ranges.first().map_or(0, |r| r.0);
         Cursor {
             ranges,
+            chunk,
             at: Mutex::new((0, start)),
         }
     }
@@ -721,7 +736,7 @@ impl Cursor {
         let marks: u64 = self
             .ranges
             .iter()
-            .map(|&(from, to)| (to - 1) / CHUNK - from / CHUNK + 1)
+            .map(|&(from, to)| (to - 1) / self.chunk - from / self.chunk + 1)
             .sum();
         usize::try_from(marks).unwrap_or(usize::MAX)
     }
@@ -732,7 +747,7 @@ impl Cursor {
         let (mut i, mut from) = *at;
         while let Some(&(_, to)) = self.ranges.get(i) {
             if from < to {
-                let end = to.min((from / CHUNK + 1) * CHUNK);
+                let end = to.min((from / self.chunk + 1) * self.chunk);
                 *at = (i, end);
                 return Some((from, end));
             }
@@ -895,8 +910,10 @@ mod tests {
         );
     }
 
-    fn chunks_of(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        let cursor = Cursor::new(ranges.to_vec());
+    const M: u64 = 1024 * 1024;
+
+    fn chunks_of(ranges: &[(u64, u64)], chunk: u64) -> Vec<(u64, u64)> {
+        let cursor = Cursor::new(ranges.to_vec(), chunk);
         let mut out = Vec::new();
         while let Some(chunk) = cursor.next() {
             out.push(chunk);
@@ -907,44 +924,62 @@ mod tests {
     }
 
     #[test]
-    fn chunks_are_cut_at_the_mebibyte_marks_of_the_file() {
-        let m = CHUNK;
+    fn chunks_are_cut_at_the_chunk_size_marks_of_the_file() {
+        let m = M;
         assert_eq!(
-            chunks_of(&[(0, 3 * m)]),
+            chunks_of(&[(0, 3 * m)], m),
             vec![(0, m), (m, 2 * m), (2 * m, 3 * m)]
         );
-        assert_eq!(chunks_of(&[(0, 10)]), vec![(0, 10)]);
-        assert_eq!(chunks_of(&[(m - 5, m + 5)]), vec![(m - 5, m), (m, m + 5)]);
+        assert_eq!(chunks_of(&[(0, 10)], m), vec![(0, 10)]);
         assert_eq!(
-            chunks_of(&[(m, 2 * m), (3 * m, 3 * m + 7)]),
+            chunks_of(&[(m - 5, m + 5)], m),
+            vec![(m - 5, m), (m, m + 5)]
+        );
+        assert_eq!(
+            chunks_of(&[(m, 2 * m), (3 * m, 3 * m + 7)], m),
             vec![(m, 2 * m), (3 * m, 3 * m + 7)]
         );
-        assert_eq!(chunks_of(&[]), Vec::<(u64, u64)>::new());
+        assert_eq!(chunks_of(&[], m), Vec::<(u64, u64)>::new());
+        // 8 MiB marks: a resume that has 3 MiB done starts at 3 MiB and ends at the mark.
+        let big = 8 * m;
+        assert_eq!(
+            chunks_of(&[(3 * m, 20 * m)], big),
+            vec![(3 * m, big), (big, 2 * big), (2 * big, 20 * m)]
+        );
     }
 
     #[test]
     fn the_chunk_count_matches_what_the_cursor_hands_out() {
-        let m = CHUNK;
-        for ranges in [
-            vec![],
-            vec![(0, 10)],
-            vec![(0, m)],
-            vec![(0, m + 1)],
-            vec![(m - 5, m + 5)],
-            vec![(0, 3 * m), (4 * m + 3, 6 * m)],
-        ] {
-            let cursor = Cursor::new(ranges.clone());
-            assert_eq!(cursor.chunk_count(), chunks_of(&ranges).len(), "{ranges:?}");
+        let m = M;
+        for chunk in [1, 7, m, 8 * m] {
+            for ranges in [
+                vec![],
+                vec![(0, 10)],
+                vec![(0, m)],
+                vec![(0, m + 1)],
+                vec![(m - 5, m + 5)],
+                vec![(0, 3 * m), (4 * m + 3, 6 * m)],
+            ] {
+                if chunk < m && ranges.iter().any(|&(a, b)| b - a > 90 * chunk) {
+                    continue;
+                }
+                let cursor = Cursor::new(ranges.clone(), chunk);
+                assert_eq!(
+                    cursor.chunk_count(),
+                    chunks_of(&ranges, chunk).len(),
+                    "{ranges:?} at {chunk}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_huge_file_costs_the_cursor_nothing_until_chunks_are_taken() {
         let total = 1_u64 << 50;
-        let cursor = Cursor::new(vec![(0, total)]);
-        assert_eq!(cursor.chunk_count(), (total / CHUNK) as usize);
-        assert_eq!(cursor.next(), Some((0, CHUNK)));
-        assert_eq!(cursor.next(), Some((CHUNK, 2 * CHUNK)));
+        let cursor = Cursor::new(vec![(0, total)], M);
+        assert_eq!(cursor.chunk_count(), (total / M) as usize);
+        assert_eq!(cursor.next(), Some((0, M)));
+        assert_eq!(cursor.next(), Some((M, 2 * M)));
     }
 
     fn ms(n: u64) -> Duration {

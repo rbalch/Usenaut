@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::error::Result;
 use crate::secrets::{EasynewsCredentials, Secret};
 
-pub use segmented::{SegmentOptions, SegmentedTransport};
+pub use segmented::{DOWNLOAD_CHUNK_BYTES, SegmentOptions, SegmentedTransport};
 pub use single::SingleStream;
 
 /// `file` for `n == 1`, else `file` with ` (n)` before its extension: `A.mkv` is `A (2).mkv`.
