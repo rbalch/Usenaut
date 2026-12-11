@@ -184,7 +184,7 @@ fn print_ranking(
             "{}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution,)
         )?;
-        // Model output: shown as data, with control characters replaced.
+        // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = advice.and_then(|a| a.reason_for(i)) {
             writeln!(out, "      LLM: {}", printable(reason))?;
         }
@@ -221,11 +221,44 @@ fn write_breakdown(scored: &Scored, out: &mut dyn Write) -> std::io::Result<()> 
     writeln!(out, "      = {} total", scored.score)
 }
 
-/// Result names are untrusted: control characters (terminal escapes) are replaced.
+/// Result names are untrusted: control characters (terminal escapes) and Unicode format
+/// characters (bidi overrides that redraw a line backwards, zero-width joiners) are replaced.
 pub(super) fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
+}
+
+/// Matches Unicode 15.1 general category Cf, listed explicitly to avoid a dependency.
+fn is_format(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0001
+        | 0xE0020..=0xE007F)
 }
 
 /// One result row after `lead`: the rank, and the score when ranked. `resolution` is the
@@ -276,4 +309,27 @@ fn season_episode(p: &ParsedName) -> String {
     let season = p.season.map(|s| format!("S{s:02}")).unwrap_or_default();
     let episodes: String = p.episodes.iter().map(|e| format!("E{e:02}")).collect();
     format!("{season}{episodes}")
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::printable;
+
+    #[test]
+    fn a_right_to_left_override_is_neutralised() {
+        assert_eq!(printable("\u{202E}4pm.exe"), "?4pm.exe");
+    }
+
+    #[test]
+    fn invisible_format_characters_become_question_marks() {
+        for c in ['\u{200B}', '\u{200E}', '\u{2066}', '\u{2069}', '\u{FEFF}'] {
+            assert_eq!(printable(&format!("a{c}b")), "a?b", "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_unchanged_and_control_characters_still_become_question_marks() {
+        assert_eq!(printable("Amélie 東京 🎬"), "Amélie 東京 🎬");
+        assert_eq!(printable("a\u{1b}b"), "a?b");
+    }
 }
