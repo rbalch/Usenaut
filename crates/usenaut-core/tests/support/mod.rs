@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use usenaut_core::download::{FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
 use usenaut_core::easynews::{Clock, SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::{Error, Result};
+use usenaut_core::metadata::{Calendar, Date, Episode, MetadataProvider, ShowMatch};
 use usenaut_core::secrets::Secret;
 
 pub fn fixture_page(name: &str) -> std::result::Result<SearchPage, Box<dyn StdError>> {
@@ -178,4 +179,97 @@ impl Clock for FakeClock {
         Duration::from_secs(self.readings.fetch_add(1, Ordering::SeqCst) as u64 * self.step_secs)
     }
     async fn sleep(&self, _d: Duration) {}
+}
+
+/// Today is a fixed day.
+pub struct FixedCalendar(pub Date);
+
+impl Calendar for FixedCalendar {
+    fn today(&self) -> Date {
+        self.0
+    }
+}
+
+/// A metadata provider that knows one show (or none, or fails), and counts its calls.
+pub struct FakeMetadata {
+    show: Option<(ShowMatch, Vec<Episode>)>,
+    fails: bool,
+    calls: AtomicUsize,
+}
+
+impl FakeMetadata {
+    /// `find_show` answers `show`; `episodes` those of the asked season; `seasons` the seasons
+    /// of the aired ones.
+    pub fn with_show(show: ShowMatch, episodes: Vec<Episode>) -> Self {
+        Self {
+            show: Some((show, episodes)),
+            fails: false,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// Every call fails.
+    pub fn failing() -> Self {
+        Self {
+            show: None,
+            fails: true,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// `find_show` answers an empty list.
+    pub fn no_match() -> Self {
+        Self {
+            show: None,
+            fails: false,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn episodes_of(&self) -> Result<&[Episode]> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fails {
+            return Err(Error::Metadata {
+                message: "fake metadata is down".to_owned(),
+            });
+        }
+        Ok(self.show.as_ref().map_or(&[], |(_, e)| e.as_slice()))
+    }
+}
+
+#[async_trait]
+impl MetadataProvider for FakeMetadata {
+    async fn find_show(&self, _title: &str, _year: Option<u16>) -> Result<Vec<ShowMatch>> {
+        self.episodes_of()?;
+        Ok(self.show.iter().map(|(s, _)| s.clone()).collect())
+    }
+
+    async fn episodes(&self, _show_id: u32, season: u32) -> Result<Vec<Episode>> {
+        Ok(self
+            .episodes_of()?
+            .iter()
+            .filter(|e| e.season == season)
+            .cloned()
+            .collect())
+    }
+
+    async fn seasons(&self, _show_id: u32) -> Result<Vec<u32>> {
+        let mut seasons: Vec<u32> = self
+            .episodes_of()?
+            .iter()
+            .filter(|e| e.aired)
+            .map(|e| e.season)
+            .collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        Ok(seasons)
+    }
+
+    async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>> {
+        Ok(self.seasons(show_id).await?.last().copied())
+    }
 }

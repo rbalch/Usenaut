@@ -41,7 +41,7 @@ enum Command {
     Search(cmd::search::Args),
     /// Show what the release-name parser finds in one or more names.
     Parse(cmd::parse::Args),
-    /// Search, show a shortlist, ask, and download a movie.
+    /// Search, show a shortlist, ask, and download a movie or a single TV episode.
     Get(cmd::get::Args),
     /// Explain why a downloaded file was picked.
     Why(cmd::why::Args),

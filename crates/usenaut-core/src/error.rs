@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use crate::metadata::Date;
+
 /// Result alias used across the core crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -117,4 +119,44 @@ pub enum Error {
     /// The history database could not be opened, read or written.
     #[error("{message}")]
     History { message: String },
+
+    /// A single-episode request for an episode the show does not have.
+    #[error("no such episode: {show} season {season} has episodes {first}-{last}")]
+    NoSuchEpisode {
+        show: String,
+        season: u32,
+        episode: u32,
+        first: u32,
+        last: u32,
+    },
+
+    /// A request for a season the show has not aired.
+    #[error("no such season: {show} has seasons {first}-{last}")]
+    NoSuchSeason {
+        show: String,
+        season: u32,
+        first: u32,
+        last: u32,
+    },
+
+    /// The episode exists but has not aired yet (or has no air date).
+    #[error("{}", not_aired_text(show, *season, *episode, *airs))]
+    NotAiredYet {
+        show: String,
+        season: u32,
+        episode: u32,
+        airs: Option<Date>,
+    },
+
+    /// TVmaze failed. The message never carries the URL.
+    #[error("TVmaze failed: {message}")]
+    Metadata { message: String },
+}
+
+fn not_aired_text(show: &str, season: u32, episode: u32, airs: Option<Date>) -> String {
+    let which = format!("{show} S{season:02}E{episode:02}");
+    match airs {
+        Some(date) => format!("not aired yet: {which} airs {date}"),
+        None => format!("not aired yet: {which} has no air date yet"),
+    }
 }

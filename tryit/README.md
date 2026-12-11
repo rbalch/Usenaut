@@ -8,7 +8,7 @@ Setup, from the repo root in the devShell:
 
     cargo build -q -p usenaut-core --example fixture_server && cargo build -q
     ./target/debug/examples/fixture_server --routes tryit/routes.toml --port 8765 &
-    export XDG_CONFIG_HOME=$PWD/tryit/config USENAUT_EASYNEWS_USER=tryit USENAUT_EASYNEWS_PASS=tryit
+    export XDG_CONFIG_HOME=$PWD/tryit/config XDG_DATA_HOME=/tmp/usenaut-tryit/data USENAUT_EASYNEWS_USER=tryit USENAUT_EASYNEWS_PASS=tryit
     # ... run the task's steps, then: kill $!
 
 The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
@@ -18,6 +18,11 @@ request carries an `Authorization` header. A real movie is far too big to serve,
 responses and in what is served. Scaled sizes fall outside the size bands, so the ranking under
 `--scale` can differ from the unscaled one; use scaled runs to check naming and bytes, not which
 row wins. Downloads land under `/tmp/usenaut-tryit/`; `rm -rf` it for a clean start.
+
+The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
+`search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
+`docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
+Try-it config points `[metadata] tvmaze_base_url` at it.
 
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`
 or `[llm.advice]` table of `routes.toml` (each is the object returned as `message.content`),

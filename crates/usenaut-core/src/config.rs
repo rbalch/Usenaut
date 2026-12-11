@@ -105,6 +105,12 @@ fn invalid(path: &Path, key: &str, reason: &str) -> Error {
     }
 }
 
+/// Is `text` an `http` or `https` URL with a host?
+pub(crate) fn is_http_url(text: &str) -> bool {
+    url::Url::parse(text.trim())
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
 /// The whole of `config.toml`.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -113,6 +119,7 @@ pub struct Config {
     pub llm: LlmConfig,
     pub downloads: DownloadsConfig,
     pub behaviour: BehaviourConfig,
+    pub metadata: MetadataConfig,
 }
 
 impl Config {
@@ -136,12 +143,17 @@ impl Config {
         if self.easynews.base_url.trim().is_empty() {
             return Err(invalid(path, "easynews.base_url", "must not be empty"));
         }
-        let http_url = url::Url::parse(self.easynews.base_url.trim())
-            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
-        if !http_url {
+        if !is_http_url(&self.easynews.base_url) {
             return Err(invalid(
                 path,
                 "easynews.base_url",
+                "must be an http:// or https:// URL",
+            ));
+        }
+        if !is_http_url(&self.metadata.tvmaze_base_url) {
+            return Err(invalid(
+                path,
+                "metadata.tvmaze_base_url",
                 "must be an http:// or https:// URL",
             ));
         }
@@ -190,6 +202,21 @@ impl Default for EasynewsConfig {
     fn default() -> Self {
         Self {
             base_url: "https://members.easynews.com".to_owned(),
+        }
+    }
+}
+
+/// `[metadata]`: where show names and episode lists come from.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetadataConfig {
+    pub tvmaze_base_url: String,
+}
+
+impl Default for MetadataConfig {
+    fn default() -> Self {
+        Self {
+            tvmaze_base_url: "https://api.tvmaze.com".to_owned(),
         }
     }
 }

@@ -406,6 +406,46 @@ fn unknown_key_under_easynews_is_rejected() {
 }
 
 #[test]
+fn tvmaze_base_url_defaults_to_the_public_api() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::load(tmp.path())?;
+    assert_eq!(config.metadata.tvmaze_base_url, "https://api.tvmaze.com");
+    let config = Config::from_toml_str("[metadata]\n")?;
+    assert_eq!(config.metadata.tvmaze_base_url, "https://api.tvmaze.com");
+    Ok(())
+}
+
+#[test]
+fn tvmaze_base_url_is_read_when_configured() -> TestResult {
+    let config =
+        Config::from_toml_str("[metadata]\ntvmaze_base_url = \"http://127.0.0.1:8765\"\n")?;
+    assert_eq!(config.metadata.tvmaze_base_url, "http://127.0.0.1:8765");
+    Ok(())
+}
+
+#[test]
+fn an_empty_or_malformed_tvmaze_base_url_is_invalid_naming_the_key() {
+    for bad in ["", "not a url", "ftp://x"] {
+        let err =
+            Config::from_toml_str(&format!("[metadata]\ntvmaze_base_url = \"{bad}\"\n")).err();
+        assert!(
+            matches!(&err, Some(usenaut_core::error::Error::Invalid { key, .. })
+                if key == "metadata.tvmaze_base_url"),
+            "{bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_key_under_metadata_is_rejected() {
+    let err = Config::from_toml_str("[metadata]\ntvmaze_url = \"x\"\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("tvmaze_url"), "{err}");
+}
+
+#[test]
 fn easynews_base_url_must_be_an_http_url() {
     for bad in ["ftp://x", "not a url", "file:///tmp"] {
         let err = Config::from_toml_str(&format!("[easynews]\nbase_url = \"{bad}\"\n"))

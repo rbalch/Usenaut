@@ -11,7 +11,7 @@ use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
 pub use candidate::{Candidate, candidates};
-pub use filter::reasons;
+pub use filter::{reasons, reasons_with_runtime};
 pub use score::{ScorePart, score};
 
 /// A candidate that passed the filter, with its score and where the points came from.
@@ -46,10 +46,34 @@ pub fn rank(
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
 ) -> Ranking {
+    rank_with(rows, prefs, behaviour, |c| reasons(c, request, prefs))
+}
+
+/// As [`rank`] for one TV episode: a row under half of `episode_runtime_mins` is also dropped
+/// (`too short for the episode`). Without a runtime, nothing is dropped for it.
+pub fn rank_for_episode(
+    rows: &[Row],
+    request: &Request,
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    episode_runtime_mins: Option<u32>,
+) -> Ranking {
+    rank_with(rows, prefs, behaviour, |c| {
+        reasons_with_runtime(c, request, prefs, episode_runtime_mins)
+    })
+}
+
+/// Filter with `why`, score the survivors and sort them.
+fn rank_with(
+    rows: &[Row],
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    why: impl Fn(&Candidate) -> Vec<String>,
+) -> Ranking {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     for candidate in candidates(rows) {
-        let why = reasons(&candidate, request, prefs);
+        let why = why(&candidate);
         if why.is_empty() {
             let parts = score(&candidate, prefs);
             kept.push(Scored {

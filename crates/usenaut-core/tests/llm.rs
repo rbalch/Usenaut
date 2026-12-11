@@ -22,6 +22,7 @@ use usenaut_core::llm::{
     Advice, AdviceSource, LlmClient, OnCall, OpenAiCompatible, RulesOnlyReason, Tripping,
     Unreachable, advise, banners,
 };
+use usenaut_core::metadata::{Episode, MetadataProvider, ShowMatch};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::rank::{Ranking, Scored, apply_advice, near_ties, rank};
 use usenaut_core::request::{
@@ -1143,6 +1144,31 @@ impl Transport for NoTransport {
     }
 }
 
+/// These tests are about movies, which never ask for metadata.
+struct NoMetadata;
+
+#[async_trait]
+impl MetadataProvider for NoMetadata {
+    async fn find_show(&self, _title: &str, _year: Option<u16>) -> CoreResult<Vec<ShowMatch>> {
+        Err(down())
+    }
+    async fn episodes(&self, _show_id: u32, _season: u32) -> CoreResult<Vec<Episode>> {
+        Err(down())
+    }
+    async fn seasons(&self, _show_id: u32) -> CoreResult<Vec<u32>> {
+        Err(down())
+    }
+    async fn latest_aired_season(&self, _show_id: u32) -> CoreResult<Option<u32>> {
+        Err(down())
+    }
+}
+
+fn down() -> CoreError {
+    CoreError::Metadata {
+        message: "no metadata in these tests".to_owned(),
+    }
+}
+
 struct StillClock;
 
 #[async_trait]
@@ -1177,6 +1203,7 @@ async fn session(
             clock: Arc::new(StillClock),
             home: PathBuf::from("/nonexistent-home"),
             llm,
+            metadata: Arc::new(NoMetadata),
         },
     );
     let s = app.start_get(text, Authorisation::Asked, noop()).await?;

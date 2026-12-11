@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use fake_llm::FakeLlm;
 use serde_json::{Value, json};
-use support::{FakeClock, FakeSearch, FakeTransport, fixture_page};
+use support::{FakeClock, FakeMetadata, FakeSearch, FakeTransport, FixedCalendar, fixture_page};
 use usenaut_core::config::Config;
 use usenaut_core::download::{ProgressEvent, ProgressSink};
 use usenaut_core::easynews::SearchPage;
@@ -105,6 +105,7 @@ fn rig_full(
             clock: Arc::new(FakeClock::new(step_secs)),
             home: tmp.path().join("home"),
             llm,
+            metadata: Arc::new(FakeMetadata::failing()),
         },
     );
     Ok(Rig {
@@ -485,7 +486,7 @@ async fn an_existing_target_is_never_overwritten() -> TestResult {
 #[tokio::test]
 async fn tv_requests_are_not_supported_yet_and_search_nothing() -> TestResult {
     let r = rig("")?;
-    for text in ["babylon 5 s03e01", "babylon 5 s03", "babylon 5 s03e01-e03"] {
+    for text in ["babylon 5 s03", "babylon 5 s03e01-e03"] {
         let err = r
             .app
             .start_get(text, Authorisation::Asked, noop())
@@ -496,6 +497,63 @@ async fn tv_requests_are_not_supported_yet_and_search_nothing() -> TestResult {
         assert!(err.to_string().contains("TV is not supported yet"));
     }
     assert_eq!(r.search.calls(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
+    let today = FixedCalendar(usenaut_core::metadata::Date {
+        year: 2026,
+        month: 12,
+        day: 9,
+    });
+    let show = usenaut_core::metadata::ShowMatch {
+        tvmaze_id: 475,
+        name: "Babylon 5".to_owned(),
+        premiered_year: Some(1993),
+        status: "Ended".to_owned(),
+    };
+    let episode = usenaut_core::metadata::Episode {
+        season: 1,
+        number: 1,
+        name: "Pilot".to_owned(),
+        airdate: Some(usenaut_core::metadata::Calendar::today(&today)),
+        runtime_mins: Some(60),
+        aired: true,
+    };
+    let fakes = [
+        FakeMetadata::failing(),
+        FakeMetadata::no_match(),
+        FakeMetadata::with_show(show, vec![episode]),
+    ];
+    for fake in fakes {
+        let fake = Arc::new(fake);
+        let tmp = tempfile::tempdir()?;
+        let app = Usenaut::new(
+            Config::default(),
+            Secrets {
+                easynews: EasynewsCredentials {
+                    username: "tester".to_owned(),
+                    password: Secret::new("pw-SENTINEL"),
+                },
+                tmdb_api_key: None,
+            },
+            VideoPrefs::defaults()?,
+            Deps {
+                search: Arc::new(FakeSearch::with_page(dune_page()?)),
+                transport: Arc::new(FakeTransport::failing(Vec::new())),
+                clock: Arc::new(FakeClock::new(1)),
+                home: tmp.path().to_path_buf(),
+                llm: None,
+                metadata: fake.clone(),
+            },
+        );
+        let s = app
+            .start_get("dune part two", Authorisation::Asked, noop())
+            .await?;
+        assert!(!s.shortlist.is_empty());
+        assert_eq!(fake.calls(), 0);
+    }
     Ok(())
 }
 
@@ -582,6 +640,7 @@ async fn a_leading_tilde_in_the_movies_directory_is_the_home_directory() -> Test
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().to_path_buf(),
             llm: None,
+            metadata: Arc::new(FakeMetadata::failing()),
         },
     );
     let mut s = app
@@ -680,6 +739,7 @@ async fn rates_for_reports(bytes_done: Vec<u64>) -> Result<Vec<f64>, Box<dyn Err
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().join("home"),
             llm: None,
+            metadata: Arc::new(FakeMetadata::failing()),
         },
     );
     let mut s = app
@@ -777,6 +837,7 @@ async fn a_refusal_when_the_fresh_search_no_longer_lists_the_release_is_release_
             clock: Arc::new(FakeClock::new(1)),
             home: tmp.path().to_path_buf(),
             llm: None,
+            metadata: Arc::new(FakeMetadata::failing()),
         },
     );
     let mut s = app
