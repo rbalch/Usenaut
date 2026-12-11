@@ -8,6 +8,7 @@
 
 mod choice;
 mod naming;
+mod tv;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -26,9 +27,11 @@ use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
 use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
+use crate::metadata::tvmaze::Tvmaze;
+use crate::metadata::{METADATA_UNAVAILABLE_BANNER, MetadataProvider, SystemCalendar};
 use crate::paths::expand_tilde;
 use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, Scored, apply_advice, near_ties, rank};
+use crate::rank::{Ranking, Scored, apply_advice, near_ties};
 use crate::request::{Request, RequestKind, parse_request_llm, refine_overrides, search_text};
 use crate::secrets::{EasynewsCredentials, Secrets};
 
@@ -47,6 +50,8 @@ pub struct Deps {
     pub home: PathBuf,
     /// The LLM adviser; `None` means it is off (`--no-llm`), and nothing is said about it.
     pub llm: Option<Arc<dyn LlmClient>>,
+    /// Show names and episode lists.
+    pub metadata: Arc<dyn MetadataProvider>,
 }
 
 /// What one run may change about how downloads happen.
@@ -89,6 +94,10 @@ impl Deps {
             clock,
             home,
             llm,
+            metadata: Arc::new(Tvmaze::new(
+                &config.metadata.tvmaze_base_url,
+                Arc::new(SystemCalendar),
+            )?),
         })
     }
 }
@@ -140,13 +149,27 @@ struct Found {
     query: String,
     /// The hash of the row `Explain` last described.
     explained: Option<String>,
+    /// What the files are saved and recorded under: the title-cased request for a movie, the
+    /// show's own name for an episode.
     title: String,
     year: Option<u16>,
+    /// The episode asked for, when this is a TV get.
+    tv: Option<tv::TvEpisode>,
     page: SearchPage,
     ranking: Ranking,
     offset: usize,
     /// Who said "go" for this get; history records it.
     auth: Authorisation,
+}
+
+impl Found {
+    /// What kind of thing this is in history: its kind, season and episode.
+    fn media(&self) -> (MediaKind, Option<u32>, Option<u32>) {
+        match &self.tv {
+            Some(tv) => (MediaKind::Tv, Some(tv.season), Some(tv.episode)),
+            None => (MediaKind::Movie, None, None),
+        }
+    }
 }
 
 impl Session {
@@ -248,8 +271,12 @@ impl Usenaut {
         }
     }
 
-    /// Search for `text` and rank what comes back. Movies only for now: an episode or a
-    /// season is `Error::Unsupported`, before any request.
+    /// Search for `text` and rank what comes back. A movie or one TV episode; a season or a
+    /// range of episodes is `Error::Unsupported`, before any request.
+    ///
+    /// An episode is checked against metadata first, and nothing is searched when it fails:
+    /// `NoSuchSeason`, `NoSuchEpisode` or `NotAiredYet`. When metadata cannot answer, the
+    /// request's own title is used, the checks are skipped, and a banner says so.
     ///
     /// With `auth == PreAuthorised`, `on_clear_winner = "auto"` and a clear #1, the winner is
     /// fetched at once (and a failure of that fetch is the error). In every other case the
@@ -265,11 +292,23 @@ impl Usenaut {
         let llm = self.session_llm();
         let parsed = parse_request_llm(text, llm.as_deref()).await;
         let request = parsed.request.clone();
-        if request.kind != RequestKind::Movie {
-            return Err(Error::Unsupported {
-                what: "TV is not supported yet".to_owned(),
-            });
-        }
+        // A movie, or one episode: seasons and ranges of episodes wait for G-11.
+        let episode = match (request.kind, request.season, request.episodes.as_slice()) {
+            (RequestKind::Movie, ..) => None,
+            (RequestKind::Episode, Some(season), [number]) => Some((season, *number)),
+            _ => {
+                return Err(Error::Unsupported {
+                    what: "TV is not supported yet".to_owned(),
+                });
+            }
+        };
+        // The show is resolved, and the episode checked, before anything is searched.
+        let resolved = match episode {
+            Some((season, number)) => {
+                Some(tv::resolve(&*self.deps.metadata, &request, season, number).await?)
+            }
+            None => None,
+        };
         // Easynews is sent the title words, never a clause of limits.
         let query = search_text(&request);
         let page = search_all(
@@ -278,7 +317,14 @@ impl Usenaut {
             SEARCH_PAGES,
         )
         .await?;
-        let ranking = rank(&page.rows, &request, &self.prefs, &self.config.behaviour);
+        let tv = resolved.as_ref().map(|r| r.episode.clone());
+        let ranking = tv::rank_rows(
+            &page.rows,
+            &request,
+            tv.as_ref(),
+            &self.prefs,
+            &self.config.behaviour,
+        );
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
 
         let state = if page.rows.is_empty() {
@@ -313,10 +359,16 @@ impl Usenaut {
                 text: text.to_owned(),
                 query,
                 explained: None,
-                title: naming::title_case(&request.title),
-                year: request
-                    .year
-                    .or_else(|| naming::common_year(&page.rows, &request.title)),
+                title: resolved
+                    .as_ref()
+                    .map_or_else(|| naming::title_case(&request.title), |r| r.title.clone()),
+                year: match &resolved {
+                    Some(r) => r.year,
+                    None => request
+                        .year
+                        .or_else(|| naming::common_year(&page.rows, &request.title)),
+                },
+                tv,
                 page,
                 ranking,
                 offset: 0,
@@ -330,6 +382,12 @@ impl Usenaut {
         session.note_advice();
         for note in parsed.notes {
             session.note(note);
+        }
+        if let Some(r) = resolved.filter(|r| r.degraded) {
+            session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
+            if let Some(why) = r.reason {
+                session.note(format!("TVmaze: {why}"));
+            }
         }
         if session.state == State::Choosing {
             self.look_up_previous(&mut session);
@@ -410,9 +468,10 @@ impl Usenaut {
         let found = &mut session.search;
         let before = found.request.overrides.clone();
         found.request.overrides = before.clone().merge(&refinement.overrides);
-        let ranking = rank(
+        let ranking = tv::rank_rows(
             &found.page.rows,
             &found.request,
+            found.tv.as_ref(),
             &self.prefs,
             &self.config.behaviour,
         );
@@ -455,13 +514,14 @@ impl Usenaut {
         )
     }
 
-    /// Look the movie up in history, and note what was found (or why it could not be).
+    /// Look the movie or episode up in history, and note what was found (or why it could not be).
     fn look_up_previous(&self, session: &mut Session) {
         let Some(history) = &self.history else {
             return;
         };
         let found = &session.search;
-        match history.previous_download(MediaKind::Movie, &found.title, found.year, None, None) {
+        let (kind, season, episode) = found.media();
+        match history.previous_download(kind, &found.title, found.year, season, episode) {
             Ok(previous) => session.previous = previous,
             Err(e) => session.history_warning = Some(e.to_string()),
         }
@@ -543,14 +603,15 @@ impl Usenaut {
             }
         };
         let row = &picked.candidate.row;
+        let (kind, season, episode) = found.media();
         let download = DownloadRecord {
             at,
             choice: choice_id,
-            kind: MediaKind::Movie,
+            kind,
             title: found.title.clone(),
             year: found.year,
-            season: None,
-            episode: None,
+            season,
+            episode,
             path: file.path.clone(),
             size: file.bytes,
             release: format!("{}{}", row.name, row.extension),
@@ -576,14 +637,24 @@ impl Usenaut {
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
         let row = &pick.candidate.row;
-        let root = expand_tilde(&self.config.downloads.movies, &self.deps.home);
-        let mut target = naming::movie_target(
-            &self.config.downloads.templates.movie,
-            &root,
-            &found.title,
-            found.year,
-            &row.extension,
-        );
+        let downloads = &self.config.downloads;
+        let mut target = match &found.tv {
+            Some(tv) => naming::tv_target(
+                &downloads.templates.tv,
+                &expand_tilde(&downloads.tv, &self.deps.home),
+                &found.title,
+                found.year,
+                (tv.season, tv.episode),
+                &row.extension,
+            ),
+            None => naming::movie_target(
+                &downloads.templates.movie,
+                &expand_tilde(&downloads.movies, &self.deps.home),
+                &found.title,
+                found.year,
+                &row.extension,
+            ),
+        };
         target.file = naming::unused_name(&target.dir, &target.file);
         let progress = self.timed(progress);
         let request = |page: &SearchPage, row: &crate::easynews::Row| FetchRequest {

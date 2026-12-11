@@ -124,7 +124,8 @@ impl Stop {
                     percent(bytes_done, total)
                 ),
             },
-            other => Stop::failed(other),
+            // A show's name comes from outside: control characters are replaced.
+            other => Stop::failed(printable(&other.to_string())),
         }
     }
 }
@@ -177,9 +178,10 @@ fn execute(
     let config = Config::load(&dir).map_err(Stop::failed)?;
     let prefs = VideoPrefs::load(&dir).map_err(Stop::failed)?;
     let secrets = Secrets::load(&dir, env).map_err(Stop::failed)?;
-    // HOME matters only where the directory this command uses starts with `~`. (Movies
-    // only, for now; the TV directory joins when `get` serves TV.)
-    let needs_home = config.downloads.movies.starts_with('~');
+    // HOME matters only where a directory this command may use starts with `~`. Either one:
+    // the LLM may read the request as the other kind than the rules would.
+    let needs_home =
+        config.downloads.movies.starts_with('~') || config.downloads.tv.starts_with('~');
     let home = match env("HOME").filter(|h| !h.is_empty()) {
         Some(h) => PathBuf::from(h),
         None if needs_home => {
@@ -628,6 +630,38 @@ mod tests {
             bytes_done: done,
             total,
             bytes_per_sec: 2048.0,
+        }
+    }
+
+    #[test]
+    fn a_show_name_in_an_error_is_printed_without_its_control_characters() {
+        let hostile = "Evil\u{1b}[31m\u{7}Show\nnext";
+        let errors = [
+            Error::NoSuchEpisode {
+                show: hostile.to_owned(),
+                season: 1,
+                episode: 9,
+                first: 1,
+                last: 2,
+            },
+            Error::NoSuchSeason {
+                show: hostile.to_owned(),
+                season: 9,
+                first: 1,
+                last: 2,
+            },
+            Error::NotAiredYet {
+                show: hostile.to_owned(),
+                season: 1,
+                episode: 1,
+                airs: None,
+            },
+        ];
+        for e in errors {
+            let stop = Stop::from_error(e);
+            assert_eq!(stop.code, 1);
+            assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
+            assert!(stop.line.contains("Evil?[31m?Show?next"), "{:?}", stop.line);
         }
     }
 

@@ -22,6 +22,11 @@
 //! prints `served <n> bytes <from>-<to>` to stderr as it is built. Throttling is per request,
 //! so a download made of many small `Range` requests lands chunk by chunk.
 //!
+//! TVmaze: `GET /search/shows?q=<text>` answers `search-<slug>.json` and
+//! `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, both from
+//! `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, trimmed, spaces turned
+//! to `-`); a missing file is a 404.
+//!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
 //!
@@ -129,6 +134,50 @@ impl Respond for Fixtures {
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The recorded TVmaze responses.
+fn tvmaze_dir() -> PathBuf {
+    repo_root().join("docs/specs/get/fixtures/tvmaze")
+}
+
+/// A recorded TVmaze response, or a 404 when there is none (or the name could name another
+/// file: only letters, digits and `-` are looked up).
+fn tvmaze_file(name: &str) -> ResponseTemplate {
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    match std::fs::read_to_string(tvmaze_dir().join(name)) {
+        Ok(body) if plain => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        _ => ResponseTemplate::new(404),
+    }
+}
+
+/// `GET /search/shows?q=<text>`: `search-<slug>.json`, the slug being the text lower-cased,
+/// trimmed, with spaces turned to `-`.
+struct TvmazeSearch;
+
+impl Respond for TvmazeSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let slug = q.trim().to_lowercase().replace(' ', "-");
+        tvmaze_file(&format!("search-{slug}.json"))
+    }
+}
+
+/// `GET /shows/<id>/episodes`: `show-<id>-episodes.json`.
+struct TvmazeEpisodes;
+
+impl Respond for TvmazeEpisodes {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().split('/').nth(2).unwrap_or_default();
+        tvmaze_file(&format!("show-{id}-episodes.json"))
+    }
 }
 
 /// What a download serves, by the row's hash: its `rawSize` divided by `--scale`.
@@ -386,6 +435,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             routes: routes.llm,
             off: llm_off,
         })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/shows"))
+        .respond_with(TvmazeSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/shows/[0-9]+/episodes$"))
+        .respond_with(TvmazeEpisodes)
         .mount(&server)
         .await;
 

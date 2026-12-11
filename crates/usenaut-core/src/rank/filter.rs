@@ -47,6 +47,24 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
     out
 }
 
+/// `reasons`, plus `too short for the episode` for a row under half of `episode_runtime_mins`.
+/// TVmaze's runtime is the slot length, which a release runs shorter than, so this is a floor
+/// only: nothing is dropped for being long, and nothing without a runtime on either side.
+pub fn reasons_with_runtime(
+    c: &Candidate,
+    request: &Request,
+    prefs: &VideoPrefs,
+    episode_runtime_mins: Option<u32>,
+) -> Vec<String> {
+    let mut out = reasons(c, request, prefs);
+    if let (Some(secs), Some(mins)) = (c.runtime_secs, episode_runtime_mins)
+        && secs.saturating_mul(2) < u64::from(mins) * 60
+    {
+        out.push("too short for the episode".to_owned());
+    }
+    out
+}
+
 /// Does the user's own wording (`not 4k`, `under 10gb`) rule `c` out? A row whose resolution
 /// is unknown is never excluded by a resolution limit. 480 stands for SD: every known
 /// resolution below 720.

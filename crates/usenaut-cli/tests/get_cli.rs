@@ -246,8 +246,14 @@ fn run_setup(
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n[downloads]\n{}{extra_config}",
+            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n[downloads]\n{}{}{extra_config}",
             uri.replace("127.0.0.1", setup.base_host),
+            // Likewise `tv`: a `~` default would need HOME for every run.
+            if extra_config.starts_with("tv") {
+                String::new()
+            } else {
+                format!("tv = \"{}/tv\"\n", cfg.path().display())
+            },
             // An `extra_config` that sets `movies` itself replaces the temp directory.
             if extra_config.starts_with("movies") {
                 String::new()
@@ -800,6 +806,13 @@ fn home_is_needed_only_when_a_directory_starts_with_a_tilde() -> TestResult {
     assert_eq!(o.files().len(), 1);
 
     let o = go_with_home("movies = \"~/m\"\n", Farm::Serves, &pick, "", false, None)?;
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("HOME is not set"), "{}", o.err);
+    assert!(o.files().is_empty());
+
+    // The TV directory counts too, whatever kind of request this is: a request the rules
+    // read as a movie may still be reclassified, and must not write relative to the cwd.
+    let o = go_with_home("tv = \"~/t\"\n", Farm::Serves, &pick, "", false, None)?;
     assert_eq!(o.code, 1);
     assert!(o.err.contains("HOME is not set"), "{}", o.err);
     assert!(o.files().is_empty());
