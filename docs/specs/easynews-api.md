@@ -24,7 +24,7 @@ User-Agent: <always send one>
 
 | Param | Value used | Meaning |
 |---|---|---|
-| `gps` | the query | Keywords, matched against filename and subject. **Stemmed and fuzzy.** |
+| `gps` | the query | Keywords, matched against filename and subject. **Stemmed and fuzzy.** Live probe 2026-12-11: a `:` anywhere gets an HTTP 200 with an empty body, and a `?` gets zero rows. Usenaut sends no special characters (apostrophes deleted, every other non-alphanumeric a space); stripping cost nothing, since `S.W.A.T.` and `S W A T` return the same rows, `Greys Anatomy` finds `Greys.Anatomy.*`, and `Marvels Agents of S.H.I.E.L.D.` finds `Marvel's …`. |
 | `fty[]` | `VIDEO` / `AUDIO` / `ARCHIVE` | File type. Always set it; without it, archives bury videos. |
 | `fex` | `m4v,3gp,mov,divx,xvid,wmv,avi,mpg,mpeg,mp4,mkv,avc,flv,webm` | Extension filter (video). |
 | `pno`, `pby` | `1`…, `250` | 1-based page and page size. 250 works. |

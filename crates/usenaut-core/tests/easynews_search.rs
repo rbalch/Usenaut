@@ -491,3 +491,82 @@ async fn search_all_appends_later_pages_and_reports_the_last_page_fetched() -> T
     assert_eq!(sleeps, 2, "requests 2 and 3 are throttled");
     Ok(()) // expect(1) on each pno mock proves exactly three requests
 }
+
+/// Search for `text` against a server that only answers when `gps` is exactly `expected`.
+async fn search_expecting_gps(text: &str, expected: &str) -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(SEARCH_PATH))
+        .and(query_param("gps", expected))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(fixture("search-empty.json")?, "text/html"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(&server, Arc::default())?
+        .search(&SearchQuery::new(text, FileType::Video))
+        .await?;
+    Ok(()) // the mock's expect(1) is verified when the server drops
+}
+
+#[tokio::test]
+async fn gps_drops_a_colon() -> TestResult {
+    search_expecting_gps(
+        "Transformers: Rescue Bots Academy s01",
+        "Transformers Rescue Bots Academy s01",
+    )
+    .await?;
+    search_expecting_gps("a:b", "a b").await
+}
+
+#[tokio::test]
+async fn gps_drops_a_question_mark() -> TestResult {
+    search_expecting_gps(
+        "Whose Line Is It Anyway? s01",
+        "Whose Line Is It Anyway s01",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn gps_deletes_apostrophes_and_spaces_out_other_punctuation() -> TestResult {
+    search_expecting_gps(
+        "Grey's Anatomy & \"S.W.A.T.\" - x",
+        "Greys Anatomy S W A T x",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn gps_keeps_unicode_letters_and_deletes_a_curly_apostrophe() -> TestResult {
+    search_expecting_gps("Marvel’s Pokémon (2019)", "Marvels Pokémon 2019").await
+}
+
+#[tokio::test]
+async fn gps_deletes_every_apostrophe_variant() -> TestResult {
+    search_expecting_gps("Grey‘s", "Greys").await?;
+    search_expecting_gps("Greyʼs", "Greys").await
+}
+
+#[tokio::test]
+async fn gps_leaves_plain_text_unchanged() -> TestResult {
+    search_expecting_gps("dune part two", "dune part two").await
+}
+
+#[tokio::test]
+async fn an_empty_or_blank_body_is_a_parse_error_that_says_empty() -> TestResult {
+    for body in ["", "  \n\t "] {
+        let err = search_status_body(200, body).await?;
+        assert!(
+            matches!(err, usenaut_core::Error::EasynewsParse { .. }),
+            "{body:?}: {err}"
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains("empty") && !shown.contains("Eof"),
+            "{body:?}: {shown}"
+        );
+    }
+    Ok(())
+}
