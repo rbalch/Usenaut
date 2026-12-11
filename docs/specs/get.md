@@ -132,6 +132,17 @@ usenaut-core
 - Starting weights and size bands: the human tunes them after real use (carried from
   `first-slice`).
 - The meaning of `u`, `gx`, `sb`, `spamf`, `sS` (carried; low priority).
+- **Smart search (the next plan, raised 2026-12-10).** When the rules come back thin or in
+  the wrong shape (no seasons, overall episode numbers, alternate titles, date-numbered
+  shows), the local model reads what came back and proposes the next search or numbering
+  mapping; code checks each proposal against a search, TVmaze/TMDB or the parsed release;
+  at most ~3 extra searches; it says what it worked out (the human chose this shape,
+  2026-12-10; details settle at planning). First case: *Transformers: Rescue
+  Bots Academy* (TVmaze: 2 seasons of 52). Fixtures come from the human's live tests after
+  this epic lands (P-1210-rules-first-the-small-model-when-they-fail).
+- Multi-episode files (`S05E01E02`) and season packs are not mapped to episodes (G-11).
+- The 1 MiB TVmaze body cap degrades shows past ~1200 episodes; a long-running MCP server
+  will need a TTL on the per-client episode cache (G-10 review).
 
 ## Epic branch
 
