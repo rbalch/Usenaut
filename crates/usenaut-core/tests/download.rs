@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use usenaut_core::download::{
 use usenaut_core::easynews::Clock;
 use usenaut_core::error::Error as CoreError;
 use usenaut_core::secrets::{EasynewsCredentials, Secret};
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -43,6 +44,8 @@ enum Mode {
     Overlong,
     /// One byte fewer than the range asked for, under the right `Content-Range`.
     Short,
+    /// Honours `Range` for this many requests, then answers every ranged one with a 200.
+    IgnoresAfter(usize),
 }
 
 type Delay = Arc<dyn Fn(u64) -> Duration + Send + Sync>;
@@ -51,12 +54,26 @@ fn no_delay() -> Delay {
     Arc::new(|_| Duration::ZERO)
 }
 
+/// When the farm refuses with a 403, counting its requests from 1.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// Only the Nth request.
+    Once(usize),
+    /// The Nth request and every one after.
+    From(usize),
+}
+
 struct Farm {
     data: Arc<Vec<u8>>,
     mode: Mode,
     delay: Delay,
     arrivals: Arc<Mutex<Vec<Instant>>>,
     status: Option<u16>,
+    refusal: Option<Refusal>,
+    seen: AtomicUsize,
+    /// Serves behind Basic auth (a first hop that holds the bytes itself) rather than
+    /// refusing it (a farm).
+    wants_auth: bool,
 }
 
 fn parse_range(h: &str) -> Option<(u64, u64)> {
@@ -73,11 +90,17 @@ fn range_of(r: &Request) -> Option<(u64, u64)> {
 
 impl Respond for Farm {
     fn respond(&self, r: &Request) -> ResponseTemplate {
-        if r.headers.contains_key("authorization") {
+        if r.headers.contains_key("authorization") != self.wants_auth {
             return ResponseTemplate::new(401);
         }
         if let Some(status) = self.status {
             return ResponseTemplate::new(status);
+        }
+        let nth = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.refusal {
+            Some(Refusal::Once(n)) if nth == n => return ResponseTemplate::new(403),
+            Some(Refusal::From(n)) if nth >= n => return ResponseTemplate::new(403),
+            _ => {}
         }
         if let Ok(mut a) = self.arrivals.lock() {
             a.push(Instant::now());
@@ -86,6 +109,7 @@ impl Respond for Farm {
         let whole = || ResponseTemplate::new(200).set_body_bytes(self.data.as_ref().clone());
         match (range_of(r), self.mode) {
             (None, _) | (Some(_), Mode::IgnoresRange) => whole(),
+            (Some(_), Mode::IgnoresAfter(n)) if nth > n => whole(),
             (Some(_), Mode::Answers416) => ResponseTemplate::new(416),
             (Some((a, _)), Mode::FailsFrom(from)) if a >= from => ResponseTemplate::new(500),
             (Some((a, b)), Mode::Overlong | Mode::Short) => {
@@ -100,10 +124,12 @@ impl Respond for Farm {
                     .insert_header("Content-Range", format!("bytes {a}-{b}/{total}").as_str())
                     .set_body_bytes(bytes)
             }
-            (Some((a, _)), Mode::Ranged | Mode::FailsFrom(_)) if a >= total => {
+            (Some((a, _)), Mode::Ranged | Mode::FailsFrom(_) | Mode::IgnoresAfter(_))
+                if a >= total =>
+            {
                 ResponseTemplate::new(416)
             }
-            (Some((a, b)), Mode::Ranged | Mode::FailsFrom(_)) => {
+            (Some((a, b)), Mode::Ranged | Mode::FailsFrom(_) | Mode::IgnoresAfter(_)) => {
                 let b = b.min(total - 1);
                 ResponseTemplate::new(206)
                     .insert_header("Content-Range", format!("bytes {a}-{b}/{total}").as_str())
@@ -121,32 +147,72 @@ struct Rig {
 }
 
 async fn rig_with(data: Vec<u8>, mode: Mode, delay: Delay, status: Option<u16>) -> Rig {
+    rig_full(data, mode, delay, status, None, false).await
+}
+
+/// A farm that refuses with 403 per `refusal`, behind a first hop that redirects to it.
+async fn rig_refusing(total: u64, refusal: Refusal) -> Rig {
+    rig_full(
+        body(total),
+        Mode::Ranged,
+        no_delay(),
+        None,
+        Some(refusal),
+        false,
+    )
+    .await
+}
+
+/// A first hop that serves the bytes itself, with no redirect; `/farm/` is never used.
+async fn rig_direct(total: u64) -> Rig {
+    rig_full(body(total), Mode::Ranged, no_delay(), None, None, true).await
+}
+
+async fn rig_full(
+    data: Vec<u8>,
+    mode: Mode,
+    delay: Delay,
+    status: Option<u16>,
+    refusal: Option<Refusal>,
+    direct: bool,
+) -> Rig {
     let server = MockServer::start().await;
     let farm_base = server.uri();
-    Mock::given(method("GET"))
-        .and(path_regex("^/dl/"))
-        .respond_with(move |r: &Request| {
-            if !r.headers.contains_key("authorization") {
-                return ResponseTemplate::new(401);
-            }
-            ResponseTemplate::new(302).insert_header(
-                "Location",
-                format!("{farm_base}/farm/f.mkv?sig={FARM_SIG}").as_str(),
-            )
-        })
-        .mount(&server)
-        .await;
+    if !direct {
+        Mock::given(method("GET"))
+            .and(path_regex("^/dl/"))
+            .respond_with(move |r: &Request| {
+                if !r.headers.contains_key("authorization") {
+                    return ResponseTemplate::new(401);
+                }
+                ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{farm_base}/farm/f.mkv?sig={FARM_SIG}").as_str(),
+                )
+            })
+            .mount(&server)
+            .await;
+    }
     let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::default();
     let total = data.len() as u64;
+    let farm = Farm {
+        data: Arc::new(data),
+        mode,
+        delay,
+        arrivals: arrivals.clone(),
+        status,
+        refusal,
+        seen: AtomicUsize::new(0),
+        wants_auth: direct,
+    };
+    let at = if direct {
+        path_regex("^/dl/")
+    } else {
+        path_regex("^/farm/f.mkv$")
+    };
     Mock::given(method("GET"))
-        .and(path("/farm/f.mkv"))
-        .respond_with(Farm {
-            data: Arc::new(data),
-            mode,
-            delay,
-            arrivals: arrivals.clone(),
-            status,
-        })
+        .and(at)
+        .respond_with(farm)
         .mount(&server)
         .await;
     Rig {
@@ -196,6 +262,16 @@ impl Rig {
             .filter(|r| r.url.path().starts_with("/farm/"))
             .filter_map(range_of)
             .collect())
+    }
+
+    /// How many requests reached paths under `prefix` (`/dl/` the first hop, `/farm/` the farm).
+    async fn hits(&self, prefix: &str) -> Result<usize, Box<dyn Error>> {
+        Ok(self
+            .seen()
+            .await?
+            .iter()
+            .filter(|r| r.url.path().starts_with(prefix))
+            .count())
     }
 
     /// Bytes the ranged farm requests asked for, clipped to the file.
@@ -998,5 +1074,223 @@ async fn a_cancel_handle_resolves_for_every_clone_once_cancelled() -> TestResult
     // Already cancelled: resolves at once, and a fresh handle is its own state.
     tokio::time::timeout(Duration::from_secs(5), clone.cancelled()).await?;
     assert!(!CancelHandle::default().is_cancelled());
+    Ok(())
+}
+
+const SEGMENTS: usize = 4;
+
+#[tokio::test]
+async fn farm_url_is_fetched_once_per_worker_and_the_farm_serves_every_chunk() -> TestResult {
+    let rig = rig(20 * MIB, Mode::Ranged).await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(SEGMENTS as u32)?
+        .fetch(rig.request(tmp.path()), noop())
+        .await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(20 * MIB));
+    let first = rig.hits("/dl/").await?;
+    assert!(
+        (1..=SEGMENTS).contains(&first),
+        "first hop hit {first} times for 20 chunks"
+    );
+    assert_eq!(rig.hits("/farm/").await?, 20, "the farm serves every chunk");
+    Ok(())
+}
+
+/// Guard, already true today: the farm never receives credentials.
+#[tokio::test]
+async fn farm_never_receives_an_authorization_header() -> TestResult {
+    let rig = rig(8 * MIB, Mode::Ranged).await;
+    let tmp = tempfile::tempdir()?;
+    transport(SEGMENTS as u32)?
+        .fetch(rig.request(tmp.path()), noop())
+        .await?;
+    let seen = rig.seen().await?;
+    assert!(seen.iter().any(|r| r.url.path().starts_with("/farm/")));
+    for r in seen.iter().filter(|r| r.url.path().starts_with("/farm/")) {
+        assert!(!r.headers.contains_key("authorization"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn farm_refusing_once_mid_download_costs_one_more_first_hop_and_still_completes() -> TestResult
+{
+    let rig = rig_refusing(20 * MIB, Refusal::Once(9)).await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(SEGMENTS as u32)?
+        .fetch(rig.request(tmp.path()), noop())
+        .await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(20 * MIB));
+    let first = rig.hits("/dl/").await?;
+    assert!(
+        (2..=2 * SEGMENTS).contains(&first),
+        "first hop hit {first} times"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn farm_refusing_from_the_nth_request_fails_stale_with_no_loop() -> TestResult {
+    let rig = rig_refusing(20 * MIB, Refusal::From(6)).await;
+    let tmp = tempfile::tempdir()?;
+    let err = transport(SEGMENTS as u32)?
+        .fetch(rig.request(tmp.path()), noop())
+        .await
+        .err()
+        .ok_or("a farm that refuses for good must fail")?;
+    assert!(matches!(err, CoreError::AuthOrStaleSig), "{err:?}");
+    let first = rig.hits("/dl/").await?;
+    assert!(
+        first <= 2 * SEGMENTS,
+        "first hop hit {first} times, over 2 x segments"
+    );
+    Ok(())
+}
+
+/// Guard: with no redirect nothing is cached, so every chunk takes the first hop.
+#[tokio::test]
+async fn farm_free_first_hop_that_serves_bytes_itself_is_used_for_every_chunk() -> TestResult {
+    let rig = rig_direct(6 * MIB).await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(SEGMENTS as u32)?
+        .fetch(rig.request(tmp.path()), noop())
+        .await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(6 * MIB));
+    assert_eq!(rig.hits("/dl/").await?, 6);
+    assert_eq!(rig.hits("/farm/").await?, 0);
+    Ok(())
+}
+
+/// Guard: the cached farm URL's sig reaches no error text and no sidecar.
+#[tokio::test]
+async fn farm_sig_stays_out_of_errors_and_the_sidecar_when_the_cached_url_is_refused() -> TestResult
+{
+    let rig = rig_refusing(20 * MIB, Refusal::From(6)).await;
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("m");
+    let err = transport(SEGMENTS as u32)?
+        .fetch(rig.request(&dest), noop())
+        .await
+        .err()
+        .ok_or("a farm that refuses for good must fail")?;
+    // Chunks landed before the refusal, so a sidecar is there to check.
+    assert!(state_of(&dest).exists(), "no sidecar to check");
+    let mut texts = vec![
+        format!("{err}"),
+        format!("{err:?}"),
+        names(&dest)?.join("\n"),
+    ];
+    texts.push(std::fs::read_to_string(state_of(&dest))?);
+    for text in texts {
+        for needle in [SIG, FARM_SIG, "sig=", "http", "pw-SECRET"] {
+            assert!(!text.contains(needle), "{needle} leaked into {text:?}");
+        }
+    }
+    Ok(())
+}
+
+/// One worker, so the refusal is hers alone: forgetting the failed URL costs exactly one
+/// more first hop.
+#[tokio::test]
+async fn farm_refused_once_with_one_worker_goes_back_to_the_first_hop_exactly_once() -> TestResult {
+    let rig = rig_refusing(6 * MIB, Refusal::Once(3)).await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(1)?.fetch(rig.request(tmp.path()), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(6 * MIB));
+    assert_eq!(rig.hits("/dl/").await?, 2);
+    // The refused chunk is asked of the farm twice; the others once.
+    assert_eq!(rig.hits("/farm/").await?, 7);
+    Ok(())
+}
+
+/// A cached URL that stops honouring `Range` (a 200 with the whole body) sends the download
+/// back to one plain stream, as a first hop that does so would.
+#[tokio::test]
+async fn farm_that_stops_honouring_range_after_the_first_chunk_falls_back_to_one_stream()
+-> TestResult {
+    let rig = rig_with(body(3 * MIB), Mode::IgnoresAfter(1), no_delay(), None).await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(1)?.fetch(rig.request(tmp.path()), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(3 * MIB));
+    let unranged = rig
+        .seen()
+        .await?
+        .iter()
+        .filter(|r| r.url.path().starts_with("/farm/") && range_of(r).is_none())
+        .count();
+    assert_eq!(unranged, 1, "one plain stream from the start");
+    Ok(())
+}
+
+/// A farm that serves exactly one `Range` request over a plain socket and is then gone: the
+/// listener is closed before the answer is written, so the next connection is refused.
+fn one_shot_farm(data: Vec<u8>) -> Result<String, Box<dyn Error>> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let total = data.len() as u64;
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        drop(listener);
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match socket.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_lowercase();
+        let Some((a, b)) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("range: "))
+            .and_then(parse_range)
+        else {
+            return;
+        };
+        let b = b.min(total - 1);
+        let chunk = &data[a as usize..=b as usize];
+        let reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            chunk.len()
+        );
+        // Ignored on purpose: a client that hung up has nothing more to hear.
+        let _ = socket.write_all(reply.as_bytes());
+        let _ = socket.write_all(chunk);
+    });
+    Ok(format!("http://{addr}/farm/f.mkv?sig={FARM_SIG}"))
+}
+
+/// A cached URL whose host is gone goes back through the first hop, which names a working farm.
+#[tokio::test]
+async fn farm_that_cannot_be_connected_to_goes_back_through_the_first_hop() -> TestResult {
+    let rig = rig(3 * MIB, Mode::Ranged).await;
+    // The first redirect, and only the first, points at the one-shot farm.
+    let first_farm = one_shot_farm(body(3 * MIB))?;
+    Mock::given(method("GET"))
+        .and(path_regex("^/dl/"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(302).insert_header("Location", first_farm.as_str())
+        })
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    let tmp = tempfile::tempdir()?;
+    let fetched = transport(1)?.fetch(rig.request(tmp.path()), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(3 * MIB));
+    assert_eq!(
+        rig.hits("/dl/").await?,
+        2,
+        "back through the first hop once"
+    );
+    assert_eq!(
+        rig.hits("/farm/").await?,
+        2,
+        "the working farm took the rest"
+    );
     Ok(())
 }
