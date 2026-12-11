@@ -1005,6 +1005,7 @@ fn tv_prefs(min_primary_coverage: f64) -> TvPrefs {
         min_size_gb: None,
         max_size_gb: None,
         min_primary_coverage,
+        coverage_tolerance: 0.1,
     }
 }
 
@@ -1594,5 +1595,223 @@ fn two_plans_never_print_the_same_summary() -> Result<(), Box<dyn Error>> {
     let rows = pool(&[("AAA", &[1], G, 50), ("BBB", &[1], G, 40)])?;
     let plans = plan_season(&rows, &[1], &tv_prefs(1.0), 5);
     assert_eq!(plans[0].summary, "1/1 from aaa WEB-DL h264");
+    Ok(())
+}
+
+// --- G-18: coverage tiers and plan labels -----------------------------------------------------
+
+/// The leading `N/M` count of each plan, in rank order.
+fn counts(plans: &[usenaut_core::get::SeasonPlan]) -> Vec<String> {
+    plans
+        .iter()
+        .map(|p| p.summary.split(' ').next().unwrap_or("").to_owned())
+        .collect()
+}
+
+fn range(from: u32, to: u32) -> Vec<u32> {
+    (from..=to).collect()
+}
+
+/// Three releases over 52 episodes: 23 (low score), 22 (high score), 18 (highest score).
+fn rescue_pool() -> Result<BTreeMap<u32, Vec<Scored>>, serde_json::Error> {
+    pool(&[
+        ("AAA", &range(1, 23), G, 10),
+        ("BBB", &range(1, 22), G, 90),
+        ("CCC", &range(1, 18), G, 95),
+    ])
+}
+
+#[test]
+fn coverage_tier_near_equal_coverage_is_decided_by_score() -> TestResult {
+    let aired = range(1, 52);
+    let plans = plan_season(&rescue_pool()?, &aired, &tv_prefs(1.0), 5);
+    assert_eq!(counts(&plans), ["22/52", "23/52", "18/52"]);
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_zero_tolerance_ranks_by_count_as_before() -> TestResult {
+    let aired = range(1, 52);
+    let mut prefs = tv_prefs(1.0);
+    prefs.coverage_tolerance = 0.0;
+    let plans = plan_season(&rescue_pool()?, &aired, &prefs, 5);
+    assert_eq!(counts(&plans), ["23/52", "22/52", "18/52"]);
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_far_below_the_best_ranks_by_count_whatever_the_score() -> TestResult {
+    let aired = range(1, 52);
+    let rows = pool(&[("AAA", &range(1, 23), G, 10), ("DDD", &range(1, 10), G, 99)])?;
+    let plans = plan_season(&rows, &aired, &tv_prefs(1.0), 5);
+    assert_eq!(counts(&plans), ["23/52", "10/52"]);
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_rounding_does_not_push_an_exact_boundary_out() -> TestResult {
+    // (1 - 0.7) * 10 is 3.0000000000000004 in floating point; 3 of 10 is still near.
+    let aired = range(1, 20);
+    let rows = pool(&[
+        ("AAA", &range(1, 10), G, 10),
+        ("BBB", &range(1, 3), G, 90),
+        ("CCC", &range(1, 2), G, 99),
+    ])?;
+    let mut prefs = tv_prefs(1.0);
+    prefs.coverage_tolerance = 0.7;
+    let plans = plan_season(&rows, &aired, &prefs, 5);
+    assert_eq!(counts(&plans), ["3/20", "10/20", "2/20"]);
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_full_coverage_beats_every_non_full_release() -> TestResult {
+    let aired = range(1, 10);
+    let rows = pool(&[
+        ("FULL", &range(1, 10), G, 1),
+        ("NEAR", &range(1, 9), G, 99),
+        ("FAR", &range(1, 5), G, 99),
+    ])?;
+    let plans = plan_season(&rows, &aired, &tv_prefs(1.0), 5);
+    assert_eq!(counts(&plans), ["10/10", "9/10", "5/10"]);
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_with_every_release_full_the_plans_rank_by_score() -> TestResult {
+    let aired = range(1, 4);
+    let rows = pool(&[
+        ("AAA", &range(1, 4), G, 10),
+        ("BBB", &range(1, 4), G, 90),
+        ("CCC", &range(1, 4), 2 * G, 50),
+    ])?;
+    let plans = plan_season(&rows, &aired, &tv_prefs(1.0), 5);
+    let from: Vec<&str> = plans.iter().map(|p| p.summary.as_str()).collect();
+    assert_eq!(
+        from,
+        [
+            "4/4 from bbb WEB-DL h264",
+            "4/4 from ccc WEB-DL h264",
+            "4/4 from aaa WEB-DL h264"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn coverage_tier_tolerance_must_be_a_fraction_and_defaults_to_a_tenth() -> TestResult {
+    assert_eq!(VideoPrefs::defaults()?.tv.coverage_tolerance, 0.1);
+    let set = VideoPrefs::from_toml_str("[tv]\nmin_primary_coverage = 0.8\n")?;
+    assert_eq!(set.tv.coverage_tolerance, 0.1);
+    let set = VideoPrefs::from_toml_str("[tv]\ncoverage_tolerance = 0.25\n")?;
+    assert_eq!(set.tv.coverage_tolerance, 0.25);
+    for bad in ["1.5", "-0.1"] {
+        let err = VideoPrefs::from_toml_str(&format!("[tv]\ncoverage_tolerance = {bad}\n"))
+            .err()
+            .ok_or("expected a prefs error")?;
+        assert!(
+            err.to_string().contains("tv.coverage_tolerance"),
+            "{bad}: {err}"
+        );
+    }
+    Ok(())
+}
+
+/// A candidate for episode `n` of a season, optionally with a resolution, 1 Mb/s.
+fn plain(name: &str, poster: &str, xres: Option<u32>) -> Result<Candidate, serde_json::Error> {
+    let mut json = serde_json::json!({
+        "hash": format!("{name}-{poster}"), "fn": name, "extension": ".mkv",
+        "rawSize": 1_000_000_u64 * 1000 / 8, "runtime": 1000, "sig": "s",
+        "poster": poster, "vcodec": "H264",
+    });
+    if let (Some(x), Some(map)) = (xres, json.as_object_mut()) {
+        map.insert("xres".to_owned(), x.into());
+    }
+    Ok(Candidate::from_row(&serde_json::from_value::<Row>(json)?))
+}
+
+/// One plan line for each `(poster, xres)` release covering `eps[i]` episodes of a season of 4.
+fn plans_of(
+    releases: &[(&str, Option<u32>, u32)],
+    name: impl Fn(u32) -> String,
+) -> Result<Vec<usenaut_core::get::SeasonPlan>, serde_json::Error> {
+    let mut rows: BTreeMap<u32, Vec<Scored>> = BTreeMap::new();
+    for (i, (poster, xres, covers)) in releases.iter().enumerate() {
+        for n in 1..=*covers {
+            let c = plain(&name(n), poster, *xres)?;
+            rows.entry(n)
+                .or_default()
+                .push(scored_candidate(c, 90 - i as i32));
+        }
+    }
+    Ok(plan_season(&rows, &[1, 2, 3, 4], &tv_prefs(1.0), 5))
+}
+
+fn from_text(plan: &usenaut_core::get::SeasonPlan) -> &str {
+    plan.summary
+        .split_once(" from ")
+        .map_or("", |(_, rest)| rest.split(" + ").next().unwrap_or(""))
+}
+
+#[test]
+fn read_apart_plans_that_differ_only_in_resolution_despite_different_fills() -> TestResult {
+    let plans = plans_of(&[("a", Some(1920), 3), ("a", None, 2)], |n| {
+        format!("Show.S01E0{n}.WEB-DL.x264-webtube")
+    })?;
+    assert_eq!(plans.len(), 2);
+    assert_ne!(from_text(&plans[0]), from_text(&plans[1]), "{plans:?}");
+    let hd = plans
+        .iter()
+        .find(|p| p.summary.contains("1080p"))
+        .ok_or("no plan shows 1080p")?;
+    assert!(hd.summary.contains("webtube"), "{}", hd.summary);
+    Ok(())
+}
+
+#[test]
+fn read_apart_throwaway_uploaders_are_unknown_in_short_and_a_local_part_in_full() -> TestResult {
+    let one = plans_of(&[("nqhwlvxii0hcy@ngpost.com", None, 2)], |n| {
+        format!("Show 1x0{n}")
+    })?;
+    assert_eq!(one[0].summary, "2/4 from unknown uploader h264");
+    let two = plans_of(
+        &[
+            ("nqhwlvxii0hcy@ngpost.com", None, 3),
+            ("x7rcoedkrtd2p@ngpost.com", None, 2),
+        ],
+        |n| format!("Show 1x0{n}"),
+    )?;
+    assert_eq!(two.len(), 2);
+    assert!(
+        from_text(&two[0]).contains("uploader nqhwlvxii0hc "),
+        "{:?}",
+        two[0]
+    );
+    assert!(
+        from_text(&two[1]).contains("uploader x7rcoedkrtd2 "),
+        "{:?}",
+        two[1]
+    );
+    assert!(!two.iter().any(|p| p.summary.contains("unknown uploader")));
+    assert_ne!(from_text(&two[0]), from_text(&two[1]));
+    Ok(())
+}
+
+#[test]
+fn read_apart_a_display_name_is_used_and_a_bare_name_is_unchanged() -> TestResult {
+    let named = plans_of(&[("bob <b@x.y>", None, 4)], |n| format!("Show 1x0{n}"))?;
+    assert_eq!(named[0].summary, "4/4 from bob h264");
+    let plain_name = plans_of(&[("alice", None, 4)], |n| format!("Show 1x0{n}"))?;
+    assert_eq!(plain_name[0].summary, "4/4 from alice h264");
+    // The display name also survives the full form.
+    let both = plans_of(
+        &[("bob <b@x.y>", None, 4), ("bob <b@x.y>", Some(1920), 3)],
+        |n| format!("Show 1x0{n}"),
+    )?;
+    assert!(
+        both.iter().all(|p| from_text(p).starts_with("bob ")),
+        "{both:?}"
+    );
+    assert!(!both.iter().any(|p| p.summary.contains("<")));
     Ok(())
 }

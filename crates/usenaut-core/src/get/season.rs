@@ -70,7 +70,9 @@ fn best(rows: &[Scored]) -> Option<&Scored> {
 /// Each release key (see [`sister_key`]) is scored by how many of the `aired` episodes it
 /// covers, then by its mean row score. A key covering at least `prefs.min_primary_coverage` of
 /// the aired episodes counts as covering all of them, so among those the better mean score
-/// wins; keys that do not are ordered by coverage first. Ties go to the larger total size,
+/// wins. Next come the keys not full but covering at least `1 - prefs.coverage_tolerance` of
+/// the best such key's episodes, also by mean score; the rest are ordered by coverage first.
+/// Ties go to the larger total size,
 /// then the key's name, so the order never depends on the input order. A plan takes its key's
 /// row for each episode the key covers, fills the others with that episode's own top row, and
 /// lists as missing the episodes with no row at all. Rows of episodes not in `aired` are
@@ -108,12 +110,25 @@ pub fn plan_season(
         .collect();
     let all = aired.len();
     let full = |k: &Candidacy| k.rows.len() as f64 / all as f64 >= prefs.min_primary_coverage;
+    // The best coverage among the releases that are not full, taken once, before sorting.
+    let best_short = keys.iter().filter(|k| !full(k)).map(|k| k.rows.len()).max();
+    let near = |k: &Candidacy| {
+        best_short.is_some_and(|best| {
+            k.rows.len() as f64 + 1e-9 >= (1.0 - prefs.coverage_tolerance) * best as f64
+        })
+    };
+    // 0: full; 1: not full but near the best that is not; 2: the rest.
+    let tier = |k: &Candidacy| match (full(k), near(k)) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    };
     keys.sort_by(|a, b| {
-        let (fa, fb) = (full(a), full(b));
-        // Full coverage first; short of it, more episodes first.
-        fb.cmp(&fa)
+        let (ta, tb) = (tier(a), tier(b));
+        // Full first, then near the best; the rest, more episodes first.
+        ta.cmp(&tb)
             .then_with(|| {
-                if fa {
+                if ta < 2 {
                     std::cmp::Ordering::Equal
                 } else {
                     b.rows.len().cmp(&a.rows.len())
@@ -133,9 +148,15 @@ pub fn plan_season(
         .map(|k| plan_for(k, &aired, rows_by_episode, false))
         .collect();
     // Two plans must never read the same: where they would, say more about their releases.
-    let same: Vec<bool> = plans
+    // Compare the release's own text, not the counts after it.
+    let shown: Vec<String> = keys
         .iter()
-        .map(|p| plans.iter().filter(|q| q.summary == p.summary).count() > 1)
+        .take(max_plans)
+        .map(|k| k.key.describe())
+        .collect();
+    let same: Vec<bool> = shown
+        .iter()
+        .map(|d| shown.iter().filter(|e| *e == d).count() > 1)
         .collect();
     for (at, key) in keys.iter().take(max_plans).enumerate() {
         if same[at] {

@@ -95,3 +95,7 @@ match_sister_episodes = true
 # aired episodes counts as covering all of them, and the better-scored one wins among them;
 # below it, the one covering more wins. 1.0 asks for every episode.
 min_primary_coverage = 1.0
+# A release short of that is still ranked by quality, not by count, when it covers at least
+# (1 - coverage_tolerance) times as many episodes as the best-covering such release. 0.0 turns
+# this off: the one covering more always wins.
+coverage_tolerance = 0.1
