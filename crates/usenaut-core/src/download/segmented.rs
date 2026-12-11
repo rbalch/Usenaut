@@ -19,11 +19,13 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use super::single::{
-    CredentialHost, check_first_hop, create_part, drain, finalise, http_client, open_hops,
+    CredentialHost, Farm, check_first_hop, create_part, drain, finalise, http_client, open_farm,
+    open_hops,
 };
 use super::{CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
 use crate::easynews::{Clock, request_error};
 use crate::error::{Error, Result};
+use crate::secrets::Secret;
 
 /// Bytes per `Range` request, and the most a resume refetches per segment.
 const CHUNK: u64 = 1024 * 1024;
@@ -132,6 +134,7 @@ impl Transport for SegmentedTransport {
             bytes: Mutex::new(resumed),
             done: Mutex::new(done),
             cursor,
+            farm: FarmCache::default(),
             req,
         });
         job.report(0);
@@ -201,6 +204,9 @@ struct Job {
     record_lock: Arc<tokio::sync::Mutex<()>>,
     /// What is left to fetch; workers take the next chunk from it when they are free.
     cursor: Cursor,
+    /// The farm URL the first hop redirected to: a bearer URL, so a `Secret`. Shared by the
+    /// workers; never held across an `.await`.
+    farm: FarmCache,
 }
 
 impl Job {
@@ -286,16 +292,44 @@ impl Job {
         }
     }
 
+    /// The first hop and its redirects, remembering the farm URL they lead to.
+    async fn open_first(&self, range: Option<(u64, u64)>) -> Result<reqwest::Response> {
+        let (resp, farm) =
+            open_hops(&self.http, self.credential_host.as_ref(), &self.req, range).await?;
+        if let Some(farm) = farm {
+            self.farm.set(farm);
+        }
+        Ok(resp)
+    }
+
+    /// The response for `range`: straight from the remembered farm URL when there is one. A
+    /// refusal forgets it and tries once more, on whatever another worker has remembered
+    /// meanwhile or else through the first hop.
+    async fn open_chunk(&self, range: (u64, u64)) -> Result<reqwest::Response> {
+        let range = Some(range);
+        let Some(url) = self.farm.get() else {
+            return self.open_first(range).await;
+        };
+        if let Farm::Open(resp) = open_farm(&self.http, &url, range).await? {
+            return Ok(resp);
+        }
+        self.farm.forget(&url);
+        let Some(next) = self.farm.get() else {
+            return self.open_first(range).await;
+        };
+        match open_farm(&self.http, &next, range).await? {
+            Farm::Open(resp) => Ok(resp),
+            Farm::Refused(e) => {
+                self.farm.forget(&next);
+                Err(e)
+            }
+        }
+    }
+
     /// Fetch bytes `from..to` into the file and record them as done.
     async fn fetch_chunk(&self, from: u64, to: u64) -> Result<Step> {
         let total = self.req.expected_size;
-        let opened = open_hops(
-            &self.http,
-            self.credential_host.as_ref(),
-            &self.req,
-            Some((from, to - 1)),
-        )
-        .await;
+        let opened = self.open_chunk((from, to - 1)).await;
         let mut resp = match opened {
             Ok(resp) => resp,
             Err(Error::EasynewsHttp { status: 416 }) => return Ok(Step::Fallback),
@@ -371,7 +405,8 @@ impl Job {
         self.file.set_len(0).map_err(|e| self.io(e))?;
         // Ignored on purpose: no sidecar to remove is as good as one removed.
         let _ = std::fs::remove_file(&self.state_path);
-        let resp = open_hops(&self.http, self.credential_host.as_ref(), &self.req, None).await?;
+        let (resp, _) =
+            open_hops(&self.http, self.credential_host.as_ref(), &self.req, None).await?;
         let mut file = tokio::fs::File::from_std(self.file.try_clone().map_err(|e| self.io(e))?);
         drain(
             resp,
@@ -401,6 +436,29 @@ impl Job {
         Error::Io {
             path: self.part.clone(),
             source,
+        }
+    }
+}
+
+/// The farm URL shared by a file's workers. Its lock is held only to copy or swap the value,
+/// never across an `.await`.
+#[derive(Default)]
+struct FarmCache(Mutex<Option<Secret>>);
+
+impl FarmCache {
+    fn get(&self) -> Option<Secret> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, url: Secret) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
+    }
+
+    /// Forget `failed`, unless another worker has already replaced it.
+    fn forget(&self, failed: &Secret) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|f| f.expose() == failed.expose()) {
+            *held = None;
         }
     }
 }
@@ -763,6 +821,22 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_farm_url_clears_it_only_while_it_is_the_one_held() {
+        let cache = FarmCache::default();
+        assert!(cache.get().is_none());
+        let old = Secret::new("https://farm/old");
+        cache.set(old.clone());
+        cache.set(Secret::new("https://farm/new"));
+        cache.forget(&old);
+        assert_eq!(
+            cache.get().map(|s| s.expose().to_owned()).as_deref(),
+            Some("https://farm/new")
+        );
+        cache.forget(&Secret::new("https://farm/new"));
+        assert!(cache.get().is_none());
+    }
 
     fn set(ranges: &[(u64, u64)]) -> RangeSet {
         RangeSet(ranges.to_vec())

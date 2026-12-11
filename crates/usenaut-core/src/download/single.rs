@@ -14,6 +14,7 @@ use super::segmented::Throttle;
 use super::{CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
 use crate::easynews::request_error;
 use crate::error::{Error, Result};
+use crate::secrets::Secret;
 
 const USER_AGENT: &str = concat!("usenaut/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,20 +113,16 @@ pub(super) fn check_first_hop(
 
 /// The response to read a body from: the first hop with Basic auth, then each redirect
 /// without it, and `range` (inclusive start and end) on every hop. A refusal on either hop is
-/// `AuthOrStaleSig`; any other status that is not a success is `EasynewsHttp`.
+/// `AuthOrStaleSig`; any other status that is not a success is `EasynewsHttp`. Alongside the
+/// response comes the farm URL it was served from, when at least one redirect led to it: a
+/// bearer URL, so a [`Secret`].
 pub(super) async fn open_hops(
     http: &reqwest::Client,
     credential_host: Option<&CredentialHost>,
     req: &FetchRequest,
     range: Option<(u64, u64)>,
-) -> Result<reqwest::Response> {
-    let get = |url: &Url| {
-        let builder = http.get(url.clone());
-        match range {
-            Some((from, to)) => builder.header(header::RANGE, format!("bytes={from}-{to}")),
-            None => builder,
-        }
-    };
+) -> Result<(reqwest::Response, Option<Secret>)> {
+    let get = |url: &Url| ranged_get(http, url, range);
     let mut url = check_first_hop(credential_host, req)?;
     let mut resp = get(&url)
         .basic_auth(
@@ -135,10 +132,12 @@ pub(super) async fn open_hops(
         .send()
         .await
         .map_err(request_error)?;
+    let mut redirected = false;
     for _ in 0..MAX_REDIRECTS {
         if !resp.status().is_redirection() {
             break;
         }
+        redirected = true;
         let location = resp
             .headers()
             .get(header::LOCATION)
@@ -151,6 +150,25 @@ pub(super) async fn open_hops(
         })?;
         resp = get(&url).send().await.map_err(request_error)?;
     }
+    let resp = check_status(resp)?;
+    let farm = redirected.then(|| Secret::new(url));
+    Ok((resp, farm))
+}
+
+fn ranged_get(
+    http: &reqwest::Client,
+    url: &Url,
+    range: Option<(u64, u64)>,
+) -> reqwest::RequestBuilder {
+    let builder = http.get(url.clone());
+    match range {
+        Some((from, to)) => builder.header(header::RANGE, format!("bytes={from}-{to}")),
+        None => builder,
+    }
+}
+
+/// The response when its status is a success, else the error that status comes to.
+fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(Error::AuthOrStaleSig);
@@ -166,6 +184,39 @@ pub(super) async fn open_hops(
         });
     }
     Ok(resp)
+}
+
+/// What one request straight to a remembered farm URL came to.
+pub(super) enum Farm {
+    /// A success: read the body from it.
+    Open(reqwest::Response),
+    /// The URL no longer works (401, 403, 404, 410, a redirect, or no connection): carries the
+    /// error a fresh pass would report for it.
+    Refused(Error),
+}
+
+/// One `range` GET to the farm URL `url`, with no credentials. A refusal that a fresh first
+/// hop might cure is [`Farm::Refused`]; any other failure is an error, with no URL in it.
+pub(super) async fn open_farm(
+    http: &reqwest::Client,
+    url: &Secret,
+    range: Option<(u64, u64)>,
+) -> Result<Farm> {
+    let url = Url::parse(url.expose()).map_err(|_| Error::EasynewsRequest {
+        message: "the download URL is not a valid http(s) URL".to_owned(),
+    })?;
+    let resp = match ranged_get(http, &url, range).send().await {
+        Ok(resp) => resp,
+        Err(e) if e.is_connect() => return Ok(Farm::Refused(request_error(e))),
+        Err(e) => return Err(request_error(e)),
+    };
+    let status = resp.status();
+    let stale = status.is_redirection() || matches!(status.as_u16(), 401 | 403 | 404 | 410);
+    match check_status(resp) {
+        Ok(resp) => Ok(Farm::Open(resp)),
+        Err(e) if stale => Ok(Farm::Refused(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Write `resp`'s body to `file`, reporting progress, and return the bytes written. Stops with
@@ -226,7 +277,7 @@ pub(super) async fn drain(
 #[async_trait::async_trait]
 impl Transport for SingleStream {
     async fn fetch(&self, req: FetchRequest, progress: ProgressSink) -> Result<FetchedFile> {
-        let resp = open_hops(&self.http, self.credential_host.as_ref(), &req, None).await?;
+        let (resp, _) = open_hops(&self.http, self.credential_host.as_ref(), &req, None).await?;
 
         tokio::fs::create_dir_all(&req.dest_dir)
             .await
@@ -345,6 +396,69 @@ pub(super) async fn finalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn farm_answer(status: u16) -> Result<Farm> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let http = http_client()?;
+        open_farm(&http, &Secret::new(server.uri()), Some((0, 9))).await
+    }
+
+    #[tokio::test]
+    async fn a_farm_url_that_is_refused_or_gone_is_refused_not_failed() {
+        for status in [401, 403, 404, 410, 302] {
+            let answer = farm_answer(status).await;
+            assert!(matches!(answer, Ok(Farm::Refused(_))), "{status}");
+        }
+        assert!(matches!(
+            farm_answer(403).await,
+            Ok(Farm::Refused(Error::AuthOrStaleSig))
+        ));
+    }
+
+    #[tokio::test]
+    async fn any_other_farm_answer_is_not_a_refusal() {
+        assert!(matches!(farm_answer(206).await, Ok(Farm::Open(_))));
+        for status in [416, 500, 503] {
+            let answer = farm_answer(status).await;
+            assert!(
+                matches!(answer, Err(Error::EasynewsHttp { status: s }) if s == status),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_connection_is_a_refusal_but_a_dropped_one_is_not() -> std::io::Result<()> {
+        let http = http_client().map_err(std::io::Error::other)?;
+        let gone = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.local_addr()?
+        };
+        let url = Secret::new(format!("http://{gone}/f?sig=SIGSENTINEL"));
+        let answer = open_farm(&http, &url, None).await;
+        assert!(
+            matches!(&answer, Ok(Farm::Refused(e)) if !format!("{e} {e:?}").contains("SIGSENTINEL"))
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hang_up = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let url = Secret::new(format!("http://{addr}/f"));
+        let answer = open_farm(&http, &url, None).await;
+        hang_up.abort();
+        assert!(answer.is_err());
+        Ok(())
+    }
 
     #[test]
     fn an_open_file_is_still_at_its_path_until_the_path_is_removed_or_reused() -> std::io::Result<()>
