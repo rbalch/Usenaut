@@ -119,9 +119,10 @@ impl Transport for SegmentedTransport {
         let job = Arc::new(Job {
             http: self.http.clone(),
             credential_host: self.credential_host.clone(),
-            file,
+            file: Arc::new(file),
             part,
             state_path,
+            record_lock: Arc::new(tokio::sync::Mutex::new(())),
             throttle: self.throttle.clone(),
             cancel: self.cancel.clone(),
             clock: self.clock.clone(),
@@ -135,7 +136,11 @@ impl Transport for SegmentedTransport {
         });
         job.report(0);
 
-        let flow = match job.run(self.segments).await {
+        let ran = job.run(self.segments).await;
+        // A record dropped mid-flight keeps running and holds this lock until it is done: wait
+        // for it, so nothing below touches the part or the sidecar under a stray save.
+        drop(job.record_lock.clone().lock_owned().await);
+        let flow = match ran {
             Ok(flow) => flow,
             Err(e) => {
                 job.discard_if_nothing_fetched();
@@ -177,7 +182,7 @@ struct Job {
     credential_host: Option<CredentialHost>,
     req: FetchRequest,
     /// Locked for the whole fetch; chunks are written at their own offsets.
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
     part: PathBuf,
     state_path: PathBuf,
     throttle: Option<Arc<Throttle>>,
@@ -191,6 +196,9 @@ struct Job {
     /// the events come out in order.
     bytes: Mutex<u64>,
     done: Mutex<RangeSet>,
+    /// Held across one record, so the sidecars of one file are saved in the order they were
+    /// snapshotted.
+    record_lock: Arc<tokio::sync::Mutex<()>>,
     /// What is left to fetch; workers take the next chunk from it when they are free.
     cursor: Cursor,
 }
@@ -311,12 +319,8 @@ impl Job {
             if let Some(throttle) = &self.throttle {
                 throttle.pay(len).await;
             }
-            self.file
-                .write_all_at(&bytes, at)
-                .map_err(|source| Error::Io {
-                    path: self.part.clone(),
-                    source,
-                })?;
+            let file = self.file.clone();
+            blocking(&self.part, move || file.write_all_at(&bytes, at)).await?;
             at += len;
             self.report(len);
         }
@@ -326,16 +330,21 @@ impl Job {
                 actual: at,
             });
         }
-        let mut done = self.lock_done();
-        done.insert(from, to);
+        self.lock_done().insert(from, to);
+        // The snapshot is read only once the previous record has finished, so a later record
+        // never saves an older snapshot than an earlier one.
+        let serial = self.record_lock.clone().lock_owned().await;
+        let snapshot = self.lock_done().clone();
         record(
-            &self.file,
+            serial,
+            self.file.clone(),
             &self.part,
             &self.state_path,
             total,
             &self.req.hash,
-            &done,
-        )?;
+            snapshot,
+        )
+        .await?;
         Ok(Step::Done)
     }
 
@@ -484,19 +493,76 @@ fn start_over(
 ///
 /// The sync-before-save order is not tested, by design: no test can cut the power, and a fake
 /// file would test the fake. The tests check what the sidecar says, not when it was written.
-fn record(
-    file: &std::fs::File,
+///
+/// `serial` is held by the blocking work itself until the save is done, even when the awaiting
+/// future is dropped.
+async fn record(
+    serial: tokio::sync::OwnedMutexGuard<()>,
+    file: Arc<std::fs::File>,
     part: &Path,
     state_path: &Path,
     total: u64,
     hash: &str,
-    done: &RangeSet,
+    done: RangeSet,
 ) -> Result<()> {
-    file.sync_data().map_err(|source| Error::Io {
-        path: part.to_path_buf(),
-        source,
-    })?;
-    save_state(state_path, total, hash, done)
+    let state_path = state_path.to_path_buf();
+    let hash = hash.to_owned();
+    let owned = part.to_path_buf();
+    run_holding(serial, part, move || {
+        file.sync_data().map_err(|source| Error::Io {
+            path: owned,
+            source,
+        })?;
+        save_state(&state_path, total, &hash, &done)
+    })
+    .await
+}
+
+/// [`run_blocking`], with `serial` moved into the work: it is released only when `op` ends.
+async fn run_holding<T: Send + 'static>(
+    serial: tokio::sync::OwnedMutexGuard<()>,
+    path: &Path,
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run_blocking(path, move || {
+        let _serial = serial;
+        op()
+    })
+    .await
+}
+
+/// Run blocking disk work off the runtime thread.
+///
+/// Dropped work runs to completion: dropping the future does not stop `op`. An orphaned chunk
+/// write is harmless, because its range never entered the done set, so nothing claims it. An
+/// orphaned record is harmless, because it holds the record lock that `fetch` waits on before it
+/// touches the part or the sidecar.
+async fn run_blocking<T: Send + 'static>(
+    path: &Path,
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    // A `JoinError` is a panic in `op`, or a runtime going away: an error, never the caller's panic.
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|e| Error::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(format!("disk work did not finish: {e}")),
+        })?
+}
+
+/// [`run_blocking`] for work that fails with an `io::Error`, named after `path`.
+async fn blocking<T: Send + 'static>(
+    path: &Path,
+    op: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
+    let owned = path.to_path_buf();
+    run_blocking(path, move || {
+        op().map_err(|source| Error::Io {
+            path: owned,
+            source,
+        })
+    })
+    .await
 }
 
 /// Write the sidecar through a temporary file, so a reader never sees half of it.
@@ -891,8 +957,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recording_a_chunk_writes_the_sidecar_with_its_range() -> Result<()> {
+    #[tokio::test]
+    async fn recording_a_chunk_writes_the_sidecar_with_its_range() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|source| Error::Io {
             path: PathBuf::new(),
             source,
@@ -905,7 +971,16 @@ mod tests {
         })?;
         let mut done = RangeSet::default();
         done.insert(0, 7);
-        record(&file, &part, &state, 9, "h", &done)?;
+        record(
+            unlocked().await,
+            Arc::new(file),
+            &part,
+            &state,
+            9,
+            "h",
+            done,
+        )
+        .await?;
         let text = std::fs::read_to_string(&state).map_err(|source| Error::Io {
             path: state.clone(),
             source,
@@ -932,5 +1007,123 @@ mod tests {
         // No temporary file is left behind.
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn off_thread_work_lets_the_runtime_keep_ticking() {
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        // Let the ticker start its first sleep before the blocking work begins.
+        tokio::task::yield_now().await;
+        let out = blocking(Path::new("/x"), || {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(7)
+        })
+        .await;
+        ticker.abort();
+        assert!(matches!(out, Ok(7)));
+        let n = ticks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            n >= 10,
+            "the runtime ticked {n} times while the closure blocked"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn off_thread_work_names_the_path_of_an_io_error() {
+        let out: Result<()> = blocking(Path::new("/some/a.part"), || {
+            Err(std::io::Error::other("disk gone"))
+        })
+        .await;
+        match out {
+            Err(Error::Io { path, source }) => {
+                assert_eq!(path, PathBuf::from("/some/a.part"));
+                assert_eq!(source.to_string(), "disk gone");
+            }
+            other => panic!("expected Error::Io, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn off_thread_work_that_panics_is_an_error_not_a_panic() {
+        let out: Result<()> = blocking(Path::new("/some/a.part"), || panic!("boom")).await;
+        assert!(out.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn off_thread_record_lists_exactly_the_snapshot_it_was_given() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(|source| Error::Io {
+            path: PathBuf::new(),
+            source,
+        })?;
+        let part = dir.path().join("a.part");
+        let state = dir.path().join("a.part.state");
+        let file = std::fs::File::create(&part).map_err(|source| Error::Io {
+            path: part.clone(),
+            source,
+        })?;
+        let mut done = RangeSet::default();
+        done.insert(0, 3);
+        done.insert(5, 8);
+        let snapshot = done.clone();
+        // Later growth of the live set is not in what was recorded.
+        done.insert(3, 5);
+        record(
+            unlocked().await,
+            Arc::new(file),
+            &part,
+            &state,
+            9,
+            "h",
+            snapshot,
+        )
+        .await?;
+        let text = std::fs::read_to_string(&state).map_err(|source| Error::Io {
+            path: state.clone(),
+            source,
+        })?;
+        assert_eq!(text, r#"{"total":9,"hash":"h","done":[[0,3],[5,8]]}"#);
+        Ok(())
+    }
+
+    async fn unlocked() -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::new(tokio::sync::Mutex::new(())).lock_owned().await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn off_thread_work_dropped_midway_still_holds_the_lock_until_it_ends() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = {
+            let ended = ended.clone();
+            run_holding(
+                lock.clone().lock_owned().await,
+                Path::new("/x"),
+                move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        };
+        // Cancelled while the closure is sleeping, as a select! on cancel would.
+        tokio::select! {
+            _ = work => panic!("the work cannot be done yet"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert!(!ended.load(std::sync::atomic::Ordering::SeqCst));
+        let _next = lock.lock().await;
+        assert!(
+            ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the lock was free before the dropped work finished"
+        );
     }
 }
