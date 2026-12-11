@@ -46,8 +46,9 @@ use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 pub use choice::{Action, State};
 pub use season::{
     EpisodeOutcome, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession, plan_season,
+    plan_season_with,
 };
-pub use sisters::{SisterKey, sister_key};
+pub use sisters::{SisterKey, sister_key, sister_key_with};
 
 /// What `start_get` found: one movie or episode to choose among, or a season to plan.
 pub enum Started {
@@ -357,7 +358,7 @@ impl Usenaut {
         let request = parsed.request.clone();
         match (request.kind, request.season, request.episodes.as_slice()) {
             (RequestKind::Season, Some(_), []) => self
-                .start_season(text, auth, parsed)
+                .start_season(text, auth, parsed, llm)
                 .await
                 .map(|s| Started::Season(Box::new(s))),
             (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self

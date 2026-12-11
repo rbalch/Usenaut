@@ -37,8 +37,8 @@
 //! endpoint offline.
 //!
 //! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
-//! `[llm.advice]` or `[llm.did_you_mean]` table of the routes file as the message content,
-//! chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! `[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of the routes file as
+//! the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
 //! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
@@ -68,6 +68,7 @@ struct LlmRoutes {
     request: Option<toml::Value>,
     advice: Option<toml::Value>,
     did_you_mean: Option<toml::Value>,
+    poster_names: Option<toml::Value>,
 }
 
 /// `POST /v1/chat/completions`: the canned content for the schema named in the request.
@@ -87,6 +88,7 @@ impl Respond for Chat {
             Some("request") => self.routes.request.as_ref(),
             Some("advice") => self.routes.advice.as_ref(),
             Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
+            Some("poster_names") => self.routes.poster_names.as_ref(),
             _ => None,
         };
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
