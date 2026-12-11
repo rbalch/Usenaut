@@ -32,6 +32,10 @@
           preBuild = ''
             export AWS_LC_SYS_USE_SYSTEM=0
           '';
+          # nixpkgs' cargo setup hook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
+          # rusqlite's `bundled` feature and links the system SQLite, so the package needs it.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.sqlite ];
           # The `rust-test` CI job owns the test suite; `nix build` only proves the package builds.
           doCheck = false;
           meta = {
