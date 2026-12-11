@@ -10,9 +10,11 @@ name: Release
 # already carries a CalVer tag is never released twice, so re-running a run is safe.
 # scripts/release-tag.py makes the decision.
 #
-# Trigger: this workflow runs only on pushes to main. The pipeline was proven by a one-off
-# dry run on its own PR (#35) before the pull_request trigger was trimmed away, so release
-# builds no longer run on PRs or on develop.
+# Trigger: pushes to main run both jobs. Pull requests into main (a release branch or a
+# hotfix) run only `build`, so a package that does not build on either architecture is
+# caught before the merge that would release it; the first release failed that way after
+# merging (P-1209-develop-ci-runs-only-fast-checks-builds-run-on-main). PRs into develop or
+# an epic run no build.
 #
 # Concurrency: at most one run in progress and one pending per ref, and a running release
 # is never cancelled. With three quick pushes GitHub drops the older pending run; that
@@ -22,10 +24,13 @@ name: Release
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer push to a PR supersedes its build; a release on main is never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -49,6 +54,8 @@ jobs:
         with:
           primary-key: nix-release-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
           restore-prefixes-first-match: nix-release-${{ matrix.system }}-
+          # Only main saves, as in ci.yml: PRs restore its cache but never save their own.
+          save: ${{ github.event_name == 'push' }}
       - run: nix build -L
       - run: nix flake check -L
       - run: ./result/bin/usenaut --version | grep -E '^usenaut '
@@ -56,6 +63,7 @@ jobs:
   release:
     name: release
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
