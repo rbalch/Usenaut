@@ -13,6 +13,10 @@ name: CI
 # `governance` before `controls` would report drift in a tree whose rules never executed.
 # Every job calls a make target, so a developer can run any one job's work locally.
 # Every job runs inside the flake's devShell, so CI uses the toolchain a developer does.
+#
+# Only pushes save the Nix cache (`save:` on each cache-nix-action step). Pull requests restore
+# it but never save their own: a PR's second run died restoring the store its first run saved
+# (H-1210-ci-cache-restored-a-nix-store-from-another-nix-version).
 
 # Gitflow with epics: task PRs target epic-<slug> (or, stacked, the branch of the task they
 # depend on), each epic lands on develop by a landing PR, and develop -> main is a human's PR.
@@ -38,6 +42,7 @@ jobs:
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rust-lint
@@ -54,6 +59,7 @@ jobs:
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rust-test
@@ -70,4 +76,5 @@ jobs:
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
       - run: nix develop --command make harness
