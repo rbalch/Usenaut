@@ -1724,3 +1724,307 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
     assert!(o.out.ends_with("skipped\n"), "{}", o.out);
     Ok(())
 }
+
+/// G-11: whole seasons, against a mock that stands in for the fixture server: Easynews
+/// search by query (the recorded season pages, sizes divided by `SCALE`), TVmaze by slug, and
+/// the download hops.
+mod season {
+    use super::*;
+
+    struct Run {
+        code: i32,
+        out: String,
+        err: String,
+        tv: PathBuf,
+        dl_requests: usize,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Run {
+        /// The files under `tv/<show>/Season NN`, by name.
+        fn episodes(&self, show: &str, season: &str) -> Vec<String> {
+            let dir = self.tv.join(show).join(season);
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn last_out_line(&self) -> &str {
+            self.out.lines().rev().find(|l| !l.is_empty()).unwrap_or("")
+        }
+    }
+
+    fn docs(path: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs")
+            .join(path)
+    }
+
+    /// The season page `file` with `downURL` on the mock and every size divided by `SCALE`.
+    fn scaled_page(
+        uri: &str,
+        file: &str,
+        sizes: &mut HashMap<String, u64>,
+    ) -> Result<String, Box<dyn Error>> {
+        let text = std::fs::read_to_string(docs(&format!("easynews-api/fixtures/{file}")))?;
+        let mut json: serde_json::Value = serde_json::from_str(&text)?;
+        json["downURL"] = format!("{uri}/dl").into();
+        for row in json["data"].as_array_mut().ok_or("no rows")? {
+            let size = row["rawSize"].as_u64().ok_or("no size")? / SCALE;
+            row["rawSize"] = size.into();
+            sizes.insert(row["hash"].as_str().ok_or("no hash")?.to_owned(), size);
+        }
+        Ok(json.to_string())
+    }
+
+    fn tvmaze_file(name: String) -> ResponseTemplate {
+        match std::fs::read(docs(&format!("get/fixtures/tvmaze/{name}"))) {
+            Ok(bytes) => ResponseTemplate::new(200).set_body_raw(bytes, "application/json"),
+            Err(_) => ResponseTemplate::new(404),
+        }
+    }
+
+    fn run(args: &[&str], input: &str, tty: bool) -> Result<Run, Box<dyn Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let uri = server.uri();
+        let mut sizes = HashMap::new();
+        let pages: Vec<(&str, String)> = vec![
+            (
+                "babylon 5 s05",
+                scaled_page(&uri, "season-babylon5-s05-p1.json", &mut sizes)?,
+            ),
+            (
+                "the bear s02",
+                scaled_page(&uri, "season-the-bear-s02-p1.json", &mut sizes)?,
+            ),
+        ];
+        let empty = scaled_page(&uri, "search-empty.json", &mut sizes)?;
+        let farm_base = uri.clone();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(move |r: &Request| {
+                    let param = |name: &str| {
+                        r.url
+                            .query_pairs()
+                            .find(|(k, _)| k == name)
+                            .map(|(_, v)| v.into_owned())
+                    };
+                    let query = param("gps").unwrap_or_default().trim().to_lowercase();
+                    let first_page = param("pno").is_none_or(|p| p == "1");
+                    let page = pages
+                        .iter()
+                        .find(|(q, _)| *q == query && first_page)
+                        .map_or(&empty, |(_, body)| body);
+                    ResponseTemplate::new(200).set_body_raw(page.clone(), "text/html")
+                })
+                .mount(&server)
+                .await;
+            // TVmaze, by slug, from the recorded captures.
+            Mock::given(method("GET"))
+                .and(path("/search/shows"))
+                .respond_with(|r: &Request| {
+                    let q = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.trim().to_lowercase().replace(' ', "-"))
+                        .unwrap_or_default();
+                    tvmaze_file(format!("search-{q}.json"))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/shows/\d+/episodes$"))
+                .respond_with(|r: &Request| {
+                    let id = r.url.path().split('/').nth(2).unwrap_or("");
+                    tvmaze_file(format!("show-{id}-episodes.json"))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex("^/dl/"))
+                .respond_with(move |r: &Request| {
+                    if !auth_present(r) {
+                        return ResponseTemplate::new(401);
+                    }
+                    let rest = r.url.path().trim_start_matches("/dl");
+                    ResponseTemplate::new(302).insert_header(
+                        "Location",
+                        format!("{farm_base}/farm{rest}?sig={SIG}").as_str(),
+                    )
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex("^/farm/"))
+                .respond_with(move |r: &Request| {
+                    if auth_present(r) {
+                        return ResponseTemplate::new(401);
+                    }
+                    let size = r
+                        .url
+                        .path_segments()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.split('.').next())
+                        .find_map(|h| sizes.get(h))
+                        .copied();
+                    match size {
+                        Some(n) => ResponseTemplate::new(200).set_body_bytes(body(n)),
+                        None => ResponseTemplate::new(404),
+                    }
+                })
+                .mount(&server)
+                .await;
+        });
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let llm_url = format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port());
+        let cfg = tempfile::tempdir()?;
+        let tv = cfg.path().join("tv");
+        std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+        std::fs::write(
+            cfg.path().join("usenaut/config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
+                 [metadata]\ntvmaze_base_url = \"{uri}\"\n\
+                 [downloads]\ntv = \"{}\"\nmovies = \"{}/movies\"\n",
+                tv.display(),
+                cfg.path().display()
+            ),
+        )?;
+        let xdg = cfg.path().to_string_lossy().into_owned();
+        let data_home = cfg.path().join("data").to_string_lossy().into_owned();
+        let env = move |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "XDG_DATA_HOME" => Some(data_home.clone()),
+            "HOME" => Some("/nonexistent-home".to_owned()),
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        args.push("--no-llm".to_owned());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdin = Cursor::new(input.as_bytes().to_vec());
+        let code = usenaut_cli::run_with_terminals(
+            &args, &env, &mut stdin, tty, false, &mut out, &mut err,
+        );
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let dl_requests = received
+            .iter()
+            .filter(|r| r.url.path().starts_with("/dl/"))
+            .count();
+        drop(server);
+        drop(rt);
+        Ok(Run {
+            code,
+            out: String::from_utf8(out)?,
+            err: String::from_utf8(err)?,
+            tv,
+            dl_requests,
+            _tmp: cfg,
+        })
+    }
+
+    #[test]
+    fn pick_1_saves_the_whole_season_from_one_release_and_ends_with_the_counts() -> TestResult {
+        let o = run(&["get", "babylon 5 s05", "--pick", "1"], "", false)?;
+        assert_eq!(o.code, 0, "{}\n{}", o.out, o.err);
+        assert!(o.out.contains("22/22 from mmi DVD h264"), "{}", o.out);
+        assert_eq!(
+            o.last_out_line(),
+            "22 saved, 0 diverged, 0 missing, 0 failed"
+        );
+        let files = o.episodes("Babylon 5 (1993)", "Season 05");
+        assert_eq!(files.len(), 22, "{files:?}");
+        assert_eq!(files[0], "Babylon 5 (1993) - s05e01.mkv");
+        assert!(o.dl_requests >= 22, "every file went through the first hop");
+        Ok(())
+    }
+
+    #[test]
+    fn the_bear_s02_is_ten_episodes_from_one_release() -> TestResult {
+        let o = run(&["get", "the bear s02", "--pick", "1"], "", false)?;
+        assert_eq!(o.code, 0, "{}\n{}", o.out, o.err);
+        assert_eq!(
+            o.last_out_line(),
+            "10 saved, 0 diverged, 0 missing, 0 failed"
+        );
+        assert_eq!(o.episodes("The Bear (2022)", "Season 02").len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn yes_never_fetches_a_season_it_shows_the_plans_and_wants_a_pick() -> TestResult {
+        let o = run(&["get", "babylon 5 s05", "--yes"], "", false)?;
+        assert_eq!(o.code, 2, "{}\n{}", o.out, o.err);
+        assert!(o.out.contains("22/22 from mmi DVD h264"), "{}", o.out);
+        assert!(o.err.contains("--yes ignored"), "{}", o.err);
+        assert!(
+            o.err
+                .contains("refusing to choose without a terminal: pass --pick N"),
+            "{}",
+            o.err
+        );
+        assert_eq!(o.dl_requests, 0);
+        assert!(o.episodes("Babylon 5 (1993)", "Season 05").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pick_outside_the_plans_is_a_usage_error() -> TestResult {
+        let o = run(&["get", "babylon 5 s05", "--pick", "99"], "", false)?;
+        assert_eq!(o.code, 2, "{}\n{}", o.out, o.err);
+        assert!(o.err.contains("--pick must be between 1 and"), "{}", o.err);
+        assert_eq!(o.dl_requests, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pick_wins_over_yes_so_nothing_is_ignored() -> TestResult {
+        let o = run(
+            &["get", "babylon 5 s05", "--yes", "--pick", "99"],
+            "",
+            false,
+        )?;
+        assert_eq!(o.code, 2, "{}\n{}", o.out, o.err);
+        assert!(!o.err.contains("--yes ignored"), "{}", o.err);
+        let o = run(&["get", "babylon 5 s05", "--pick", "99"], "", false)?;
+        assert!(!o.err.contains("--yes ignored"), "{}", o.err);
+        Ok(())
+    }
+
+    #[test]
+    fn at_a_terminal_s_and_the_end_of_input_both_skip_the_season() -> TestResult {
+        for input in ["s\n", ""] {
+            let o = run(&["get", "babylon 5 s05"], input, true)?;
+            assert_eq!(o.code, 0, "{input:?}: {}\n{}", o.out, o.err);
+            assert!(o.out.ends_with("skipped\n"), "{input:?}: {}", o.out);
+            assert_eq!(o.dl_requests, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn at_a_terminal_x_explains_a_plan_and_its_number_picks_it() -> TestResult {
+        let o = run(&["get", "babylon 5 s05"], "x 1\n1\n", true)?;
+        assert_eq!(o.code, 0, "{}\n{}", o.out, o.err);
+        assert!(o.out.contains("E01") && o.out.contains("E22"), "{}", o.out);
+        // `x 1` explained plan 1, the MMI release, and not another.
+        assert!(o.out.contains("E01 from mmi: "), "{}", o.out);
+        assert!(!o.out.contains("filled from"), "{}", o.out);
+        assert_eq!(
+            o.last_out_line(),
+            "22 saved, 0 diverged, 0 missing, 0 failed"
+        );
+        assert_eq!(o.episodes("Babylon 5 (1993)", "Season 05").len(), 22);
+        Ok(())
+    }
+}

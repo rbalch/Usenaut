@@ -6,7 +6,7 @@ mod single;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 
@@ -36,19 +36,21 @@ pub struct CancelHandle {
 #[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
-    /// Whether a fetch is running, so a signal handler knows its cancel will be heard.
-    armed: AtomicBool,
+    /// How many fetches are running, so a signal handler knows its cancel will be heard.
+    /// A count, so one fetch finishing does not disarm another still running.
+    armed: AtomicUsize,
     wake: Notify,
 }
 
-/// Keeps a [`CancelHandle`] armed until it is dropped.
+/// Keeps a [`CancelHandle`] armed until it is dropped; the handle stays armed while any
+/// guard lives.
 pub struct Armed {
     handle: CancelHandle,
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.handle.inner.armed.store(false, Ordering::SeqCst);
+        self.handle.inner.armed.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -81,16 +83,16 @@ impl CancelHandle {
 
     /// Mark a fetch as running until the returned guard is dropped; the segmented transport
     /// does this for the length of each fetch. A Ctrl-C handler cancels the handle only while
-    /// it is armed; at any other time Ctrl-C ends the process.
+    /// it is armed, which is while any guard lives; at any other time Ctrl-C ends the process.
     pub fn armed(&self) -> Armed {
-        self.inner.armed.store(true, Ordering::SeqCst);
+        self.inner.armed.fetch_add(1, Ordering::SeqCst);
         Armed {
             handle: self.clone(),
         }
     }
 
     pub fn is_armed(&self) -> bool {
-        self.inner.armed.load(Ordering::SeqCst)
+        self.inner.armed.load(Ordering::SeqCst) > 0
     }
 }
 

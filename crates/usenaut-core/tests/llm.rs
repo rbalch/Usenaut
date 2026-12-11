@@ -1206,7 +1206,10 @@ async fn session(
             metadata: Arc::new(NoMetadata),
         },
     );
-    let s = app.start_get(text, Authorisation::Asked, noop()).await?;
+    let s = app
+        .start_get(text, Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
     Ok((app, s))
 }
 

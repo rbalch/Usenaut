@@ -1,0 +1,34 @@
+{
+ "sid": "synthetic-sid",
+ "results": 1,
+ "perPage": "250",
+ "numPages": 1,
+ "page": 1,
+ "returned": 1,
+ "downURL": "https://members.example.invalid/dl",
+ "dlFarm": "farm",
+ "dlPort": 443,
+ "data": [
+  {
+   "hash": "grp-e04",
+   "fn": "Test.Show.S01E04.1080p.WEB-DL.x264-GRP",
+   "extension": ".mkv",
+   "rawSize": 1500000004,
+   "size": "1.4 GB",
+   "runtime": 2700,
+   "xres": 1920,
+   "yres": 1080,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  }
+ ]
+}

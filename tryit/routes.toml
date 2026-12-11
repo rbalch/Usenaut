@@ -21,6 +21,11 @@ query = "babylon 5 s05"
 page = 1
 file = "docs/specs/easynews-api/fixtures/season-babylon5-s05-p1.json"
 
+[[route]]
+query = "the bear s02"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-the-bear-s02-p1.json"
+
 # The LLM stand-in (`POST /v1/chat/completions`): each table is the object returned as
 # `message.content`, chosen by the schema name the request asks for. The canned request is the
 # Movie `dune part two` without 2160p. The canned advice is written for the one deterministic
