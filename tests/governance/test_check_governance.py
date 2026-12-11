@@ -7,7 +7,12 @@ that always agrees with the build.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import check_governance as cg
+import pytest
 
 from .ledger import ControlSpec, Ledger
 
@@ -176,6 +181,90 @@ def test_check_4_finds_a_pragma_outside_the_controls_directory(ledger: Ledger) -
 
     assert codes(failures) == [4]
     assert failures[0].file == 'src/app/sneaky.py'
+
+
+# --- Tree walk: git's view of the work, with a fallback walk ---------------------
+
+IGNORED_PRAGMA_FILES = ('.claude/worktrees/x/controls/fitness/r.py', 'target/x.py')
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True)
+
+
+def write_pragma_files(root: Path, paths: tuple[str, ...]) -> None:
+    for name in paths:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(PRAGMA.format(id='DEC-99'), encoding='utf-8')
+
+
+def test_check_4_ignores_git_ignored_trees_in_a_git_repo(ledger: Ledger) -> None:
+    git(ledger.root, 'init', '-q')
+    (ledger.root / '.gitignore').write_text('target/\n.claude/worktrees/\nout/\n', encoding='utf-8')
+    # `out/` is not in the fallback's SKIP_DIRS, so only git's ignore rules can hide it.
+    write_pragma_files(ledger.root, (*IGNORED_PRAGMA_FILES, 'out/y.py'))
+
+    assert cg.check_4_pragmas_resolve(ledger.load()) == []
+
+
+def test_check_4_ignores_those_trees_when_there_is_no_git_repo(ledger: Ledger) -> None:
+    write_pragma_files(ledger.root, IGNORED_PRAGMA_FILES)
+
+    assert cg.check_4_pragmas_resolve(ledger.load()) == []
+
+
+def test_check_4_still_reports_a_tracked_file_in_a_git_repo(ledger: Ledger) -> None:
+    git(ledger.root, 'init', '-q')
+    (ledger.root / '.gitignore').write_text('target/\n.claude/worktrees/\n', encoding='utf-8')
+    write_pragma_files(ledger.root, ('controls/fitness/r.py',))
+    git(ledger.root, 'add', 'controls/fitness/r.py')
+
+    failures = cg.check_4_pragmas_resolve(ledger.load())
+
+    assert codes(failures) == [4]
+    assert failures[0].decision == 'DEC-99'
+    assert failures[0].file == 'controls/fitness/r.py'
+
+
+def test_scannable_files_skips_a_tracked_file_deleted_from_disk(ledger: Ledger) -> None:
+    git(ledger.root, 'init', '-q')
+    write_pragma_files(ledger.root, ('controls/fitness/gone.py',))
+    git(ledger.root, 'add', 'controls/fitness/gone.py')
+    (ledger.root / 'controls/fitness/gone.py').unlink()
+
+    assert cg.scannable_files() == []
+
+
+def test_scannable_files_does_not_scan_a_parent_repo(ledger: Ledger, monkeypatch: pytest.MonkeyPatch) -> None:
+    git(ledger.root, 'init', '-q')
+    write_pragma_files(ledger.root, ('outside.py',))
+    inner = ledger.root / 'inner'
+    inner.mkdir()
+    monkeypatch.setattr(cg, 'REPO_ROOT', inner)
+
+    assert cg.scannable_files() == []
+
+
+# --- Check 9: Rust controls have teeth -------------------------------------------
+
+
+def test_suite_commands_runs_the_rust_control_filter() -> None:
+    assert ['cargo', 'test', '--workspace', 'control_'] in cg.suite_commands()
+
+
+def test_check_9_fails_when_the_rust_control_command_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(cg.SUITE_GUARD_ENV, raising=False)
+    stub = [sys.executable, '-c', 'raise SystemExit(101)', 'control_']
+    monkeypatch.setattr(cg, 'RUST_CONTROL_COMMAND', stub)
+    real_suite_commands = cg.suite_commands
+    # The real wiring, narrowed to the stub so no cargo, ruff or pytest runs.
+    monkeypatch.setattr(cg, 'suite_commands', lambda: [c for c in real_suite_commands() if c == stub])
+
+    failures = cg.check_9_suite_runs()
+
+    assert codes(failures) == [9]
+    assert '101' in failures[0].problem
 
 
 # --- Check 5: content hashes for comment-less controls ---------------------------

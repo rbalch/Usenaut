@@ -1,52 +1,87 @@
 name: CI
 
-# The same gate as `make check`, in the same order, as separate steps so a red build
-# names which stage failed:
+# Three jobs run in parallel and each reports on its own, so a red PR names what broke:
 #
-#   controls      prove the rules bite (fitness controls, rustfmt, clippy, ruff, ty)
-#   views --check prove the generated view is current
-#   governance    prove nothing drifted
-#   test          prove the app and the harness work
+#   rust-lint    rustfmt and clippy
+#   rust-test    build every target, then cargo test
+#   harness      fitness controls, ruff, ty, generated views, governance, ledger entries, pytest
 #
-# Do not reorder these. Running `governance` before `controls` would report drift in a
-# tree whose rules were never executed. Every step runs inside the flake's devShell, so
-# CI uses exactly the toolchain a developer does.
+# The Nix build runs only in release.yml, on pushes to main (the human's decision, 2026-12-09).
+#
+# `make check` runs the same work serially for a developer. Inside `harness` the order
+# still matters: controls and lint run before `views-check` and `governance`, because
+# `governance` before `controls` would report drift in a tree whose rules never executed.
+# Every job calls a make target, so a developer can run any one job's work locally.
+# Every job runs inside the flake's devShell, so CI uses the toolchain a developer does.
+#
+# Only pushes save the Nix cache (`save:` on each cache-nix-action step). Pull requests restore
+# it but never save their own: a PR's second run died restoring the store its first run saved
+# (H-1210-ci-cache-restored-a-nix-store-from-another-nix-version).
 
+# Gitflow with epics: task PRs target epic-<slug> (or, stacked, the branch of the task they
+# depend on), each epic lands on develop by a landing PR, and develop -> main is a human's PR.
+# So every pull request runs the gate, except one into main. Pushes run only on develop, and
+# mostly to save the Nix cache that PRs restore (see above): an epic's tip is already checked
+# by the next task PR's run and by its landing PR's run.
+#
+# Checks attach to a commit, and a develop -> main PR's head is develop's tip, whose push run
+# already shows on that PR. A pull_request run there would check the same tree again (main is
+# an ancestor of develop), so PRs into main run no CI. No push run on main either: release.yml
+# builds and flake-checks it (P-1211-ci-push-runs-exist-to-warm-the-cache-on-develop-only).
 on:
   pull_request:
+    branches-ignore: [main]
   push:
-    branches: [main, develop]
+    branches: [develop]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  gate:
-    name: make check
+  rust-lint:
+    name: rust-lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rust-lint
+          cmd-format: nix develop --command {0}
+      - run: nix develop --command make lint-rust
 
-      - uses: DeterminateSystems/nix-installer-action@main
+  rust-test:
+    name: rust-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rust-test
+          cmd-format: nix develop --command {0}
+      - run: nix develop --command make test-rust
 
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-
-      - name: Install harness dependencies
-        # --locked fails rather than silently resolving something new.
-        run: nix develop --command uv sync --locked
-
-      - name: Controls
-        run: nix develop --command make controls
-
-      - name: Views are current
-        run: nix develop --command make views-check
-
-      - name: Governance
-        run: nix develop --command make governance
-
-      - name: Tests
-        run: nix develop --command make test
-
-      - name: Nix package builds
-        run: nix build
+  harness:
+    name: harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: ${{ github.event_name == 'push' }}
+      - run: nix develop --command make harness

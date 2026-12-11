@@ -59,3 +59,16 @@ target/
 # Build-loop review artifacts — per-round scratch, never committed
 review.md
 review.json
+
+# Claude Code worktrees, one per in-flight task
+.claude/worktrees/
+
+# task files — local working notes; the PR carries each shipped brief verbatim
+tasks/*
+!tasks/README.md
+
+# Generated views of the ledger and preferences (make ledger / make preferences)
+build/
+
+# cargo-mutants run directly (make mutants writes under build/)
+mutants.out*/

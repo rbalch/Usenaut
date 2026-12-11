@@ -1,0 +1,529 @@
+//! An offline stand-in for the Easynews search endpoint, for the Try it steps.
+//!
+//! ```text
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off]
+//! ```
+//!
+//! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
+//! (lower-cased, trimmed) and `pno` in the routes file; an unknown query or page answers
+//! `search-empty.json`. A request without an `Authorization` header gets 401. `downURL` in
+//! every response is rewritten to this server's own address. Fixture paths in the routes
+//! file are relative to the repo root.
+//!
+//! Downloads: `GET /dl/...` (Basic auth required) answers 302 to `/farm/...` on this same
+//! server, standing in for the farm host. The farm answers 401 if a request carries an
+//! `Authorization` header (a leak), else serves a fixed byte pattern as long as the row's
+//! `rawSize`, honouring `Range`. `--scale N` divides every `rawSize` by N in the search
+//! responses and in what the farm serves, so a download fits in memory and on disk; scaled
+//! sizes fall outside the size bands, so the ranking can differ from the unscaled one.
+//!
+//! `--rate R` (such as `4MB/s`) paces the farm: each response is held back until its bytes
+//! would have gone out at `R`, with the rate shared across every response in flight, and
+//! prints `served <n> bytes <from>-<to>` to stderr as it is built. Throttling is per request,
+//! so a download made of many small `Range` requests lands chunk by chunk.
+//!
+//! TVmaze: `GET /search/shows?q=<text>` answers `search-<slug>.json` and
+//! `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, both from
+//! `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, trimmed, spaces turned
+//! to `-`); a missing file is a 404.
+//!
+//! TMDB: `GET /3/search/movie?query=<text>` answers the captured `search-dune-part-two.json` when
+//! the query, lower-cased with every non-alphanumeric run one space, is `dune part two`, and an
+//! empty result list for any other; `GET /3/movie/<id>` answers `movie-<id>.json`, a missing
+//! file being a 404. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the
+//! `api_key` value.
+//!
+//! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
+//! endpoint offline.
+//!
+//! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
+//! `[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of the routes file as
+//! the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use usenaut_core::config::parse_rate;
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+#[derive(Deserialize)]
+struct Routes {
+    #[serde(default = "default_empty")]
+    empty: String,
+    #[serde(default, rename = "route")]
+    routes: Vec<Route>,
+    #[serde(default)]
+    llm: LlmRoutes,
+}
+
+/// The canned answers of the LLM stand-in, by the name of the schema asked for.
+#[derive(Deserialize, Default)]
+struct LlmRoutes {
+    request: Option<toml::Value>,
+    advice: Option<toml::Value>,
+    did_you_mean: Option<toml::Value>,
+    poster_names: Option<toml::Value>,
+}
+
+/// `POST /v1/chat/completions`: the canned content for the schema named in the request.
+struct Chat {
+    routes: LlmRoutes,
+    /// `--llm off`: every call fails.
+    off: bool,
+}
+
+impl Respond for Chat {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.off {
+            return ResponseTemplate::new(503);
+        }
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
+            Some("request") => self.routes.request.as_ref(),
+            Some("advice") => self.routes.advice.as_ref(),
+            Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
+            Some("poster_names") => self.routes.poster_names.as_ref(),
+            _ => None,
+        };
+        let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
+            return ResponseTemplate::new(404);
+        };
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}}]
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct Route {
+    query: String,
+    #[serde(default = "first_page")]
+    page: u32,
+    file: String,
+}
+
+fn default_empty() -> String {
+    "docs/specs/easynews-api/fixtures/search-empty.json".to_owned()
+}
+
+fn first_page() -> u32 {
+    1
+}
+
+struct Fixtures {
+    by_route: HashMap<(String, u32), String>,
+    empty: String,
+}
+
+impl Respond for Fixtures {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if !request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        let param = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        let query = param("gps").unwrap_or_default().trim().to_lowercase();
+        let page = param("pno").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let body = self.by_route.get(&(query, page)).unwrap_or(&self.empty);
+        // The real endpoint labels its JSON text/html.
+        ResponseTemplate::new(200).set_body_raw(body.clone(), "text/html")
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The recorded TVmaze responses.
+fn tvmaze_dir() -> PathBuf {
+    repo_root().join("docs/specs/get/fixtures/tvmaze")
+}
+
+/// A recorded TVmaze response, or a 404 when there is none (or the name could name another
+/// file: only letters, digits and `-` are looked up).
+fn tvmaze_file(name: &str) -> ResponseTemplate {
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    match std::fs::read_to_string(tvmaze_dir().join(name)) {
+        Ok(body) if plain => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        _ => ResponseTemplate::new(404),
+    }
+}
+
+/// `GET /search/shows?q=<text>`: `search-<slug>.json`, the slug being the text lower-cased,
+/// trimmed, with spaces turned to `-`.
+struct TvmazeSearch;
+
+impl Respond for TvmazeSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let slug = q.trim().to_lowercase().replace(' ', "-");
+        tvmaze_file(&format!("search-{slug}.json"))
+    }
+}
+
+/// `GET /shows/<id>/episodes`: `show-<id>-episodes.json`.
+struct TvmazeEpisodes;
+
+impl Respond for TvmazeEpisodes {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().split('/').nth(2).unwrap_or_default();
+        tvmaze_file(&format!("show-{id}-episodes.json"))
+    }
+}
+
+/// The recorded TMDB responses.
+fn tmdb_dir() -> PathBuf {
+    repo_root().join("crates/usenaut-core/tests/fixtures/tmdb")
+}
+
+/// A recorded TMDB response, or a 404 when there is none (only digits name a movie).
+fn tmdb_file(name: &str) -> ResponseTemplate {
+    match std::fs::read_to_string(tmdb_dir().join(name)) {
+        Ok(body) => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        Err(_) => ResponseTemplate::new(404),
+    }
+}
+
+/// Lower-case, every run of non-alphanumeric characters one space, trimmed.
+fn normalised(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `GET /3/search/movie`: the captured search for `dune part two`, no results for any other.
+struct TmdbSearch;
+
+impl Respond for TmdbSearch {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "query")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        if normalised(&q) == "dune part two" {
+            tmdb_file("search-dune-part-two.json")
+        } else {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"page": 1, "results": [], "total_results": 0}))
+        }
+    }
+}
+
+/// `GET /3/movie/<id>`: `movie-<id>.json`.
+struct TmdbMovie;
+
+impl Respond for TmdbMovie {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().rsplit('/').next().unwrap_or_default();
+        tmdb_file(&format!("movie-{id}.json"))
+    }
+}
+
+/// What a download serves, by the row's hash: its `rawSize` divided by `--scale`.
+type Sizes = HashMap<String, u64>;
+
+/// A body is built in memory, so it is capped; scale bigger files down.
+const MAX_BODY: u64 = 512 * 1024 * 1024;
+
+/// Read a fixture and point its `downURL` at `own_url`. Every row's `rawSize` is divided by
+/// `scale`, and the result is recorded in `sizes` under the row's hash.
+fn load(
+    file: &str,
+    own_url: &str,
+    scale: u64,
+    sizes: &mut Sizes,
+) -> Result<String, Box<dyn Error>> {
+    let text = std::fs::read_to_string(repo_root().join(file))
+        .map_err(|e| format!("cannot read fixture {file}: {e}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("fixture {file} is not JSON: {e}"))?;
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert(
+            "downURL".to_owned(),
+            serde_json::Value::String(format!("{own_url}/dl")),
+        );
+    }
+    if let Some(rows) = json.get_mut("data").and_then(|d| d.as_array_mut()) {
+        for row in rows {
+            let hash = row.get("hash").and_then(|h| h.as_str()).map(str::to_owned);
+            let size = row.get("rawSize").and_then(|s| s.as_u64());
+            if let (Some(hash), Some(size)) = (hash, size) {
+                row["rawSize"] = (size / scale).into();
+                sizes.insert(hash, size / scale);
+            }
+        }
+    }
+    Ok(json.to_string())
+}
+
+/// The byte at `i` of every served file: a fixed pattern, so a download can be checked.
+fn pattern(range: std::ops::Range<u64>) -> Vec<u8> {
+    range.map(|i| (i % 251) as u8).collect()
+}
+
+/// `bytes=a-b` or `bytes=a-` against a file of `total` bytes, as an inclusive range.
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    let (from, to) = spec.split_once('-')?;
+    let from: u64 = from.parse().ok()?;
+    let to = if to.is_empty() {
+        total.checked_sub(1)?
+    } else {
+        to.parse::<u64>().ok()?.min(total.checked_sub(1)?)
+    };
+    (from <= to).then_some((from, to))
+}
+
+/// The first hop: Basic auth required, then a 302 to the farm path on this same server.
+struct FirstHop {
+    own_url: String,
+}
+
+impl Respond for FirstHop {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if !request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        let rest = request.url.path().trim_start_matches("/dl");
+        ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!("{}/farm{rest}?sig=fixture-farm", self.own_url).as_str(),
+        )
+    }
+}
+
+/// Stands in for the farm host: no auth wanted, so an `Authorization` header (a leak of the
+/// first hop's credentials) answers 401. Serves the row's bytes, honouring `Range`.
+struct Farm {
+    sizes: Sizes,
+    /// `--rate`: bytes a second across every response together.
+    pacer: Option<Pacer>,
+}
+
+/// Hands out time on one shared timeline, so concurrent responses split the rate instead of
+/// each getting all of it.
+struct Pacer {
+    bytes_per_sec: u64,
+    free_at: Mutex<Instant>,
+}
+
+impl Pacer {
+    /// How long a response of `bytes` waits before it is sent: until the timeline has room
+    /// for it, plus the time its bytes take at the rate.
+    fn delay(&self, bytes: u64) -> Duration {
+        let now = Instant::now();
+        let Ok(mut free_at) = self.free_at.lock() else {
+            return Duration::ZERO;
+        };
+        let start = (*free_at).max(now);
+        let ready = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
+        *free_at = ready;
+        ready - now
+    }
+}
+
+impl Farm {
+    /// Say on stderr what a response carries, and how long it is held back.
+    fn serve(&self, template: ResponseTemplate, from: u64, to: u64) -> ResponseTemplate {
+        let bytes = to + 1 - from;
+        eprintln!("served {bytes} bytes {from}-{to}");
+        match &self.pacer {
+            Some(pacer) => template.set_delay(pacer.delay(bytes)),
+            None => template,
+        }
+    }
+}
+
+impl Respond for Farm {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if request.headers.contains_key("authorization") {
+            return ResponseTemplate::new(401);
+        }
+        // /farm/<farm>/<port>/<hash><ext>/<name><ext>
+        let hash = request
+            .url
+            .path_segments()
+            .and_then(|mut s| s.nth(3))
+            .and_then(|s| s.split('.').next());
+        let Some(total) = hash.and_then(|h| self.sizes.get(h)).copied() else {
+            return ResponseTemplate::new(404);
+        };
+        if total > MAX_BODY {
+            return ResponseTemplate::new(500)
+                .set_body_string("file too large to serve from memory: use --scale");
+        }
+        let range = request
+            .headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_range(v, total));
+        match range {
+            Some((from, to)) => self.serve(
+                ResponseTemplate::new(206)
+                    .insert_header(
+                        "Content-Range",
+                        format!("bytes {from}-{to}/{total}").as_str(),
+                    )
+                    .set_body_bytes(pattern(from..to + 1)),
+                from,
+                to,
+            ),
+            None => self.serve(
+                ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
+                0,
+                total.saturating_sub(1),
+            ),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut routes_file = None;
+    let mut port: u16 = 8765;
+    let mut scale: u64 = 1;
+    let mut rate: Option<u64> = None;
+    let mut llm_off = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--routes" => routes_file = args.next(),
+            "--port" => port = args.next().ok_or("--port needs a value")?.parse()?,
+            "--scale" => {
+                scale = args.next().ok_or("--scale needs a value")?.parse()?;
+                if scale == 0 {
+                    return Err("--scale must be at least 1".into());
+                }
+            }
+            "--rate" => {
+                let text = args.next().ok_or("--rate needs a value")?;
+                rate = Some(
+                    parse_rate(&text)
+                        .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
+                );
+            }
+            "--llm" => {
+                llm_off = match args.next().ok_or("--llm needs on or off")?.as_str() {
+                    "on" => false,
+                    "off" => true,
+                    other => return Err(format!("--llm {other:?} is not on or off").into()),
+                };
+            }
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    let routes_file = routes_file.ok_or(
+        "usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R] [--llm on|off]",
+    )?;
+    let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
+        .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    let own_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let mut by_route = HashMap::new();
+    let mut sizes = Sizes::new();
+    for r in &routes.routes {
+        by_route.insert(
+            (r.query.trim().to_lowercase(), r.page),
+            load(&r.file, &own_url, scale, &mut sizes)?,
+        );
+    }
+    let fixtures = Fixtures {
+        by_route,
+        empty: load(&routes.empty, &own_url, scale, &mut sizes)?,
+    };
+
+    let server = MockServer::builder().listener(listener).start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/search/solr-search/advanced"))
+        .respond_with(fixtures)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("^/dl/"))
+        .respond_with(FirstHop {
+            own_url: own_url.clone(),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/farm/"))
+        .respond_with(Farm {
+            sizes,
+            pacer: rate.map(|bytes_per_sec| Pacer {
+                bytes_per_sec,
+                free_at: Mutex::new(Instant::now()),
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{"id": "fixture-model", "object": "model"}]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(Chat {
+            routes: routes.llm,
+            off: llm_off,
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/shows"))
+        .respond_with(TvmazeSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/shows/[0-9]+/episodes$"))
+        .respond_with(TvmazeEpisodes)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .respond_with(TmdbSearch)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/3/movie/[0-9]+$"))
+        .respond_with(TmdbMovie)
+        .mount(&server)
+        .await;
+
+    println!("fixture server on {own_url}");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    std::future::pending::<()>().await;
+    Ok(())
+}

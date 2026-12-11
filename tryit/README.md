@@ -1,0 +1,43 @@
+# tryit/
+
+Offline setup for the Try it steps in `tasks/`: nothing here touches Easynews or the LLM.
+`routes.toml` maps search queries to recorded fixtures for the fixture server.
+`config/usenaut/config.toml` points the CLI at that server and downloads at `/tmp`.
+There is no secrets file: pass `USENAUT_EASYNEWS_USER` and `USENAUT_EASYNEWS_PASS`.
+Setup, from the repo root in the devShell:
+
+    cargo build -q -p usenaut-core --example fixture_server && cargo build -q
+    ./target/debug/examples/fixture_server --routes tryit/routes.toml --port 8765 &
+    export XDG_CONFIG_HOME=$PWD/tryit/config XDG_DATA_HOME=/tmp/usenaut-tryit/data USENAUT_EASYNEWS_USER=tryit USENAUT_EASYNEWS_PASS=tryit
+    # ... run the task's steps, then: kill $!
+
+The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
+server, which serves a fixed byte pattern as long as the row's `rawSize` and answers 401 if a
+request carries an `Authorization` header. A real movie is far too big to serve, so add
+`--scale N` (for example `--scale 1000`): it divides every `rawSize` by N, in the search
+responses and in what is served. Scaled sizes fall outside the size bands, so the ranking under
+`--scale` can differ from the unscaled one; use scaled runs to check naming and bytes, not which
+row wins. Downloads land under `/tmp/usenaut-tryit/`; `rm -rf` it for a clean start.
+
+The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
+`search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
+`docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
+Try-it config points `[metadata] tvmaze_base_url` at it.
+
+The server also stands in for TMDB: `GET /3/search/movie?query=<text>` answers the captured
+`search-dune-part-two.json` when the query, normalised (lower-case, punctuation to single spaces),
+is `dune part two`, and an empty result list for any other; `GET /3/movie/<id>` answers
+`movie-<id>.json`. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key`
+value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
+`USENAUT_TMDB_API_KEY=tryit` to look films up, or leave it unset to see the
+`metadata unavailable` banner.
+
+The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
+`[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of `routes.toml` (each is the object returned as
+`message.content`), chosen by the schema name the request asks for (`request`, `advice`,
+`did_you_mean` or `poster_names`). The Try-it config already
+points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
+`dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
+one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside
+the default margin of 10). Add `--llm off` to make the LLM path fail, so the offline banner shows;
+`--no-llm` on `get` and `search` skips the LLM from the CLI's side.

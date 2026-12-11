@@ -1,0 +1,76 @@
+{
+ "sid": "synthetic-sid",
+ "results": 3,
+ "perPage": "250",
+ "numPages": 1,
+ "page": 1,
+ "returned": 3,
+ "downURL": "https://members.example.invalid/dl",
+ "dlFarm": "farm",
+ "dlPort": 443,
+ "data": [
+  {
+   "hash": "grp-e01",
+   "fn": "Test.Show.S01E01.1080p.WEB-DL.x264-GRP",
+   "extension": ".mkv",
+   "rawSize": 1500000001,
+   "size": "1.4 GB",
+   "runtime": 2700,
+   "xres": 1920,
+   "yres": 1080,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  },
+  {
+   "hash": "grp-e02",
+   "fn": "Test.Show.S01E02.1080p.WEB-DL.x264-GRP",
+   "extension": ".mkv",
+   "rawSize": 1500000002,
+   "size": "1.4 GB",
+   "runtime": 2700,
+   "xres": 1920,
+   "yres": 1080,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  },
+  {
+   "hash": "grp-e03",
+   "fn": "Test.Show.S01E03.1080p.WEB-DL.x264-GRP",
+   "extension": ".mkv",
+   "rawSize": 1500000003,
+   "size": "1.4 GB",
+   "runtime": 2700,
+   "xres": 1920,
+   "yres": 1080,
+   "vcodec": "H264",
+   "acodec": "AAC",
+   "alangs": [
+    "eng"
+   ],
+   "passwd": false,
+   "virus": false,
+   "poster": "synthetic <poster@example.invalid>",
+   "ts": 1700000000,
+   "type": "VIDEO",
+   "sig": "synthetic-sig"
+  }
+ ]
+}

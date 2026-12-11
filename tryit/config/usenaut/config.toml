@@ -1,0 +1,17 @@
+# Config for the Try it steps: everything that exists points at the offline fixture server
+# or at scratch space. Later tasks add their own keys as those keys come to exist.
+
+[easynews]
+base_url = "http://127.0.0.1:8765"
+
+[llm]
+base_url = "http://127.0.0.1:8765/v1"
+
+[metadata]
+tvmaze_base_url = "http://127.0.0.1:8765"
+tmdb_base_url = "http://127.0.0.1:8765/3"
+
+[downloads]
+movies = "/tmp/usenaut-tryit/movies"
+tv = "/tmp/usenaut-tryit/tv"
+music = "/tmp/usenaut-tryit/music"

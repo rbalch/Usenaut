@@ -1,0 +1,908 @@
+//! Whole seasons: the plan (which release supplies which episode), the choice among plans,
+//! the download of the confirmed one and the report of what happened.
+//!
+//! A season is never fetched at once: planning downloads nothing, and only
+//! [`SeasonSession::pick`] starts a fetch. Release names, groups and show names in here are
+//! untrusted text from outside; an adapter shows them through its own sanitiser.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+
+use super::sisters::{SisterKey, sister_key_with, uncertain_posters};
+use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
+use crate::download::{CancelHandle, FetchedFile, ProgressEvent, ProgressSink};
+use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
+use crate::error::{Error, Result};
+use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
+use crate::llm::{LlmClient, jobs::throwaway_posters};
+use crate::metadata::METADATA_UNAVAILABLE_BANNER;
+use crate::paths::expand_tilde;
+use crate::prefs::TvPrefs;
+use crate::rank::{Candidate, Scored, rank_for_episode};
+use crate::request::{ParsedRequest, Request};
+
+/// One episode of a plan and the file that fills it.
+#[derive(Debug, Clone)]
+pub struct PlannedEpisode {
+    pub episode: u32,
+    pub candidate: Candidate,
+    /// Does it come from the plan's own release, or was it filled from the ranking?
+    pub from_primary: bool,
+}
+
+/// One way to assemble the season.
+#[derive(Debug, Clone)]
+pub struct SeasonPlan {
+    pub primary_key: SisterKey,
+    /// `22/22 from mmi DVD h264`, or `18/22 from novafilm_tv + 4 filled`.
+    pub summary: String,
+    /// The episodes some release can supply, in order.
+    pub episodes: Vec<PlannedEpisode>,
+    /// Aired episodes no search found.
+    pub missing: Vec<u32>,
+    /// Aired episodes history says were already downloaded. Planning leaves them in
+    /// `episodes`; a pick without `redownload` skips them.
+    pub already_have: Vec<u32>,
+}
+
+/// How a release key did over the season.
+struct Candidacy<'a> {
+    key: SisterKey,
+    /// Its best row for each episode it covers.
+    rows: BTreeMap<u32, &'a Scored>,
+    score_sum: i64,
+    total_size: u64,
+}
+
+/// The best row of `rows` (the first of equals), if any.
+fn best(rows: &[Scored]) -> Option<&Scored> {
+    rows.iter()
+        .reduce(|a, b| if b.score > a.score { b } else { a })
+}
+
+/// The best plans for a season, best first, at most `max_plans`.
+///
+/// Each release key (see [`super::sister_key`]) is scored by how many of the `aired` episodes it
+/// covers, then by its mean row score. A key covering at least `prefs.min_primary_coverage` of
+/// the aired episodes counts as covering all of them, so among those the better mean score
+/// wins. Next come the keys not full but covering at least `1 - prefs.coverage_tolerance` of
+/// the best such key's episodes, also by mean score; the rest are ordered by coverage first.
+/// Ties go to the larger total size,
+/// then the key's name, so the order never depends on the input order. A plan takes its key's
+/// row for each episode the key covers, fills the others with that episode's own top row, and
+/// lists as missing the episodes with no row at all. Rows of episodes not in `aired` are
+/// ignored.
+pub fn plan_season(
+    rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    aired: &[u32],
+    prefs: &TvPrefs,
+    max_plans: usize,
+) -> Vec<SeasonPlan> {
+    plan_season_with(rows_by_episode, aired, prefs, max_plans, &BTreeSet::new())
+}
+
+/// As [`plan_season`], with the posters of `also_throwaway` (shown texts, compared exactly)
+/// keyed as throwaway too, as [`sister_key_with`] does.
+pub fn plan_season_with(
+    rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    aired: &[u32],
+    prefs: &TvPrefs,
+    max_plans: usize,
+    also_throwaway: &BTreeSet<String>,
+) -> Vec<SeasonPlan> {
+    let aired: BTreeSet<u32> = aired.iter().copied().collect();
+    if aired.is_empty() || max_plans == 0 {
+        return Vec::new();
+    }
+    let mut by_key: BTreeMap<SisterKey, BTreeMap<u32, &Scored>> = BTreeMap::new();
+    for episode in &aired {
+        for scored in rows_by_episode.get(episode).into_iter().flatten() {
+            let slot = by_key
+                .entry(sister_key_with(&scored.candidate, also_throwaway))
+                .or_default();
+            match slot.get(episode) {
+                Some(have) if have.score >= scored.score => {}
+                _ => {
+                    slot.insert(*episode, scored);
+                }
+            }
+        }
+    }
+    let mut keys: Vec<Candidacy> = by_key
+        .into_iter()
+        .map(|(key, rows)| Candidacy {
+            score_sum: rows.values().map(|s| i64::from(s.score)).sum(),
+            total_size: rows.values().map(|s| s.candidate.row.raw_size).sum(),
+            key,
+            rows,
+        })
+        .collect();
+    let all = aired.len();
+    let full = |k: &Candidacy| k.rows.len() as f64 / all as f64 >= prefs.min_primary_coverage;
+    // The best coverage among the releases that are not full, taken once, before sorting.
+    let best_short = keys.iter().filter(|k| !full(k)).map(|k| k.rows.len()).max();
+    let near = |k: &Candidacy| {
+        best_short.is_some_and(|best| {
+            k.rows.len() as f64 + 1e-9 >= (1.0 - prefs.coverage_tolerance) * best as f64
+        })
+    };
+    // 0: full; 1: not full but near the best that is not; 2: the rest.
+    let tier = |k: &Candidacy| match (full(k), near(k)) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    };
+    keys.sort_by(|a, b| {
+        let (ta, tb) = (tier(a), tier(b));
+        // Full first, then near the best; the rest, more episodes first.
+        ta.cmp(&tb)
+            .then_with(|| {
+                if ta < 2 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    b.rows.len().cmp(&a.rows.len())
+                }
+            })
+            // The mean score, compared without dividing: sum_a / n_a against sum_b / n_b.
+            .then_with(|| {
+                (b.score_sum * a.rows.len() as i64).cmp(&(a.score_sum * b.rows.len() as i64))
+            })
+            .then_with(|| b.total_size.cmp(&a.total_size))
+            .then_with(|| a.key.name().cmp(b.key.name()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let mut plans: Vec<SeasonPlan> = keys
+        .iter()
+        .take(max_plans)
+        .map(|k| plan_for(k, &aired, rows_by_episode, false))
+        .collect();
+    // Two plans must never read the same: where they would, say more about their releases.
+    // Compare the release's own text, not the counts after it.
+    let shown: Vec<String> = keys
+        .iter()
+        .take(max_plans)
+        .map(|k| k.key.describe())
+        .collect();
+    let same: Vec<bool> = shown
+        .iter()
+        .map(|d| shown.iter().filter(|e| *e == d).count() > 1)
+        .collect();
+    for (at, key) in keys.iter().take(max_plans).enumerate() {
+        if same[at] {
+            plans[at] = plan_for(key, &aired, rows_by_episode, true);
+        }
+    }
+    plans
+}
+
+fn plan_for(
+    primary: &Candidacy<'_>,
+    aired: &BTreeSet<u32>,
+    rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    in_full: bool,
+) -> SeasonPlan {
+    let mut episodes = Vec::new();
+    let mut missing = Vec::new();
+    for &episode in aired {
+        let (scored, from_primary) = match primary.rows.get(&episode) {
+            Some(scored) => (Some(*scored), true),
+            None => (rows_by_episode.get(&episode).and_then(|r| best(r)), false),
+        };
+        match scored {
+            Some(scored) => episodes.push(PlannedEpisode {
+                episode,
+                candidate: scored.candidate.clone(),
+                from_primary,
+            }),
+            None => missing.push(episode),
+        }
+    }
+    let filled = episodes.len() - primary.rows.len();
+    let mut summary = format!(
+        "{}/{} from {}",
+        primary.rows.len(),
+        aired.len(),
+        if in_full {
+            primary.key.describe_in_full()
+        } else {
+            primary.key.describe()
+        }
+    );
+    if filled > 0 {
+        summary.push_str(&format!(" + {filled} filled"));
+    }
+    SeasonPlan {
+        primary_key: primary.key.clone(),
+        summary,
+        episodes,
+        missing,
+        already_have: Vec::new(),
+    }
+}
+
+/// What became of one episode.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EpisodeOutcome {
+    Saved(PathBuf),
+    /// Saved from another release than the plan's, the one of `group`.
+    Diverged {
+        path: PathBuf,
+        group: String,
+    },
+    AlreadyHave,
+    Missing,
+    NotStarted,
+    Failed(String),
+}
+
+/// What a confirmed plan came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeasonReport {
+    /// Every episode of the plan, in order.
+    pub episodes: Vec<(u32, EpisodeOutcome)>,
+    /// Ctrl-C stopped it before every episode was started or finished.
+    pub interrupted: bool,
+    /// Why history could not be written, when it could not (the latest reason).
+    pub history_warning: Option<String>,
+}
+
+impl SeasonReport {
+    /// How many episodes failed.
+    pub fn failed(&self) -> usize {
+        self.count(|o| matches!(o, EpisodeOutcome::Failed(_)))
+    }
+
+    fn count(&self, which: impl Fn(&EpisodeOutcome) -> bool) -> usize {
+        self.episodes.iter().filter(|(_, o)| which(o)).count()
+    }
+
+    /// One line per episode, then the count line. Paths, groups and reasons are untrusted text.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .episodes
+            .iter()
+            .map(|(n, outcome)| match outcome {
+                EpisodeOutcome::Saved(path) => format!("E{n:02} saved {}", path.display()),
+                EpisodeOutcome::Diverged { path, group } => {
+                    format!("E{n:02} diverged (from {group}) {}", path.display())
+                }
+                EpisodeOutcome::AlreadyHave => format!("E{n:02} already have"),
+                EpisodeOutcome::Missing => format!("E{n:02} missing"),
+                EpisodeOutcome::NotStarted => format!("E{n:02} not started"),
+                EpisodeOutcome::Failed(why) => format!("E{n:02} failed: {why}"),
+            })
+            .collect();
+        let mut counts = format!(
+            "{} saved, {} diverged, {} missing, {} failed",
+            self.count(|o| matches!(o, EpisodeOutcome::Saved(_))),
+            self.count(|o| matches!(o, EpisodeOutcome::Diverged { .. })),
+            self.count(|o| matches!(o, EpisodeOutcome::Missing)),
+            self.failed(),
+        );
+        let had = self.count(|o| matches!(o, EpisodeOutcome::AlreadyHave));
+        if had > 0 {
+            counts.push_str(&format!(", {had} already had"));
+        }
+        lines.push(counts);
+        lines
+    }
+}
+
+impl fmt::Display for SeasonReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.lines().join("\n"))
+    }
+}
+
+/// A page of results and the query that found it, kept to sign downloads from and to search
+/// again when a signature has gone stale.
+struct FoundPage {
+    query: String,
+    page: SearchPage,
+}
+
+/// A season request that found plans and is waiting for a pick.
+pub struct SeasonSession {
+    pub plans: Vec<SeasonPlan>,
+    /// Easynews queries made: the season query, then one per aired episode it did not cover.
+    pub searches: usize,
+    /// Notices to show before the plans.
+    pub banners: Vec<String>,
+    /// The clause of the request the rules could not read and left out of the search.
+    pub ignored_clause: Option<String>,
+    /// Why history could not be read, when it could not.
+    pub history_warning: Option<String>,
+    /// Why there are no plans, when there are none.
+    pub failure: Option<String>,
+    /// What the user typed; history keeps it.
+    text: String,
+    /// What the files are saved and recorded under.
+    title: String,
+    year: Option<u16>,
+    season: u32,
+    auth: Authorisation,
+    pages: Vec<FoundPage>,
+    /// Which of `pages` each row came from, by hash.
+    page_of: HashMap<String, usize>,
+    /// Each row's score and where it came from, by hash, for history.
+    details: HashMap<String, (i32, Vec<String>)>,
+    /// Poster names the LLM judged throwaway for this season, on top of G-22's rule.
+    also_throwaway: BTreeSet<String>,
+}
+
+/// The source of a file, for a person: its group, else its uploader, else what the key says.
+/// `also_throwaway` is the season's set, so the name agrees with the plan's key.
+fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
+    let key = sister_key_with(c, also_throwaway);
+    if key.name().is_empty() {
+        key.describe()
+    } else {
+        key.name().to_owned()
+    }
+}
+
+impl SeasonSession {
+    /// One line per episode of plan `i` and its source; empty when there is no such plan.
+    pub fn explain(&self, i: usize) -> Vec<String> {
+        let Some(plan) = self.plans.get(i) else {
+            return Vec::new();
+        };
+        let mut lines: BTreeMap<u32, String> = BTreeMap::new();
+        for planned in &plan.episodes {
+            let row = &planned.candidate.row;
+            let how = if planned.from_primary {
+                "from"
+            } else {
+                "filled from"
+            };
+            lines.insert(
+                planned.episode,
+                format!(
+                    "E{:02} {how} {}: {}{}",
+                    planned.episode,
+                    source_name(&planned.candidate, &self.also_throwaway),
+                    row.name,
+                    row.extension
+                ),
+            );
+        }
+        for &n in &plan.missing {
+            lines.insert(n, format!("E{n:02} missing"));
+        }
+        for &n in &plan.already_have {
+            match lines.get_mut(&n) {
+                Some(line) => line.push_str(" (already have)"),
+                None => {
+                    lines.insert(n, format!("E{n:02} already have"));
+                }
+            }
+        }
+        lines.into_values().collect()
+    }
+
+    /// Download plan `i`, `concurrent_files` files at a time, and say how each episode went.
+    ///
+    /// Episodes history says were already downloaded are left out unless `redownload`. A
+    /// failed episode does not stop the rest. When `cancel` is cancelled no new episode
+    /// starts, the ones in flight stop and keep their resume state, and the report is
+    /// `interrupted`. Every episode that finished is saved and recorded.
+    pub async fn pick(
+        self,
+        i: usize,
+        by: PickedBy,
+        redownload: bool,
+        app: &Usenaut,
+        progress: ProgressSink,
+        cancel: &CancelHandle,
+    ) -> Result<SeasonReport> {
+        let plan = self
+            .plans
+            .get(i)
+            .ok_or(Error::NoSuchChoice { number: i + 1 })?;
+        let mut outcomes: BTreeMap<u32, EpisodeOutcome> = BTreeMap::new();
+        let mut queue: VecDeque<&PlannedEpisode> = VecDeque::new();
+        for &n in &plan.missing {
+            outcomes.insert(n, EpisodeOutcome::Missing);
+        }
+        for planned in &plan.episodes {
+            outcomes.insert(planned.episode, EpisodeOutcome::NotStarted);
+            if redownload || !plan.already_have.contains(&planned.episode) {
+                queue.push_back(planned);
+            }
+        }
+        if !redownload {
+            for &n in &plan.already_have {
+                outcomes.insert(n, EpisodeOutcome::AlreadyHave);
+            }
+        }
+        let total: u64 = queue.iter().map(|p| p.candidate.row.raw_size).sum();
+        let workers = (app.config.downloads.concurrent_files as usize).clamp(1, queue.len().max(1));
+        let run = Run {
+            app,
+            session: &self,
+            plan,
+            i,
+            by,
+            cancel,
+            queue: Mutex::new(queue),
+            outcomes: Mutex::new(outcomes),
+            choice: Mutex::new(None),
+            warning: Mutex::new(None),
+            interrupted: AtomicBool::new(false),
+            progress: Arc::new(Aggregate {
+                total,
+                sink: progress,
+                files: Mutex::new(HashMap::new()),
+            }),
+        };
+        let futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
+            (0..workers).map(|_| Box::pin(run.worker()) as _).collect();
+        join_all(futures).await;
+        let left = locked(&run.queue).len();
+        let interrupted = left > 0 || run.interrupted.load(Ordering::SeqCst);
+        let episodes = locked(&run.outcomes).clone().into_iter().collect();
+        let history_warning = locked(&run.warning).clone();
+        Ok(SeasonReport {
+            episodes,
+            interrupted,
+            history_warning,
+        })
+    }
+}
+
+/// Lock `m`, whatever a panicking holder left behind.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Poll every future until all are done: one task, many fetches.
+async fn join_all<'a>(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>) {
+    std::future::poll_fn(|cx| {
+        futures.retain_mut(|f| f.as_mut().poll(cx).is_pending());
+        if futures.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Progress over the whole pick: the bytes of every file so far over the bytes of all of
+/// them.
+struct Aggregate {
+    total: u64,
+    sink: ProgressSink,
+    /// Each episode's bytes done and current rate.
+    files: Mutex<HashMap<u32, (u64, f64)>>,
+}
+
+impl Aggregate {
+    fn set(&self, episode: u32, bytes_done: u64, bytes_per_sec: f64) {
+        let mut files = locked(&self.files);
+        files.insert(episode, (bytes_done, bytes_per_sec));
+        let (done, rate) = files.values().fold((0_u64, 0.0), |(d, r), (fd, fr)| {
+            (d.saturating_add(*fd), r + fr)
+        });
+        (self.sink)(ProgressEvent {
+            bytes_done: done.min(self.total),
+            total: self.total,
+            bytes_per_sec: rate,
+        });
+    }
+}
+
+/// One confirmed plan being downloaded.
+struct Run<'a> {
+    app: &'a Usenaut,
+    session: &'a SeasonSession,
+    plan: &'a SeasonPlan,
+    /// The plan's place in the shortlist, and how it was picked.
+    i: usize,
+    by: PickedBy,
+    cancel: &'a CancelHandle,
+    queue: Mutex<VecDeque<&'a PlannedEpisode>>,
+    outcomes: Mutex<BTreeMap<u32, EpisodeOutcome>>,
+    /// The id of the choice record, once it has been written (`Some(None)`: it failed).
+    choice: Mutex<Option<Option<i64>>>,
+    warning: Mutex<Option<String>>,
+    interrupted: AtomicBool,
+    progress: Arc<Aggregate>,
+}
+
+impl Run<'_> {
+    /// Take episodes off the queue until it is empty or the user has said stop.
+    async fn worker(&self) {
+        loop {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let Some(planned) = locked(&self.queue).pop_front() else {
+                return;
+            };
+            let outcome = self.episode(planned).await;
+            locked(&self.outcomes).insert(planned.episode, outcome);
+        }
+    }
+
+    async fn episode(&self, planned: &PlannedEpisode) -> EpisodeOutcome {
+        let row = &planned.candidate.row;
+        let Some(found) = self
+            .session
+            .page_of
+            .get(&row.hash)
+            .and_then(|&at| self.session.pages.get(at))
+        else {
+            return EpisodeOutcome::Failed(Error::ReleaseGone.to_string());
+        };
+        let app = self.app;
+        let downloads = &app.config.downloads;
+        let mut target = naming::tv_target(
+            &downloads.templates.tv,
+            &expand_tilde(&downloads.tv, &app.deps.home),
+            &self.session.title,
+            self.session.year,
+            (self.session.season, planned.episode),
+            &row.extension,
+        );
+        target.file = naming::unused_name(&target.dir, &target.file);
+        let progress = Arc::clone(&self.progress);
+        let episode = planned.episode;
+        let sink: ProgressSink =
+            Arc::new(move |e| progress.set(episode, e.bytes_done, e.bytes_per_sec));
+        let fetched = app
+            .fetch_row(&target, &found.query, &found.page, row, app.timed(sink))
+            .await;
+        match fetched {
+            Ok(file) => {
+                self.progress.set(episode, row.raw_size, 0.0);
+                self.record(planned, &file);
+                if planned.from_primary {
+                    EpisodeOutcome::Saved(file.path)
+                } else {
+                    EpisodeOutcome::Diverged {
+                        path: file.path,
+                        group: source_name(&planned.candidate, &self.session.also_throwaway),
+                    }
+                }
+            }
+            Err(Error::Interrupted { bytes_done, total }) => {
+                self.interrupted.store(true, Ordering::SeqCst);
+                let percent = bytes_done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(100);
+                EpisodeOutcome::Failed(format!("interrupted at {percent}%"))
+            }
+            Err(e) => EpisodeOutcome::Failed(e.to_string()),
+        }
+    }
+
+    /// Write the pick (once, with its first finished file) and this episode's download. A
+    /// failure is kept in a warning and never fails the get.
+    fn record(&self, planned: &PlannedEpisode, file: &FetchedFile) {
+        let Some(history) = &self.app.history else {
+            return;
+        };
+        let session = self.session;
+        let at = history::now_utc();
+        let choice = *locked(&self.choice).get_or_insert_with(|| {
+            match history.record_choice(&self.choice_record(&at)) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    *locked(&self.warning) = Some(e.to_string());
+                    None
+                }
+            }
+        });
+        let row = &planned.candidate.row;
+        let (score, breakdown) = session.details.get(&row.hash).cloned().unwrap_or_default();
+        let download = DownloadRecord {
+            at,
+            choice,
+            kind: MediaKind::Tv,
+            title: session.title.clone(),
+            year: session.year,
+            season: Some(session.season),
+            episode: Some(planned.episode),
+            path: file.path.clone(),
+            size: file.bytes,
+            release: format!("{}{}", row.name, row.extension),
+            group: planned.candidate.parsed.group.clone(),
+            score,
+            breakdown,
+        };
+        if let Err(e) = history.record_download(&download) {
+            *locked(&self.warning) = Some(e.to_string());
+        }
+    }
+
+    /// The pick: the plans were the shortlist, each shown with the mean score of its release.
+    fn choice_record(&self, at: &str) -> ChoiceRecord {
+        let session = self.session;
+        let shown: Vec<ShownRow> = session
+            .plans
+            .iter()
+            .map(|p| ShownRow {
+                name: p.summary.clone(),
+                score: session.mean_score(p),
+            })
+            .collect();
+        let margin = match shown.as_slice() {
+            [first, second, ..] => Some(first.score - second.score),
+            _ => None,
+        };
+        ChoiceRecord {
+            at: at.to_owned(),
+            request: session.text.clone(),
+            top: shown.first().cloned().unwrap_or(ShownRow {
+                name: self.plan.summary.clone(),
+                score: 0,
+            }),
+            shown,
+            picked_rank: self.i,
+            overrode: self.i != 0,
+            margin,
+            // A season is never fetched on a clear winner: there is always a pick.
+            clear_winner: false,
+            on_clear_winner: self.app.config.behaviour.on_clear_winner,
+            authorisation: session.auth,
+            picked_by: self.by,
+        }
+    }
+}
+
+impl SeasonSession {
+    /// The mean score of the rows `plan`'s own release supplies.
+    fn mean_score(&self, plan: &SeasonPlan) -> i32 {
+        let scores: Vec<i64> = plan
+            .episodes
+            .iter()
+            .filter(|e| e.from_primary)
+            .filter_map(|e| self.details.get(&e.candidate.row.hash))
+            .map(|(score, _)| i64::from(*score))
+            .collect();
+        let n = scores.len() as i64;
+        i32::try_from(scores.iter().sum::<i64>().checked_div(n).unwrap_or(0)).unwrap_or(0)
+    }
+}
+
+impl Usenaut {
+    /// Search and plan a whole season, from `parsed`, a request of kind `Season`.
+    ///
+    /// The show and the season's aired episodes come from metadata first, and nothing is
+    /// searched when that fails (`NoSuchSeason`, `NotAiredYet`). One season query is run
+    /// (up to `SEARCH_PAGES` pages), its rows are mapped to episodes, and a query per episode
+    /// follows only for the aired episodes it did not cover. When metadata cannot answer, the
+    /// request's own title is used and the season query's rows decide which episodes exist.
+    /// Planning downloads nothing. The LLM is asked once about the posters the rules cannot
+    /// judge (see [`uncertain_posters`]); its answer only decides which groupless posters
+    /// count as throwaway, never which release is chosen, and a failure keeps the rules' plans
+    /// and adds the usual banner.
+    pub(super) async fn start_season(
+        &self,
+        text: &str,
+        auth: Authorisation,
+        parsed: ParsedRequest,
+        llm: Option<Arc<dyn LlmClient>>,
+    ) -> Result<SeasonSession> {
+        let request = parsed.request.clone();
+        let season = request.season.ok_or_else(|| Error::Unsupported {
+            what: "a season request needs a season".to_owned(),
+        })?;
+        let resolved = tv::resolve_season(&*self.deps.metadata, &request, season).await?;
+        let name = resolved
+            .episode
+            .canonical
+            .clone()
+            .unwrap_or_else(|| request.title.clone());
+        // The request is a season's already; the rows are matched against the show's own name.
+        let mut ranking_request = Request {
+            title: name.clone(),
+            ..request
+        };
+        ranking_request.episodes.clear();
+        let runtime = resolved.episode.runtime_mins;
+
+        let mut search = Searching {
+            app: self,
+            request: ranking_request,
+            runtime,
+            season,
+            pages: Vec::new(),
+            page_of: HashMap::new(),
+            rows: 0,
+            by_episode: BTreeMap::new(),
+            failed: Vec::new(),
+        };
+        search.run(&format!("{name} s{season:02}"), None).await?;
+        let degraded = resolved.degraded;
+        let aired: Vec<u32> = if degraded {
+            search.by_episode.keys().copied().collect()
+        } else {
+            resolved.aired.clone()
+        };
+        if !degraded {
+            for &episode in &aired {
+                if !search.by_episode.contains_key(&episode) {
+                    let query = format!("{name} s{season:02}e{episode:02}");
+                    // One failed gap query leaves that episode missing, not the season lost.
+                    if let Err(e) = search.run(&query, Some(episode)).await {
+                        search
+                            .failed
+                            .push(format!("search failed for E{episode:02}: {e}"));
+                    }
+                }
+            }
+        }
+        let Searching {
+            pages,
+            page_of,
+            rows,
+            by_episode,
+            failed,
+            ..
+        } = search;
+
+        let mut session = SeasonSession {
+            plans: Vec::new(),
+            searches: pages.len() + failed.len(),
+            banners: failed,
+            ignored_clause: parsed.ignored_clause.clone(),
+            history_warning: None,
+            failure: None,
+            text: text.to_owned(),
+            title: resolved.title.clone(),
+            year: resolved.year,
+            season,
+            auth,
+            page_of,
+            details: by_episode
+                .values()
+                .flatten()
+                .map(|s| {
+                    (
+                        s.candidate.row.hash.clone(),
+                        (s.score, choice::breakdown(s)),
+                    )
+                })
+                .collect(),
+            pages,
+            also_throwaway: BTreeSet::new(),
+        };
+        // The request's own LLM failure, if any, is already said; the posters' is not said twice.
+        let mut llm_said = false;
+        if let Some(reason) = parsed.degraded
+            && let Some(line) = reason.banner(parsed.ignored_clause.as_deref())
+        {
+            session.banners.push(line);
+            llm_said = true;
+        }
+        session.banners.extend(parsed.notes);
+        if degraded {
+            session.banners.push(METADATA_UNAVAILABLE_BANNER.to_owned());
+            if let Some(why) = &resolved.reason {
+                session.banners.push(format!("TVmaze: {why}"));
+            }
+        }
+        // Nothing is asked without uncertain posters or without an LLM: `throwaway_posters`
+        // answers those itself, and `Disabled` says nothing.
+        let uncertain = uncertain_posters(&by_episode, &aired);
+        match throwaway_posters(llm.as_deref(), &uncertain).await {
+            Ok(names) => session.also_throwaway = names,
+            Err(reason) => {
+                if let Some(line) = reason.banner(None)
+                    && !llm_said
+                    && !session.banners.contains(&line)
+                {
+                    session.banners.push(line);
+                }
+            }
+        }
+        session.plans = plan_season_with(
+            &by_episode,
+            &aired,
+            &self.prefs.tv,
+            self.page_size(),
+            &session.also_throwaway,
+        );
+        if session.plans.is_empty() {
+            session.failure = Some(if rows == 0 {
+                "no results".to_owned()
+            } else {
+                "no candidates passed the filter".to_owned()
+            });
+        }
+        let have = self.already_have(&mut session, &aired);
+        for plan in &mut session.plans {
+            plan.already_have = have.clone();
+        }
+        Ok(session)
+    }
+
+    /// The aired episodes history says were already downloaded.
+    fn already_have(&self, session: &mut SeasonSession, aired: &[u32]) -> Vec<u32> {
+        let Some(history) = &self.history else {
+            return Vec::new();
+        };
+        let mut have = Vec::new();
+        for &episode in aired {
+            match history.previous_download(
+                MediaKind::Tv,
+                &session.title,
+                session.year,
+                Some(session.season),
+                Some(episode),
+            ) {
+                Ok(Some(_)) => have.push(episode),
+                Ok(None) => {}
+                Err(e) => {
+                    session.history_warning = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        have
+    }
+}
+
+/// The searches of one season so far.
+struct Searching<'a> {
+    app: &'a Usenaut,
+    /// The season's request, titled with the show's own name.
+    request: Request,
+    runtime: Option<u32>,
+    season: u32,
+    pages: Vec<FoundPage>,
+    page_of: HashMap<String, usize>,
+    /// Rows of every page, before any filter.
+    rows: usize,
+    /// What passed the filter, by episode.
+    by_episode: BTreeMap<u32, Vec<Scored>>,
+    /// A banner for each gap query that failed.
+    failed: Vec<String>,
+}
+
+impl Searching<'_> {
+    /// Run `query`, rank what it found, and add the rows of the season (or of the episode
+    /// `only`) to `by_episode`.
+    async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
+        let app = self.app;
+        let page = search_all(
+            &*app.deps.search,
+            &SearchQuery::new(query.to_owned(), FileType::Video),
+            SEARCH_PAGES,
+        )
+        .await?;
+        self.rows += page.rows.len();
+        let ranking = rank_for_episode(
+            &page.rows,
+            &self.request,
+            &app.prefs,
+            &app.config.behaviour,
+            self.runtime,
+        );
+        let at = self.pages.len();
+        for scored in ranking.candidates {
+            let parsed = &scored.candidate.parsed;
+            let [episode] = parsed.episodes.as_slice() else {
+                continue;
+            };
+            if parsed.season == Some(self.season) && only.is_none_or(|n| n == *episode) {
+                self.page_of.insert(scored.candidate.row.hash.clone(), at);
+                self.by_episode.entry(*episode).or_default().push(scored);
+            }
+        }
+        self.pages.push(FoundPage {
+            query: query.to_owned(),
+            page,
+        });
+        Ok(())
+    }
+}
