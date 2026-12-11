@@ -319,11 +319,11 @@ pub struct SeasonSession {
     details: HashMap<String, (i32, Vec<String>)>,
 }
 
-/// The source of a file, for a person: its group, else its uploader.
+/// The source of a file, for a person: its group, else its uploader, else what the key says.
 fn source_name(c: &Candidate) -> String {
     let key = sister_key(c);
     if key.name().is_empty() {
-        "an unknown release".to_owned()
+        key.describe()
     } else {
         key.name().to_owned()
     }

@@ -1769,26 +1769,18 @@ fn read_apart_plans_that_differ_only_in_resolution_despite_different_fills() -> 
 }
 
 #[test]
-fn read_apart_throwaway_uploaders_are_unknown_in_short_and_a_local_part_in_full() -> TestResult {
+fn read_apart_bare_uploaders_are_unknown_in_short_and_a_local_part_in_full() -> TestResult {
     let one = plans_of(&[("nqhwlvxii0hcy@ngpost.com", None, 2)], |n| {
         format!("Show 1x0{n}")
     })?;
     assert_eq!(one[0].summary, "2/4 from unknown uploader h264");
-    let two = plans_of(
-        &[
-            ("nqhwlvxii0hcy@ngpost.com", None, 3),
-            ("x7rcoedkrtd2p@ngpost.com", None, 2),
-        ],
-        |n| format!("Show 1x0{n}"),
-    )?;
+    let two = plans_of(&[("bob@x.y", None, 3), ("alice@x.y", None, 2)], |n| {
+        format!("Show 1x0{n}")
+    })?;
     assert_eq!(two.len(), 2);
+    assert!(from_text(&two[0]).contains("uploader bob "), "{:?}", two[0]);
     assert!(
-        from_text(&two[0]).contains("uploader nqhwlvxii0hc "),
-        "{:?}",
-        two[0]
-    );
-    assert!(
-        from_text(&two[1]).contains("uploader x7rcoedkrtd2 "),
+        from_text(&two[1]).contains("uploader alice "),
         "{:?}",
         two[1]
     );
@@ -1813,5 +1805,227 @@ fn read_apart_a_display_name_is_used_and_a_bare_name_is_unchanged() -> TestResul
         "{both:?}"
     );
     assert!(!both.iter().any(|p| p.summary.contains("<")));
+    Ok(())
+}
+
+// --- G-22: a groupless set under throwaway posters is one release -----------------------------
+
+/// Episodes `1..=n` of a groupless set, each posted by `poster(n)`, as `plan_season` sees them.
+fn groupless_rows(
+    n: u32,
+    poster: impl Fn(u32) -> String,
+    xres: u32,
+    first_score: i32,
+    rows: &mut BTreeMap<u32, Vec<Scored>>,
+) -> TestResult {
+    for e in 1..=n {
+        let c = candidate(
+            &format!(
+                "Show - S01E{e:02} - Title WEBDL-{}p",
+                if xres > 1500 { 1080 } else { 720 }
+            ),
+            &poster(e),
+            "H264",
+            xres,
+            1_000_000,
+        )?;
+        rows.entry(e)
+            .or_default()
+            .push(scored_candidate(c, first_score));
+    }
+    Ok(())
+}
+
+fn hex_poster(e: u32) -> String {
+    format!("5e1f2ec4{e:02x}")
+}
+
+#[test]
+fn throwaway_hex_posters_make_one_plan_over_the_season() -> TestResult {
+    let mut rows = BTreeMap::new();
+    groupless_rows(52, hex_poster, 1920, 50, &mut rows)?;
+    let plans = plan_season(&rows, &range(1, 52), &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 1, "{plans:?}");
+    assert!(
+        plans[0].summary.starts_with("52/52 from unknown uploader"),
+        "{}",
+        plans[0].summary
+    );
+    assert!(!plans[0].summary.contains("filled"), "{}", plans[0].summary);
+    Ok(())
+}
+
+#[test]
+fn throwaway_bare_addresses_make_one_plan_over_the_season() -> TestResult {
+    let mut rows = BTreeMap::new();
+    groupless_rows(
+        52,
+        |e| format!("x7rcoedkrt{e:02}d2p@ngpost.com"),
+        1920,
+        50,
+        &mut rows,
+    )?;
+    let plans = plan_season(&rows, &range(1, 52), &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 1, "{plans:?}");
+    assert!(
+        plans[0].summary.starts_with("52/52 from unknown uploader"),
+        "{}",
+        plans[0].summary
+    );
+    Ok(())
+}
+
+#[test]
+fn throwaway_guard_a_named_poster_keeps_its_poster_key() -> TestResult {
+    let mut rows = BTreeMap::new();
+    groupless_rows(4, |_| "bob <b@x.y>".to_owned(), 1920, 50, &mut rows)?;
+    let plans = plan_season(&rows, &range(1, 4), &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].summary, "4/4 from bob h264");
+    // And a second named poster is a second release.
+    groupless_rows(4, |_| "alice <a@x.y>".to_owned(), 1920, 40, &mut rows)?;
+    let plans = plan_season(&rows, &range(1, 4), &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 2, "{plans:?}");
+    Ok(())
+}
+
+#[test]
+fn throwaway_sets_at_two_resolutions_give_two_plans_that_read_apart() -> TestResult {
+    let mut rows = BTreeMap::new();
+    groupless_rows(4, hex_poster, 1920, 50, &mut rows)?;
+    groupless_rows(4, |e| format!("9a8b7c6d{e:02x}"), 1280, 40, &mut rows)?;
+    let plans = plan_season(&rows, &range(1, 4), &tv_prefs(1.0), 5);
+    assert_eq!(counts(&plans), ["4/4", "4/4"], "{plans:?}");
+    assert_ne!(from_text(&plans[0]), from_text(&plans[1]), "{plans:?}");
+    assert!(plans[0].summary.contains("1080p"), "{}", plans[0].summary);
+    assert!(plans[1].summary.contains("720p"), "{}", plans[1].summary);
+    Ok(())
+}
+
+#[test]
+fn throwaway_guard_a_grouped_release_keys_and_labels_by_its_group() -> TestResult {
+    let mut rows: BTreeMap<u32, Vec<Scored>> = BTreeMap::new();
+    for e in 1..=3 {
+        let c = candidate(
+            &format!("Show.S01E{e:02}.1080p.WEB-DL.x264-webtube"),
+            &hex_poster(e),
+            "H264",
+            1920,
+            1_000_000,
+        )?;
+        rows.entry(e).or_default().push(scored_candidate(c, 50));
+    }
+    let plans = plan_season(&rows, &range(1, 3), &tv_prefs(1.0), 5);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].summary, "3/3 from webtube WEB-DL h264");
+    let a = candidate(
+        "Show.S01E01.1080p.WEB-DL.x264-webtube",
+        "5e1f2ec466",
+        "H264",
+        1920,
+        1,
+    )?;
+    let b = candidate(
+        "Show.S01E02.1080p.WEB-DL.x264-webtube",
+        "bob",
+        "H264",
+        1920,
+        1,
+    )?;
+    assert_eq!(sister_key(&a), sister_key(&b));
+    Ok(())
+}
+
+#[test]
+fn throwaway_posters_key_alike_and_named_ones_apart() -> TestResult {
+    let key = |poster: &str| -> Result<_, Box<dyn Error>> {
+        Ok(sister_key(&candidate(
+            "Show 1x01",
+            poster,
+            "H264",
+            1920,
+            1_000_000,
+        )?))
+    };
+    let unknown = key("5e1f2ec466")?;
+    // Throwaway: all key alike, with no uploader in the label.
+    for poster in [
+        "nqhwlvxii0hcy",
+        "deadbeef",
+        "x7rcoedkrtd2p@ngpost.com",
+        "x7rcoedkrtd2p@ngpost.com (nobody)",
+        "5e1f2ec466 <a@b>",
+        "",
+    ] {
+        let k = key(poster)?;
+        assert_eq!(k, unknown, "{poster:?}");
+        assert!(
+            k.describe_in_full().starts_with("unknown uploader"),
+            "{poster:?}: {}",
+            k.describe_in_full()
+        );
+    }
+    // Not throwaway: each its own key.
+    let mut seen = vec![unknown];
+    for poster in ["bob", "Yenc Poster", "power-post", "abc12", "a@b"] {
+        let k = key(poster)?;
+        assert!(!seen.contains(&k), "{poster:?} keyed like another poster");
+        seen.push(k);
+    }
+    assert_eq!(
+        key("a@b")?.describe_in_full(),
+        "uploader a 1080p h264 ~1.0 Mb/s"
+    );
+    assert_eq!(key("a@b")?.describe(), "unknown uploader h264");
+    Ok(())
+}
+
+#[tokio::test]
+async fn throwaway_diverged_episode_reads_from_unknown_uploader() -> TestResult {
+    let row = |hash: &str, name: &str, poster: &str, xres: u32, size: u64| {
+        serde_json::json!({
+            "hash": hash, "fn": name, "extension": ".mkv", "rawSize": size,
+            "size": "1 GB", "runtime": 2700, "xres": xres, "yres": 1080,
+            "vcodec": "H264", "acodec": "AAC", "alangs": ["eng"], "passwd": false,
+            "virus": false, "poster": poster, "ts": 1700000000, "type": "VIDEO",
+            "sig": "synthetic-sig"
+        })
+    };
+    let page: SearchPage = serde_json::from_value(serde_json::json!({
+        "sid": "synthetic-sid", "results": 4, "perPage": "250", "numPages": 1, "page": 1,
+        "returned": 4, "downURL": "https://members.example.invalid/dl", "dlFarm": "farm",
+        "dlPort": 443,
+        "data": [
+            row("a1", "Test Show - S01E01 - Title WEBDL-1080p", "5e1f2ec461", 1920, 1_500_000_001),
+            row("a2", "Test Show - S01E02 - Title WEBDL-1080p", "5e1f2ec462", 1920, 1_500_000_002),
+            row("a3", "Test Show - S01E03 - Title WEBDL-720p", "9a8b7c6d03", 1280, 700_000_003),
+            row("a4", "Test Show - S01E04 - Title WEBDL-1080p", "5e1f2ec464", 1920, 1_500_000_004),
+        ]
+    }))?;
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = FakeSearch::by_query(vec![("test show s01", page)]);
+    let r = rig(test_show(4), search, transport, "")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let plan = s.plans.first().ok_or("no plan")?;
+    assert!(
+        plan.summary.starts_with("3/4 from unknown uploader"),
+        "{}",
+        plan.summary
+    );
+    let report = pick(s, &r, 0, false).await?;
+    assert!(
+        report
+            .lines()
+            .iter()
+            .any(|l| l.contains("E03 diverged (from unknown uploader")),
+        "{report}"
+    );
+    assert!(
+        !report
+            .lines()
+            .iter()
+            .any(|l| l.contains("an unknown release")),
+        "{report}"
+    );
     Ok(())
 }
