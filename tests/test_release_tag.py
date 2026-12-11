@@ -133,11 +133,13 @@ def test_unresolvable_rev(repo: Path) -> None:
     assert 'nosuchref' in r.stderr
 
 
-def test_workflow_runs_only_on_push_to_main() -> None:
+def test_workflow_runs_on_main_and_releases_only_on_push() -> None:
     text = WORKFLOW.read_text()
     doc = yaml.safe_load(text)
     triggers = doc.get('on', doc.get(True))
-    assert triggers == {'push': {'branches': ['main']}}
+    assert triggers == {'push': {'branches': ['main']}, 'pull_request': {'branches': ['main']}}
+    assert doc['jobs']['release']['if'] == "github.event_name == 'push'"
+    assert 'if' not in doc['jobs']['build']
     assert 'DRY_RUN' not in text
 
 
