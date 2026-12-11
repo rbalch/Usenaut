@@ -307,6 +307,7 @@ impl Clock for RealClock {
 fn options(segments: u32) -> SegmentOptions {
     SegmentOptions {
         segments,
+        chunk_bytes: MIB,
         bytes_per_sec: None,
         cancel: CancelHandle::new(),
     }
@@ -457,6 +458,7 @@ async fn interrupted_run(tmp: &Path) -> Result<(CoreError, PathBuf), Box<dyn Err
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 4,
+            chunk_bytes: MIB,
             bytes_per_sec: None,
             cancel: cancel.clone(),
         },
@@ -691,6 +693,7 @@ async fn starting_over_empties_a_longer_part_and_writes_the_sidecar_at_once() ->
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 2,
+            chunk_bytes: MIB,
             bytes_per_sec: None,
             cancel: cancel.clone(),
         },
@@ -883,6 +886,7 @@ async fn a_cap_of_n_bytes_a_second_makes_4n_bytes_take_four_to_five_clock_second
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 4,
+            chunk_bytes: MIB,
             bytes_per_sec: Some(n),
             cancel: CancelHandle::new(),
         },
@@ -919,6 +923,7 @@ async fn the_cap_is_a_total_across_fetches_running_at_once() -> TestResult {
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 2,
+            chunk_bytes: MIB,
             bytes_per_sec: Some(n),
             cancel: CancelHandle::new(),
         },
@@ -951,6 +956,7 @@ async fn time_passing_before_a_fetch_is_no_credit_toward_its_cap() -> TestResult
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 4,
+            chunk_bytes: MIB,
             bytes_per_sec: Some(n),
             cancel: CancelHandle::new(),
         },
@@ -1034,6 +1040,7 @@ async fn the_handle_is_armed_for_the_length_of_a_fetch_and_no_longer() -> TestRe
     let t = SegmentedTransport::new(
         SegmentOptions {
             segments: 2,
+            chunk_bytes: MIB,
             bytes_per_sec: None,
             cancel: cancel.clone(),
         },
@@ -1293,4 +1300,106 @@ async fn farm_that_cannot_be_connected_to_goes_back_through_the_first_hop() -> T
         "the working farm took the rest"
     );
     Ok(())
+}
+
+fn options_chunked(segments: u32, chunk_bytes: u64) -> SegmentOptions {
+    SegmentOptions {
+        chunk_bytes,
+        ..options(segments)
+    }
+}
+
+/// Inclusive `(start, end)` ranges as the sizes of the chunks, clipped to `total`, sorted.
+fn chunk_sizes(ranges: &[(u64, u64)], total: u64) -> Vec<u64> {
+    let mut sizes: Vec<u64> = ranges
+        .iter()
+        .map(|&(a, b)| b.min(total - 1) - a + 1)
+        .collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+#[tokio::test]
+async fn chunk_size_of_8_mib_makes_a_20_mib_download_three_range_requests() -> TestResult {
+    let rig = rig(20 * MIB, Mode::Ranged).await;
+    let tmp = tempfile::tempdir()?;
+    let t = SegmentedTransport::new(options_chunked(4, 8 * MIB), RealClock::arc())?;
+    let fetched = t.fetch(rig.request(tmp.path()), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(20 * MIB));
+    let ranges = rig.farm_ranges().await?;
+    assert_eq!(
+        chunk_sizes(&ranges, 20 * MIB),
+        vec![4 * MIB, 8 * MIB, 8 * MIB]
+    );
+    let mut starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, vec![0, 8 * MIB, 16 * MIB]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chunk_size_of_8_mib_keeps_the_first_chunk_when_cancelled_and_a_resume_fetches_the_rest()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let delay: Delay = Arc::new(|start| {
+        if start >= 8 * MIB {
+            Duration::from_secs(30)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let held = rig_with(body(20 * MIB), Mode::Ranged, delay, None).await;
+    let dest = tmp.path().join("m");
+    let cancel = CancelHandle::new();
+    let t = SegmentedTransport::new(
+        SegmentOptions {
+            cancel: cancel.clone(),
+            ..options_chunked(1, 8 * MIB)
+        },
+        RealClock::arc(),
+    )?;
+    let req = held.request(&dest);
+    let task = tokio::spawn(async move { t.fetch(req, noop()).await });
+    let state = state_of(&dest);
+    let began = Instant::now();
+    while done_ranges(&state).is_none_or(|d| d.iter().map(|(a, b)| b - a).sum::<u64>() < 8 * MIB) {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "the chunk never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), task).await??;
+    assert!(result.is_err(), "a cancelled fetch must fail");
+    assert_eq!(done_ranges(&state), Some(vec![(0, 8 * MIB)]));
+
+    let fresh = rig(20 * MIB, Mode::Ranged).await;
+    let t = SegmentedTransport::new(options_chunked(1, 8 * MIB), RealClock::arc())?;
+    let fetched = t.fetch(fresh.request(&dest), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(20 * MIB));
+    let mut starts: Vec<u64> = fresh.farm_ranges().await?.iter().map(|r| r.0).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, vec![8 * MIB, 16 * MIB]);
+    assert_eq!(fresh.ranged_bytes().await?, 12 * MIB);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chunk_size_of_zero_behaves_as_1_mib() -> TestResult {
+    let rig = rig(3 * MIB, Mode::Ranged).await;
+    let tmp = tempfile::tempdir()?;
+    let t = SegmentedTransport::new(options_chunked(2, 0), RealClock::arc())?;
+    let fetched = t.fetch(rig.request(tmp.path()), noop()).await?;
+    assert_eq!(std::fs::read(&fetched.path)?, body(3 * MIB));
+    assert_eq!(
+        chunk_sizes(&rig.farm_ranges().await?, 3 * MIB),
+        vec![MIB, MIB, MIB]
+    );
+    Ok(())
+}
+
+#[test]
+fn chunk_size_in_production_is_8_mib() {
+    assert_eq!(usenaut_core::download::DOWNLOAD_CHUNK_BYTES, 8 * MIB);
 }

@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::{BehaviourConfig, Config};
 use crate::download::{
-    CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, SegmentOptions,
-    SegmentedTransport, Transport,
+    CancelHandle, DOWNLOAD_CHUNK_BYTES, FetchRequest, FetchedFile, ProgressEvent, ProgressSink,
+    SegmentOptions, SegmentedTransport, Transport,
 };
 use crate::easynews::{
     Clock, FileType, HttpsSearch, Row, SearchBackend, SearchPage, SearchQuery, SystemClock,
@@ -111,6 +111,7 @@ impl Deps {
         let clock = Arc::new(SystemClock::new());
         let options = SegmentOptions {
             segments: config.downloads.segments,
+            chunk_bytes: DOWNLOAD_CHUNK_BYTES,
             bytes_per_sec: match overrides.bytes_per_sec {
                 Some(rate) => Some(rate),
                 None => config.downloads.bandwidth_limit_bytes_per_sec()?,

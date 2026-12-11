@@ -918,8 +918,8 @@ mod interrupt {
     //! way the Ctrl-C handler cancels it. Per-`Range` delays hold the later chunks back.
 
     use std::io::Cursor;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use usenaut_cli::{Console, Terminals, run_with_cancel};
@@ -930,7 +930,7 @@ mod interrupt {
     use super::{PASS, SIG, TestResult, USER, auth_present, body};
 
     const MIB: u64 = 1024 * 1024;
-    const TOTAL: u64 = 5 * MIB;
+    const TOTAL: u64 = 20 * MIB;
     const NAME: &str = "Dune Part Two (2024).mkv";
 
     struct Run {
@@ -976,20 +976,25 @@ mod interrupt {
             .unwrap_or(0)
     }
 
-    #[test]
-    fn a_cancelled_get_exits_130_keeps_its_part_and_a_second_run_resumes_and_saves() -> TestResult {
-        let rt = tokio::runtime::Runtime::new()?;
-        let server = rt.block_on(MockServer::start());
+    type Ranges = Arc<Mutex<Vec<(u64, u64)>>>;
+
+    /// Mount search, the first hop and a ranged farm on `server`. While `stall` is set, ranges
+    /// at or after 8 MiB are held for 30 s.
+    fn mount(
+        rt: &tokio::runtime::Runtime,
+        server: &MockServer,
+        stall: &Arc<AtomicBool>,
+        ranged_bytes: &Arc<AtomicU64>,
+        ranges: &Ranges,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let uri = server.uri();
         let page = one_row_page(&uri)?;
-        let stall = Arc::new(AtomicBool::new(true));
-        let ranged_bytes = Arc::new(AtomicU64::new(0));
         let base = uri.clone();
         rt.block_on(async {
             Mock::given(method("GET"))
                 .and(path("/2.0/search/solr-search/advanced"))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
-                .mount(&server)
+                .mount(server)
                 .await;
             Mock::given(method("GET"))
                 .and(path_regex("^/dl/"))
@@ -1001,9 +1006,9 @@ mod interrupt {
                     ResponseTemplate::new(302)
                         .insert_header("Location", format!("{base}/farm{rest}?sig={SIG}").as_str())
                 })
-                .mount(&server)
+                .mount(server)
                 .await;
-            let (stall, counted) = (stall.clone(), ranged_bytes.clone());
+            let (stall, counted, seen) = (stall.clone(), ranged_bytes.clone(), ranges.clone());
             Mock::given(method("GET"))
                 .and(path_regex("^/farm/"))
                 .respond_with(move |r: &Request| {
@@ -1019,7 +1024,8 @@ mod interrupt {
                     };
                     let b = b.min(TOTAL - 1);
                     counted.fetch_add(b - a + 1, Ordering::SeqCst);
-                    let held = stall.load(Ordering::SeqCst) && a >= 2 * MIB;
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push((a, b));
+                    let held = stall.load(Ordering::SeqCst) && a >= 8 * MIB;
                     ResponseTemplate::new(206)
                         .insert_header("Content-Range", format!("bytes {a}-{b}/{TOTAL}").as_str())
                         .set_body_bytes(body(TOTAL)[a as usize..=b as usize].to_vec())
@@ -1029,10 +1035,16 @@ mod interrupt {
                             Duration::ZERO
                         })
                 })
-                .mount(&server)
+                .mount(server)
                 .await;
         });
+        Ok(())
+    }
 
+    /// A config directory whose `[easynews]` points at `uri`; returns it with the movies dir.
+    fn config_for(
+        uri: &str,
+    ) -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
         let cfg = tempfile::tempdir()?;
         let movies = cfg.path().join("movies");
         std::fs::create_dir_all(cfg.path().join("usenaut"))?;
@@ -1043,52 +1055,99 @@ mod interrupt {
                 movies.display()
             ),
         )?;
+        Ok((cfg, movies))
+    }
+
+    /// One `usenaut get` of the Dune row, in-process, cancellable through `cancel`.
+    fn get(xdg: &str, cancel: CancelHandle) -> Run {
+        let env = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.to_owned()),
+            "XDG_DATA_HOME" => Some(format!("{xdg}/data")),
+            "HOME" => Some("/nonexistent-home".to_owned()),
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let args: Vec<String> = ["get", "dune part two", "--pick", "1", "--no-llm"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = Cursor::new(Vec::new());
+        let code = run_with_cancel(
+            &args,
+            &env,
+            Console {
+                input: &mut input,
+                terminals: Terminals {
+                    input: false,
+                    output: false,
+                },
+                out: &mut out,
+                err: &mut err,
+            },
+            cancel,
+        );
+        Run {
+            code,
+            out: String::from_utf8_lossy(&out).into_owned(),
+            err: String::from_utf8_lossy(&err).into_owned(),
+        }
+    }
+
+    #[test]
+    fn production_chunk_size_is_8_mib_so_a_20_mib_file_takes_three_range_requests() -> TestResult {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let ranges = Ranges::default();
+        mount(
+            &rt,
+            &server,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicU64::new(0)),
+            &ranges,
+        )?;
+        let (cfg, movies) = config_for(&server.uri())?;
+        let xdg = cfg.path().to_string_lossy().into_owned();
+        let run = get(&xdg, CancelHandle::new());
+        assert_eq!(run.code, 0, "{}{}", run.out, run.err);
+        let mut got: Vec<u64> = ranges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(a, b)| b.min(TOTAL - 1) - a + 1)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![4 * MIB, 8 * MIB, 8 * MIB]);
+        let saved = movies.join("Dune Part Two (2024)").join(NAME);
+        assert_eq!(std::fs::read(saved)?, body(TOTAL));
+        drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_get_exits_130_keeps_its_part_and_a_second_run_resumes_and_saves() -> TestResult {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let uri = server.uri();
+        let stall = Arc::new(AtomicBool::new(true));
+        let ranged_bytes = Arc::new(AtomicU64::new(0));
+        let ranges = Ranges::default();
+        mount(&rt, &server, &stall, &ranged_bytes, &ranges)?;
+
+        let (cfg, movies) = config_for(&uri)?;
         let xdg = cfg.path().to_string_lossy().into_owned();
         let dir = movies.join("Dune Part Two (2024)");
         let state = dir.join(format!("{NAME}.part.state"));
 
-        let go = |cancel: CancelHandle| -> Run {
-            let env = |k: &str| match k {
-                "XDG_CONFIG_HOME" => Some(xdg.clone()),
-                "XDG_DATA_HOME" => Some(format!("{xdg}/data")),
-                "HOME" => Some("/nonexistent-home".to_owned()),
-                "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
-                "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
-                _ => None,
-            };
-            let args: Vec<String> = ["get", "dune part two", "--pick", "1", "--no-llm"]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect();
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let mut input = Cursor::new(Vec::new());
-            let code = run_with_cancel(
-                &args,
-                &env,
-                Console {
-                    input: &mut input,
-                    terminals: Terminals {
-                        input: false,
-                        output: false,
-                    },
-                    out: &mut out,
-                    err: &mut err,
-                },
-                cancel,
-            );
-            Run {
-                code,
-                out: String::from_utf8_lossy(&out).into_owned(),
-                err: String::from_utf8_lossy(&err).into_owned(),
-            }
-        };
+        let go = |cancel: CancelHandle| get(&xdg, cancel);
 
-        // First run: cancelled once the first two chunks are on disk.
+        // First run: cancelled once the first 8 MiB chunk is on disk.
         let cancel = CancelHandle::new();
         let first = std::thread::scope(|s| -> Result<Run, Box<dyn std::error::Error>> {
             let runner = s.spawn(|| go(cancel.clone()));
             let began = Instant::now();
-            while done_bytes(&state) < 2 * MIB {
+            while done_bytes(&state) < 8 * MIB {
                 if began.elapsed() > Duration::from_secs(20) || runner.is_finished() {
                     cancel.cancel();
                     let run = runner.join().map_err(|_| "the run panicked")?;
