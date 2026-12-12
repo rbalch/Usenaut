@@ -26,6 +26,9 @@ const TRYIT: [&str; 3] = [
     "tryit.rar.movie.part2.rar",
     "tryit.rar.movie.part3.rar",
 ];
+/// The resolution tag the "meets the bar" sets carry in their names; the transport drops it to
+/// find the fixture volume.
+const RES_TAG: &str = ".1080p";
 const SET4: [&str; 3] = ["set4.rar", "set4.r00", "set4.r01"];
 const COMP: [&str; 3] = ["comp5.part1.rar", "comp5.part2.rar", "comp5.part3.rar"];
 
@@ -41,9 +44,24 @@ fn payload() -> Vec<u8> {
 
 /// A search page whose rows are the volumes in `files`, each as big as its file.
 fn page_of(files: &[&str]) -> Result<SearchPage, Box<dyn Error>> {
+    page_named(files, "", None)
+}
+
+/// As [`page_of`], but each row's name carries `tag` after the title (`tryit.rar.movie` + tag),
+/// and each volume claims `size` bytes when given. The transport still serves the fixture.
+fn page_named(
+    files: &[&str],
+    tag: &str,
+    size_each: Option<u64>,
+) -> Result<SearchPage, Box<dyn Error>> {
     let mut rows = Vec::new();
     for file in files {
-        let size = std::fs::metadata(fixture(file))?.len();
+        let size = match size_each {
+            Some(size) => size,
+            None => std::fs::metadata(fixture(file))?.len(),
+        };
+        let shown = file.replacen("tryit.rar.movie", &format!("tryit.rar.movie{tag}"), 1);
+        let file = shown.as_str();
         let (name, ext) = file.rsplit_once('.').ok_or("no extension")?;
         rows.push(serde_json::json!({
             "hash": format!("hash-{file}"), "fn": name, "extension": format!(".{ext}"),
@@ -116,7 +134,8 @@ impl Transport for ArchiveTransport {
         if stale.is_some() {
             return Err(CoreError::AuthOrStaleSig);
         }
-        let mut bytes = std::fs::read(fixture(&req.file_name)).map_err(io(&req.dest_dir))?;
+        let served = req.file_name.replace(RES_TAG, "");
+        let mut bytes = std::fs::read(fixture(&served)).map_err(io(&req.dest_dir))?;
         if let Some((file, at)) = &self.corrupt
             && *file == req.file_name
         {
@@ -204,9 +223,19 @@ impl Rig {
 }
 
 fn rig(files: &[&str], transport: ArchiveTransport) -> Result<Rig, Box<dyn Error>> {
+    rig_with(page_of(files)?, transport, "", Arc::new(NoMetadata))
+}
+
+/// A rig over `page`, with `extra` TOML appended to the config and `metadata` for the film.
+fn rig_with(
+    page: SearchPage,
+    transport: ArchiveTransport,
+    extra: &str,
+    metadata: Arc<dyn MetadataProvider>,
+) -> Result<Rig, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let config = Config::from_toml_str(&format!(
-        "[downloads]\nmovies = \"{}/movies\"\n",
+        "[downloads]\nmovies = \"{}/movies\"\n{extra}",
         tmp.path().display()
     ))?;
     let secrets = Secrets {
@@ -218,7 +247,7 @@ fn rig(files: &[&str], transport: ArchiveTransport) -> Result<Rig, Box<dyn Error
         indexer_api_key: None,
     };
     let search = Arc::new(FakeSearch {
-        page: page_of(files)?,
+        page,
         seen: Mutex::new(Vec::new()),
     });
     let transport = Arc::new(transport);
@@ -232,7 +261,7 @@ fn rig(files: &[&str], transport: ArchiveTransport) -> Result<Rig, Box<dyn Error
             clock: Arc::new(Ticks(AtomicUsize::new(0))),
             home: tmp.path().join("home"),
             llm: None,
-            metadata: Arc::new(NoMetadata),
+            metadata,
         },
     )
     .with_file_type(FileType::Archive);
@@ -537,5 +566,64 @@ async fn a_dropped_set_is_named_by_the_set_in_an_explanation() -> TestResult {
         .find(|l| l.contains("title mismatch"))
         .ok_or_else(|| format!("no dropped set in {lines:?}"))?;
     assert_eq!(dropped.trim(), "set4  [title mismatch]", "{lines:?}");
+    Ok(())
+}
+
+// HTF-10: `--yes` with `on_clear_winner = "auto"` takes a set only when it meets the bar.
+
+const AUTO: &str = "[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 0.0\n";
+
+#[tokio::test]
+async fn a_set_below_the_bar_is_not_fetched_under_auto_and_says_why() -> TestResult {
+    // No resolution in the name: graded below every bar.
+    let r = rig_with(
+        page_of(&TRYIT)?,
+        ArchiveTransport::new(),
+        AUTO,
+        Arc::new(OneFilm),
+    )?;
+    let s = r
+        .app
+        .start_get("tryit rar movie", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert_eq!(s.state, State::Choosing, "{:?}", s.banners);
+    assert!(r.transport.fetched().is_empty(), "nothing is downloaded");
+    assert!(
+        s.banners
+            .iter()
+            .any(|b| b == "--yes ignored: the best pick is below your 1080p bar"),
+        "{:?}",
+        s.banners
+    );
+    assert!(!r.app.would_fetch_at_once(&s));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_set_that_meets_the_bar_is_fetched_at_once_under_auto() -> TestResult {
+    let r = rig_with(
+        page_named(&TRYIT, RES_TAG, Some(3_000_000_000))?,
+        ArchiveTransport::new(),
+        AUTO,
+        Arc::new(OneFilm),
+    )?;
+    let s = r
+        .app
+        .start_get("tryit rar movie", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert!(
+        matches!(s.state, State::Done(_)),
+        "{:?} {:?}",
+        s.state,
+        s.banners
+    );
+    assert!(
+        !s.banners.iter().any(|b| b.contains("--yes ignored")),
+        "{:?}",
+        s.banners
+    );
+    assert!(r.app.would_fetch_at_once(&s));
     Ok(())
 }

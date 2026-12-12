@@ -622,7 +622,7 @@ impl Usenaut {
             State::Choosing
         };
         let preselected = (ranking.clear_winner && !ranking.candidates.is_empty()).then_some(0);
-        // `--yes` and "auto" take a clear winner of the ladder only when it meets the bar.
+        // `--yes` and "auto" take a clear winner, of any single pick, only when it meets the bar.
         let meets = grades.first().is_some_and(|g| g.meets(report.bar));
         let would_fetch = state == State::Choosing
             && choice::fetches_at_once(
@@ -630,7 +630,7 @@ impl Usenaut {
                 self.config.behaviour.on_clear_winner,
                 ranking.clear_winner,
             );
-        let below_bar = ladder && would_fetch && !meets;
+        let below_bar = would_fetch && !meets;
         let fetch_now = would_fetch && !below_bar;
         let rows_found: Vec<Row> = match &climb {
             Some(c) => c.video_rows().to_vec(),
@@ -944,7 +944,7 @@ impl Usenaut {
             found.auth,
             self.config.behaviour.on_clear_winner,
             found.ranking.clear_winner,
-        ) && (found.climb.is_none() || found.top_meets_bar())
+        ) && found.top_meets_bar()
     }
 
     /// Look the movie or episode up in history, and note what was found (or why it could not be).

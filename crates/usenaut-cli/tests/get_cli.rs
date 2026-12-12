@@ -2443,6 +2443,16 @@ fn archive_page(uri: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn run_archive(args: &[&str], input: &str, tty: bool) -> Result<ArchiveRun, Box<dyn Error>> {
+    run_archive_with("", args, input, tty)
+}
+
+/// As [`run_archive`], with `extra` TOML appended to the config file.
+fn run_archive_with(
+    extra: &str,
+    args: &[&str],
+    input: &str,
+    tty: bool,
+) -> Result<ArchiveRun, Box<dyn Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     let server = rt.block_on(MockServer::start());
     let uri = server.uri();
@@ -2491,7 +2501,7 @@ fn run_archive(args: &[&str], input: &str, tty: bool) -> Result<ArchiveRun, Box<
         cfg.path().join("usenaut/config.toml"),
         format!(
             "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
-             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n",
+             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n{extra}",
             closed.local_addr()?.port(),
             cfg.path().display(),
             movies.display()
@@ -3070,4 +3080,34 @@ mod ladder {
         }
         Ok(())
     }
+}
+
+#[test]
+fn yes_with_auto_and_a_below_bar_set_downloads_nothing_and_gives_one_reason() -> TestResult {
+    let o = run_archive_with(
+        AUTO_CLEAR,
+        &["get", "--yes", "--type", "archive", "tryit rar movie"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(files_under(&o.movies).is_empty());
+    let said: Vec<&str> = o
+        .out
+        .lines()
+        .chain(o.err.lines())
+        .filter(|l| l.contains("--yes ignored"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}\n{}\n{}", o.out, o.err);
+    assert!(
+        said[0].contains("the best pick is below your 1080p bar"),
+        "{said:?}"
+    );
+    assert!(
+        o.err
+            .contains("refusing to choose without a terminal: pass --pick N"),
+        "{}",
+        o.err
+    );
+    Ok(())
 }
