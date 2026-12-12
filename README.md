@@ -32,6 +32,7 @@ server, so the same engine will answer from Claude too.
 
 ```
 $ usenaut search --why "nosferatu"
+step 1 "nosferatu": 3 candidates, 2 meets 1080p
   1 ★   51  Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA.mkv  2160p  hevc  web-dl  dv  ...  23.0 GiB
       +40 resolution 2160p
       +18 source web-dl
@@ -40,12 +41,16 @@ $ usenaut search --why "nosferatu"
       -40 hdr DV, no fallback
       +3 audio Atmos
       = 51 total
+      found by: "nosferatu" (title)
   2     37  Nosferatu_1922-1080p_x264_eng_sub_ita_eng_ac3-grpb.mkv  1080p  h264  ...  3.0 GiB
       +27 resolution 1080p
       +0 source none
       +10 codec h264
       = 37 total
+      found by: "nosferatu" (title)
   ...
+meets your 1080p bar: 2 of 3
+good 4K: 1 (best: Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA)
 3 ranked, 43 dropped (page 1 of 1)
 ```
 
@@ -87,7 +92,7 @@ The current plan is [`docs/specs/get.md`](docs/specs/get.md), built task by task
 
 | Command | What it does |
 |---|---|
-| `usenaut search <text>` | Searches, filters and ranks video rows. `--why` score breakdowns, `--dropped` filtered rows with reasons, `--raw` unranked rows, `--pages N` more pages, `--type audio` audio rows (always raw) |
+| `usenaut search <text>` | Searches, filters and ranks video rows. A movie search says what it tried, one `step ...` line per query (`step 1` is your title; when nothing meets your quality bar it goes on to TMDB's other titles, `step 2a`, and the local LLM's phrases, `step 2b`) and stops at the first step where something does. `--why` score breakdowns and which phrase found each row (`found by:`), `--dropped` filtered rows with reasons, `--raw` unranked rows, `--pages N` more pages, `--type audio` audio rows (always raw) |
 | `usenaut parse <name>...` | What the release-name parser finds: title, year, season and episodes, resolution, codec, source, HDR, audio, edition, group, sample and extras flags |
 | `usenaut get <text> [--pick N] [--yes]` | Searches, shows the shortlist with a clear winner preselected, asks, downloads in one stream and saves the movie at its Plex path; never overwrites, refuses without a terminal unless `--pick` is given. Movies only for now |
 | `usenaut doctor [--live]` | Checks secrets, config, prefs, download directories and the optional TMDB key; `--live` also runs one Easynews search and probes the LLM. Exits non-zero on any failure |
@@ -148,7 +153,7 @@ that names it.
 | `[llm]` | `base_url`, `model`, `max_tokens`, `timeout_secs`, `connect_timeout_secs` | An OpenAI-compatible endpoint; no auth header is ever sent |
 | `[downloads]` | `tv`, `movies`, `music`, `segments`, `concurrent_files`, `bandwidth_limit` | Destinations per kind (default `~/Downloads/<kind>`) and downloader tuning |
 | `[downloads.templates]` | `movie`, `tv` | Plex-style naming templates |
-| `[behaviour]` | `on_clear_winner` (`"ask"` or `"auto"`), `max_choices`, `clear_winner_margin` | How far #1 must lead #2 to be a clear winner, and what to do then |
+| `[behaviour]` | `on_clear_winner` (`"ask"` or `"auto"`), `max_choices`, `clear_winner_margin`, `max_variant_queries` | How far #1 must lead #2 to be a clear winner, and what to do then; how many title variants (and LLM phrases) a hard-to-find movie search tries per step |
 
 `get` uses the templates, `on_clear_winner` and `max_choices`. The downloader keys
 (`segments`, `concurrent_files`, `bandwidth_limit`) are accepted and validated today; they
@@ -214,9 +219,12 @@ with `kill $!`. For the live service, unset those variables and use your own fil
 
 ```
 $ usenaut search "nosferatu"
+step 1 "nosferatu": 3 candidates, 2 meets 1080p
   1 ★   51  Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA.mkv  2160p  hevc  web-dl  dv  -  grpa    23.0 GiB  3840×1608  HEVC  eng
   2     37  Nosferatu_1922-1080p_x264_eng_sub_ita_eng_ac3-grpb.mkv  1080p  h264  -  -  english  grpb    3.0 GiB  1920×802  H264  eng
   3     13  Nosferatu.avi  720p  -  -  -  -  -    4.2 GiB  1280×720  XVID  -
+meets your 1080p bar: 2 of 3
+good 4K: 1 (best: Nosferatu.1922.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRPA)
 3 ranked, 43 dropped (page 1 of 1)
 
 $ usenaut search --dropped "nosferatu"
@@ -226,6 +234,19 @@ dropped:
     Nosferatu.English.HDTS.1080p-GRPC.mkv  [blocked source ts]
     nosferatu.1922.italian.1080p.web.h264-grpd-sample.mkv  [sample, no English audio]
     ...
+```
+
+A film that is hard to find climbs further, and `--why` says which query found each row:
+
+```
+$ usenaut search --why "transformers revenge of the fallen"
+step 1 "transformers revenge of the fallen": 0 candidates, none meets 1080p
+step 2a "transformers 2 2009": 4 new, 1 meets 1080p
+step 2a "transformers 2 revenge of the fallen 2009": 0 new, none meets 1080p
+...
+  1 ★   37  Transformers 2 - Die Rache.mp4  1080p  ...
+      = 37 total
+      found by: "transformers 2 2009" (TMDB alternative title)
 ```
 
 Columns: rank, score, name, the parsed resolution, codec, source, HDR, language and

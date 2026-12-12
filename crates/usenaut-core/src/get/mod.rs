@@ -7,7 +7,7 @@
 //! prints or prompts.
 
 mod choice;
-mod movie;
+pub(crate) mod movie;
 mod naming;
 mod season;
 mod sisters;
