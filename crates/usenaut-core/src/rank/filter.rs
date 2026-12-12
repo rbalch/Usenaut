@@ -1,8 +1,8 @@
 //! The deterministic hard filter. It never consults the LLM and nothing can override it.
 
-use super::Candidate;
 use super::ScorePart;
 use super::candidate::{language_code, language_name};
+use super::{ArchiveSet, Candidate};
 use crate::prefs::VideoPrefs;
 use crate::release::{title_matches, title_year};
 use crate::request::{Overrides, Request, RequestKind};
@@ -39,7 +39,11 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
         out.push(reason);
     }
     // The year is not the filter's: a row labelled with another year ranks lower instead.
-    if !title_matches(&c.row.name, &request.title, None) {
+    let title_ok = match &c.archive {
+        Some(set) => set_title_matches(set, &request.title),
+        None => title_matches(&c.row.name, &request.title, None),
+    };
+    if !title_ok {
         out.push("title mismatch".to_owned());
     }
     out.extend(tv_reason(c, request));
@@ -47,6 +51,32 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
         out.push("excluded by request".to_owned());
     }
     out
+}
+
+/// The title with everything but letters and digits removed, lower-cased.
+fn run_together(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The looser title check for a set: the run-together title appears anywhere in the set's
+/// name, or in the first volume's quoted file name (`transformers 2` is found in
+/// `bdr-transformers2`).
+fn set_title_matches(set: &ArchiveSet, title: &str) -> bool {
+    let want = run_together(title);
+    if want.is_empty() {
+        return false;
+    }
+    let quoted = set
+        .volumes
+        .first()
+        .and_then(|v| super::archive::quoted_file(&v.subject));
+    [Some(set.name.as_str()), quoted]
+        .into_iter()
+        .flatten()
+        .any(|text| run_together(text).contains(&want))
 }
 
 /// `reasons`, plus `too short for the episode` for a row under half of `episode_runtime_mins`.
@@ -75,7 +105,7 @@ pub(super) const YEAR_DIFFERS_PENALTY: i32 = 1000;
 /// title. A name with no year label is neither marked down nor dropped.
 pub(super) fn year_part(c: &Candidate, request: &Request) -> Option<ScorePart> {
     let wanted = request.year?;
-    let found = title_year(&c.row.name, &request.title)??;
+    let found = title_year(c.name(), &request.title)??;
     (found != wanted).then(|| ScorePart {
         component: "year".to_owned(),
         points: -YEAR_DIFFERS_PENALTY,

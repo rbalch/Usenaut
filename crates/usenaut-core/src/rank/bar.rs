@@ -143,7 +143,7 @@ pub fn bar_report(
         good_4k: grades
             .iter()
             .filter(|(g, _)| g.meets(Bar::P2160))
-            .map(|(_, c)| c.row.name.clone())
+            .map(|(_, c)| c.name().to_owned())
             .collect(),
     }
 }

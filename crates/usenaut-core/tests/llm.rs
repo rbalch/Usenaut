@@ -1731,3 +1731,41 @@ async fn a_size_the_llm_takes_from_4k_is_dropped_with_a_note() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_advice_prompt_names_a_set_by_the_set_never_by_its_first_volume() -> TestResult {
+    use usenaut_core::rank::{group_sets, rank_sets};
+    let vol = |name: &str, ext: &str| {
+        row(
+            name,
+            &format!("{name}{ext}"),
+            5.0,
+            json!({"extension": ext}),
+        )
+    };
+    let rows = vec![
+        vol("Dune Part Two 2024 1080p.part001", ".rar")?,
+        vol("Dune Part Two 2024 1080p.part002", ".rar")?,
+        vol("Dune Part Two 2024 720p", ".rar")?,
+        vol("Dune Part Two 2024 720p", ".r00")?,
+    ];
+    let ranking = rank_sets(
+        &group_sets(&rows).sets,
+        &[],
+        &parse_request("dune part two"),
+        &VideoPrefs::defaults()?,
+        &behaviour(1000.0),
+    );
+    let ties = near_ties(&ranking, 1000.0, 5);
+    assert_eq!(ties.len(), 2);
+    let fake = FakeLlm::by_schema(None, Some(reorder()));
+    advise(Some(&fake), &ties).await;
+    let prompt = fake.calls().first().ok_or("a call")?.user.clone();
+    assert!(prompt.contains("\"Dune Part Two 2024 1080p\""), "{prompt}");
+    assert!(prompt.contains("\"Dune Part Two 2024 720p\""), "{prompt}");
+    assert!(
+        !prompt.contains("part001") && !prompt.contains(".rar"),
+        "{prompt}"
+    );
+    Ok(())
+}

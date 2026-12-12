@@ -11,7 +11,10 @@ use usenaut_core::get::advised;
 use usenaut_core::llm::{self, Advice, LlmClient, Tripping};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::{Bar, VideoPrefs};
-use usenaut_core::rank::{BarReport, Ranking, Scored, bar_report, effective_bar, grade, rank};
+use usenaut_core::rank::{
+    BarReport, Candidate, Ranking, Scored, bar_report, effective_bar, grade, rank,
+    rank_archive_rows,
+};
 use usenaut_core::release::{ParsedName, parse};
 use usenaut_core::request::{parse_request_llm, search_text};
 use usenaut_core::secrets::Secrets;
@@ -22,6 +25,8 @@ use super::llm as ask_llm;
 pub enum Kind {
     Video,
     Audio,
+    /// RAR sets, one ranked line per set.
+    Archive,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -92,6 +97,7 @@ fn execute(
     let file_type = match args.kind {
         Kind::Video => FileType::Video,
         Kind::Audio => FileType::Audio,
+        Kind::Archive => FileType::Archive,
     };
     let text = args.text.join(" ");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -149,7 +155,11 @@ fn execute(
     let Some(parsed) = parsed else {
         return Ok(());
     };
-    let ranking = rank(&page.rows, &parsed.request, &prefs, &config.behaviour);
+    let ranking = if matches!(args.kind, Kind::Archive) {
+        rank_archive_rows(&page.rows, &[], &parsed.request, &prefs, &config.behaviour)
+    } else {
+        rank(&page.rows, &parsed.request, &prefs, &config.behaviour)
+    };
     let (ranking, advice) =
         runtime.block_on(ask.during(err, advised(llm.as_deref(), ranking, &config.behaviour)));
     write_banners(&llm::banners(&parsed, advice.as_ref()), out).map_err(io_err)?;
@@ -207,7 +217,7 @@ fn print_ranking(
         writeln!(
             out,
             "{}  [{}]",
-            format_row(&lead, &scored.candidate.row, scored.candidate.resolution,),
+            candidate_row(&lead, &scored.candidate),
             grade(&scored.candidate, graded.prefs, None)
         )?;
         // Model output: shown as data, with control and format (Cf) characters replaced.
@@ -225,13 +235,12 @@ fn print_ranking(
         writeln!(out, "dropped:")?;
         for d in &ranking.dropped {
             let row = &d.candidate.row;
-            writeln!(
-                out,
-                "    {}{}  [{}]",
-                printable(&row.name),
-                printable(&row.extension),
-                d.reasons.join(", ")
-            )?;
+            // A set is named by the set, not by its first volume.
+            let file = match &d.candidate.archive {
+                Some(set) => printable(&set.name),
+                None => format!("{}{}", printable(&row.name), printable(&row.extension)),
+            };
+            writeln!(out, "    {file}  [{}]", d.reasons.join(", "))?;
         }
     }
     writeln!(
@@ -239,6 +248,24 @@ fn print_ranking(
         "{} ranked, {} dropped (page {page} of {pages})",
         ranking.candidates.len(),
         ranking.dropped.len()
+    )
+}
+
+/// One ranked line: a RAR set shows its set name, no resolution columns that archive rows
+/// do not have, and its volume count.
+fn candidate_row(lead: &str, c: &Candidate) -> String {
+    let Some(set) = &c.archive else {
+        return format_row(lead, &c.row, c.resolution);
+    };
+    let mut row = c.row.clone();
+    row.name.clone_from(&set.name);
+    row.extension.clear();
+    row.vcodec = None;
+    row.alangs = None;
+    format!(
+        "{}  {} vols",
+        format_row(lead, &row, c.resolution),
+        set.volumes.len()
     )
 }
 

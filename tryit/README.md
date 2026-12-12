@@ -15,6 +15,12 @@ The server also answers `transformers revenge of the fallen` with the captured r
 hard to find (`docs/specs/hard-to-find/fixtures/movie-transformers-rotf.json`): two 480p XviD rows
 survive the filter, and the quality bar's report says nothing meets it.
 
+A route may also name a `type` (`video` by default, `archive` or `audio`), matched against the
+request's `fty[]`, and a `page`. The server answers `transformers 2` and `transformers 2 2009`
+with `type = "archive"`, pages 1 to 3, from `docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p{1,2,3}.json`:
+The 750 rows are 718 RAR volumes in 86 sets and 32 `.zip` or `.cbr` rows. Ranked `search --type archive` sends the first text (the year is dropped),
+`--raw` the second.
+
 The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
 server, which serves a fixed byte pattern as long as the row's `rawSize` and answers 401 if a
 request carries an `Authorization` header. A real movie is far too big to serve, so add
