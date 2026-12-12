@@ -136,7 +136,7 @@ pub fn candidates(rows: &[Row]) -> Vec<Candidate> {
         if !seen.insert(row.hash.as_str()) {
             continue;
         }
-        let key = (row.name.to_lowercase(), round_to_mib(row.raw_size));
+        let key = repost_key(row);
         match at.get(&key) {
             Some(&i) => {
                 if row.posted_at > out[i].row.posted_at {
@@ -150,6 +150,11 @@ pub fn candidates(rows: &[Row]) -> Vec<Candidate> {
         }
     }
     out
+}
+
+/// What makes two rows reposts of each other: the lower-cased name and the size to the MiB.
+pub(crate) fn repost_key(row: &Row) -> (String, u64) {
+    (row.name.to_lowercase(), round_to_mib(row.raw_size))
 }
 
 fn round_to_mib(bytes: u64) -> u64 {

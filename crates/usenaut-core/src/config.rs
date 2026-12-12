@@ -360,6 +360,8 @@ pub struct BehaviourConfig {
     pub max_choices: usize,
     /// How far #1 must beat #2 (in score points) to count as a clear winner.
     pub clear_winner_margin: f64,
+    /// The most queries one rung of the title ladder runs (and phrases the LLM may suggest).
+    pub max_variant_queries: usize,
 }
 
 impl Default for BehaviourConfig {
@@ -368,6 +370,7 @@ impl Default for BehaviourConfig {
             on_clear_winner: OnClearWinner::Ask,
             max_choices: 5,
             clear_winner_margin: 10.0,
+            max_variant_queries: 4,
         }
     }
 }

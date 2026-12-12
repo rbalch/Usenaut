@@ -7,6 +7,9 @@ use crate::prefs::VideoPrefs;
 use crate::release::{title_matches, title_year};
 use crate::request::{Overrides, Request, RequestKind};
 
+/// The reason a row is dropped when its name does not begin with the request's title.
+pub(super) const TITLE_MISMATCH: &str = "title mismatch";
+
 /// Every rule `c` fails for `request`, in a fixed order; empty means it passes. A reason
 /// never depends on which check ran first, because every check runs.
 pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<String> {
@@ -44,7 +47,7 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
         None => title_matches(&c.row.name, &request.title, None),
     };
     if !title_ok {
-        out.push("title mismatch".to_owned());
+        out.push(TITLE_MISMATCH.to_owned());
     }
     out.extend(tv_reason(c, request));
     if excluded_by_request(c, &request.overrides) {

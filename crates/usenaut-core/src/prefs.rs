@@ -148,6 +148,16 @@ pub struct Language {
     pub require: bool,
     /// Points subtracted when the wanted language is only a secondary track.
     pub dual_audio_penalty: u32,
+    /// Countries whose alternative film titles are searched for when a movie is hard to find.
+    #[serde(default = "default_title_countries")]
+    pub title_countries: Vec<String>,
+}
+
+/// The countries whose alternative titles are searched: where English-language releases are named.
+fn default_title_countries() -> Vec<String> {
+    ["US", "GB", "CA", "AU", "NZ", "IE"]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 /// `[limits]`: hard caps that run before scoring and the LLM. Sizes in GB.

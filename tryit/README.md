@@ -21,6 +21,11 @@ with `type = "archive"`, pages 1 to 3, from `docs/specs/hard-to-find/fixtures/ar
 The 750 rows are 718 RAR volumes in 86 sets and 32 `.zip` or `.cbr` rows. Ranked `search --type archive` sends the first text (the year is dropped),
 `--raw` the second.
 
+`routes.toml` also maps the video query `transformers 2 2009` to the captured rows of the film's other title
+(`docs/specs/hard-to-find/fixtures/movie-transformers-2.json`), the one variant of the title
+ladder that finds anything: `usenaut search` climbs to it from `transformers revenge of the
+fallen`.
+
 The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
 server, which serves a fixed byte pattern as long as the row's `rawSize` and answers 401 if a
 request carries an `Authorization` header. A real movie is far too big to serve, so add
@@ -36,16 +41,19 @@ Try-it config points `[metadata] tvmaze_base_url` at it.
 
 The server also stands in for TMDB: `GET /3/search/movie?query=<text>` answers the captured
 `search-dune-part-two.json` when the query, normalised (lower-case, punctuation to single spaces),
-is `dune part two`, and an empty result list for any other; `GET /3/movie/<id>` answers
-`movie-<id>.json`. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key`
-value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
+is `dune part two`, `search-transformers-revenge-of-the-fallen.json` when it is `transformers
+revenge of the fallen`, and an empty result list for any other; `GET /3/movie/<id>` answers
+`movie-<id>.json` (with any `append_to_response`: `movie-8373.json` holds the alternative titles
+and external ids) and `GET /3/collection/<id>` answers `collection-<id>.json`. All read
+`crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key` value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
 `USENAUT_TMDB_API_KEY=tryit` to look films up, or leave it unset to see the
 `metadata unavailable` banner.
 
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
-`[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of `routes.toml` (each is the object returned as
-`message.content`), chosen by the schema name the request asks for (`request`, `advice`,
-`did_you_mean` or `poster_names`). The Try-it config already
+`[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of `routes.toml` (each is the
+object returned as `message.content`), chosen by the schema name the request asks for (`request`,
+`advice`, `did_you_mean`, `poster_names` or `title_phrases`). The canned title phrases are
+`rotf 2009`. The Try-it config already
 points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
 `dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside

@@ -6,16 +6,20 @@ mod candidate;
 mod filter;
 mod score;
 
+use std::collections::HashMap;
+
 use crate::config::BehaviourConfig;
 use crate::easynews::Row;
 use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
+use crate::release::title_matches;
 use crate::request::Request;
 
 pub use archive::{ArchiveSet, Grouped, group_sets, rank_archive_rows, rank_sets};
 pub use bar::{BarReport, Grade, bar_report, effective_bar, grade};
+pub(crate) use candidate::repost_key;
 pub use candidate::{Candidate, candidates};
-use filter::year_part;
+use filter::{TITLE_MISMATCH, year_part};
 pub use filter::{reasons, reasons_for_movie, reasons_with_runtime};
 pub use score::{ScorePart, score};
 
@@ -82,6 +86,38 @@ pub fn rank_for_movie(
 ) -> Ranking {
     rank_with(rows, request, prefs, behaviour, |c| {
         reasons_for_movie(c, request, prefs, movie_runtime_mins)
+    })
+}
+
+/// A film's other title, under which the rows one query found may be named: the title words,
+/// and the year that query added to them (or its own), which a row's name must not contradict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TitleAlias {
+    pub words: String,
+    pub year: Option<u16>,
+}
+
+/// As [`rank_for_movie`], where a row whose hash is in `aliases` may also be named by its
+/// alias: the title check passes when the name starts with the request's title or with the
+/// alias, and a year right after the alias that differs from `alias.year` fails it. Every
+/// other rule applies to every row alike.
+pub fn rank_for_movie_aliased(
+    rows: &[Row],
+    request: &Request,
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    movie_runtime_mins: Option<u32>,
+    aliases: &HashMap<String, TitleAlias>,
+) -> Ranking {
+    rank_with(rows, request, prefs, behaviour, |c| {
+        let mut why = reasons_for_movie(c, request, prefs, movie_runtime_mins);
+        let alias = aliases.get(&c.row.hash);
+        if let Some(alias) = alias
+            && title_matches(&c.row.name, &alias.words, alias.year)
+        {
+            why.retain(|r| r != TITLE_MISMATCH);
+        }
+        why
     })
 }
 
