@@ -77,7 +77,7 @@ builder's report:
 | Controls | `make controls` | Fitness controls, `cargo fmt --check`, `cargo clippy -D warnings`, ruff, ty. |
 | Governance | `make governance` | Nine integrity checks, then the control suite. |
 | Tests | `make test` | `cargo test`, then the harness's pytest suite. |
-| Tests bite | `make mutants BASE=<the range base named in the brief>` | Mutates only the Rust the branch changed. A missed mutant the builder did not justify as equivalent is a finding. Hand plants stay allowed for what cargo-mutants does not mutate. Not part of the gate. On a fix round, only the changed functions (`MUTANTS_ARGS='-F <fn>'`, bare names), unless it edited or deleted tests: then the full set. |
+| Tests bite | `make mutants BASE=<the range base named in the brief>` | Mutates only the Rust the branch changed. A missed mutant the builder did not justify as equivalent is a finding. Hand plants stay allowed for what cargo-mutants does not mutate. Not part of the gate. If your brief says the human has held it, run none: hand plants only, and write `make mutants: held by the human`. On a fix round, only the changed functions (`MUTANTS_ARGS='-F <fn>'`, bare names), unless it edited or deleted tests: then the full set. |
 
 `make check` **fails fast at the first stage**, so a red gate reports only the earliest
 failure, not all of them. After a fix, re-run the whole gate rather than assuming one
