@@ -566,6 +566,7 @@ fn rig_with(
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     Ok(Usenaut::new(
         Config::from_toml_str(config)?,

@@ -43,6 +43,8 @@ enum Command {
     Parse(cmd::parse::Args),
     /// Search, show a shortlist, ask, and download a movie or a single TV episode.
     Get(cmd::get::Args),
+    /// Ask NZBGeek what releases exist for a film.
+    Indexer(cmd::indexer::Args),
     /// Explain why a downloaded file was picked.
     Why(cmd::why::Args),
 }
@@ -131,6 +133,7 @@ pub fn run_with_cancel(
         Command::Search(args) => cmd::search::run(&args, env, out, err),
         Command::Parse(args) => cmd::parse::run(&args, out, err),
         Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
+        Command::Indexer(args) => cmd::indexer::run(&args, env, out, err),
         Command::Why(args) => cmd::why::run(&args, env, out, err),
     }
 }

@@ -120,6 +120,7 @@ pub struct Config {
     pub downloads: DownloadsConfig,
     pub behaviour: BehaviourConfig,
     pub metadata: MetadataConfig,
+    pub indexer: IndexerConfig,
 }
 
 impl Config {
@@ -161,6 +162,13 @@ impl Config {
             return Err(invalid(
                 path,
                 "metadata.tmdb_base_url",
+                "must be an http:// or https:// URL",
+            ));
+        }
+        if !is_http_url(&self.indexer.base_url) {
+            return Err(invalid(
+                path,
+                "indexer.base_url",
                 "must be an http:// or https:// URL",
             ));
         }
@@ -209,6 +217,21 @@ impl Default for EasynewsConfig {
     fn default() -> Self {
         Self {
             base_url: "https://members.easynews.com".to_owned(),
+        }
+    }
+}
+
+/// `[indexer]`: where the NZBGeek API lives.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IndexerConfig {
+    pub base_url: String,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.nzbgeek.info".to_owned(),
         }
     }
 }

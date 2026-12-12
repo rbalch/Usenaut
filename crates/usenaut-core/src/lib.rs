@@ -16,6 +16,7 @@ pub mod download;
 pub mod easynews;
 pub mod get;
 pub mod history;
+pub mod indexer;
 pub mod learn;
 pub mod llm;
 pub mod metadata;
