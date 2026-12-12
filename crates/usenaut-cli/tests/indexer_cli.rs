@@ -29,6 +29,13 @@ fn easynews_fixture(name: &str) -> Result<String, Box<dyn Error>> {
     Ok(std::fs::read_to_string(p)?)
 }
 
+fn on_easynews_fixture(name: &str) -> Result<String, Box<dyn Error>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/specs/hard-to-find/fixtures/on-easynews")
+        .join(name);
+    Ok(std::fs::read_to_string(p)?)
+}
+
 struct Outcome {
     code: i32,
     out: String,
@@ -47,6 +54,8 @@ fn xml(body: String) -> ResponseTemplate {
 #[derive(Clone, Copy)]
 enum Easynews {
     Rows,
+    /// The hand-made page holding one exact match for the PCOK name.
+    ExactPage,
     Empty,
     /// HTTP 500.
     Broken,
@@ -107,6 +116,8 @@ fn run(setup: &Setup, args: &[&str]) -> Result<Outcome, Box<dyn Error>> {
                 easynews_fixture("movie-dune-part-two.json")?,
                 "application/json",
             ),
+            Easynews::ExactPage => ResponseTemplate::new(200)
+                .set_body_raw(on_easynews_fixture("page.json")?, "application/json"),
             Easynews::Empty => ResponseTemplate::new(200)
                 .set_body_raw(easynews_fixture("search-empty.json")?, "application/json"),
             Easynews::Broken => ResponseTemplate::new(500),
@@ -299,7 +310,7 @@ fn a_search_needs_a_title_or_an_imdb_id() -> TestResult {
 }
 
 #[test]
-fn on_easynews_says_yes_with_the_row_count_when_easynews_has_rows() -> TestResult {
+fn on_easynews_says_no_with_the_counts_when_no_row_is_an_exact_match() -> TestResult {
     let o = run(
         &Setup::healthy()?,
         &[
@@ -316,7 +327,7 @@ fn on_easynews_says_yes_with_the_row_count_when_easynews_has_rows() -> TestResul
     assert!(
         o.out
             .lines()
-            .any(|l| l.contains("on Easynews: yes (46 rows)")),
+            .any(|l| l.trim() == "on Easynews: no (0 exact of 46 rows)"),
         "{}",
         o.out
     );
@@ -324,6 +335,43 @@ fn on_easynews_says_yes_with_the_row_count_when_easynews_has_rows() -> TestResul
         o.easynews_searches,
         vec!["HBNvLQJagDTSiGjmYZzE66Emwyxjiy6I"],
         "the largest file's name without its extension"
+    );
+    Ok(())
+}
+
+#[test]
+fn on_easynews_says_yes_and_names_the_exact_row() -> TestResult {
+    let o = run(
+        &Setup {
+            easynews: Easynews::ExactPage,
+            ..Setup::healthy()?
+        },
+        &[
+            "indexer",
+            "search",
+            "--imdb",
+            "tt1055369",
+            "--files",
+            "1",
+            "--on-easynews",
+        ],
+    )?;
+    assert_eq!(o.code, 0, "err: {}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim() == "on Easynews: yes (1 exact in the first 4 of 9 rows)")
+        .ok_or_else(|| format!("no yes line in {}", o.out))?;
+    let next = lines.get(at + 1).ok_or("no line after the yes line")?;
+    assert!(next.starts_with("        "), "indented under it: {next:?}");
+    assert!(
+        next.contains("hbnvlqjagdtsigjmyzze66emwyxjiy6i.mkv"),
+        "{next:?}"
+    );
+    assert!(
+        !lines.get(at + 2).is_some_and(|l| l.contains("sample")),
+        "only the exact row is listed: {}",
+        o.out
     );
     Ok(())
 }

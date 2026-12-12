@@ -123,3 +123,14 @@ throwaway = []
 # when a film's other titles found nothing that meets the bar).
 [llm.title_phrases]
 phrases = ["rotf 2009"]
+
+# `usenaut indexer search --on-easynews`: the PCOK NZB's largest file name finds a hand-made page
+# with one exact row (in other case) among rows that only contain the name; the PRoDJi NZB's
+# largest file finds the 46 Dune rows, none of which match.
+[[route]]
+query = "hbnvlqjagdtsigjmyzze66emwyxjiy6i"
+file = "docs/specs/hard-to-find/fixtures/on-easynews/page.json"
+
+[[route]]
+query = "transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji"
+file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"

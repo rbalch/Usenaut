@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use usenaut_core::easynews::{SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::Error;
 use usenaut_core::indexer::{
-    Indexer, IndexerRelease, Newznab, PostedFile, easynews_rows, parse_nzb,
+    Indexer, IndexerRelease, Newznab, PostedFile, easynews_match, exact_rows, parse_nzb,
 };
 use usenaut_core::secrets::Secret;
 use wiremock::matchers::{method, path, query_param};
@@ -674,18 +674,95 @@ fn posted(name: &str) -> PostedFile {
     }
 }
 
+fn on_easynews_fixture(name: &str) -> std::result::Result<String, Box<dyn StdError>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/specs/hard-to-find/fixtures/on-easynews")
+        .join(name);
+    Ok(std::fs::read_to_string(p)?)
+}
+
+/// Rows named as given, read through the real row type.
+fn rows_named(
+    names: &[&str],
+) -> std::result::Result<Vec<usenaut_core::easynews::Row>, Box<dyn StdError>> {
+    let template: serde_json::Value = serde_json::from_str(&on_easynews_fixture("page.json")?)?;
+    let row = template["data"][0].clone();
+    names
+        .iter()
+        .map(|n| {
+            let mut r = row.clone();
+            r["fn"] = serde_json::Value::String((*n).to_owned());
+            Ok(serde_json::from_value(r)?)
+        })
+        .collect()
+}
+
+#[test]
+fn exact_rows_keeps_the_name_in_other_case_and_drops_names_that_only_contain_it() -> TestResult {
+    let name = "HBNvLQJagDTSiGjmYZzE66Emwyxjiy6I";
+    let rows = rows_named(&[
+        "hbnvlqjagdtsigjmyzze66emwyxjiy6i",
+        &format!("{name}-sample"),
+        &format!("x{name}"),
+        &format!("{name}x"),
+        "other",
+    ])?;
+    let kept = exact_rows(&rows, &posted(PCOK_MAIN));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].name, "hbnvlqjagdtsigjmyzze66emwyxjiy6i");
+    Ok(())
+}
+
+#[test]
+fn exact_rows_on_a_short_name() -> TestResult {
+    let rows = rows_named(&["mwrv", "MwRV-sample", "xMwRV"])?;
+    let kept = exact_rows(&rows, &posted("MwRV.mkv"));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].name, "mwrv");
+    Ok(())
+}
+
+#[test]
+fn exact_rows_does_not_compare_the_extension() -> TestResult {
+    let mut rows = rows_named(&["MwRV"])?;
+    rows[0].extension = ".avi".to_owned();
+    assert_eq!(exact_rows(&rows, &posted("MwRV.mkv")).len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
-async fn easynews_rows_searches_the_name_without_its_extension_and_counts_rows() -> TestResult {
+async fn easynews_match_makes_one_search_and_reports_the_page() -> TestResult {
     let backend = FakeEasynews {
+        page: on_easynews_fixture("page.json")?,
+        asked: std::sync::Mutex::default(),
+    };
+    let found = easynews_match(&backend, &posted(PCOK_MAIN)).await?;
+    assert_eq!(found.exact.len(), 1);
+    assert_eq!(found.exact[0].name, "hbnvlqjagdtsigjmyzze66emwyxjiy6i");
+    assert_eq!(found.rows_seen, 4);
+    assert_eq!(found.total, 9);
+    assert_eq!(backend.asked.lock().map_err(|e| e.to_string())?.len(), 1);
+
+    let dune = FakeEasynews {
         page: easynews_fixture("movie-dune-part-two.json")?,
         asked: std::sync::Mutex::default(),
     };
-    assert_eq!(easynews_rows(&backend, &posted(PCOK_MAIN)).await?, 46);
+    let found = easynews_match(&dune, &posted(PCOK_MAIN)).await?;
+    assert_eq!(
+        (found.exact.len(), found.rows_seen, found.total),
+        (0, 46, 46)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn easynews_match_searches_the_name_without_its_extension() -> TestResult {
     let empty = FakeEasynews {
         page: easynews_fixture("search-empty.json")?,
         asked: std::sync::Mutex::default(),
     };
-    assert_eq!(easynews_rows(&empty, &posted(PCOK_MAIN)).await?, 0);
+    let found = easynews_match(&empty, &posted(PCOK_MAIN)).await?;
+    assert_eq!((found.exact.len(), found.rows_seen, found.total), (0, 0, 0));
     for (name, asked) in [
         ("Some.Film.2011.720p.mkv", "Some.Film.2011.720p"),
         ("Show.Name.S02E05", "Show.Name.S02E05"),
@@ -693,7 +770,7 @@ async fn easynews_rows_searches_the_name_without_its_extension_and_counts_rows()
         ("noextension", "noextension"),
         ("archive.longext1", "archive.longext1"),
     ] {
-        easynews_rows(&empty, &posted(name)).await?;
+        easynews_match(&empty, &posted(name)).await?;
         let last = empty
             .asked
             .lock()
@@ -706,10 +783,10 @@ async fn easynews_rows_searches_the_name_without_its_extension_and_counts_rows()
 }
 
 #[tokio::test]
-async fn easynews_rows_passes_a_search_error_on() {
+async fn easynews_match_passes_a_search_error_on() {
     let broken = FakeEasynews {
         page: "not json".to_owned(),
         asked: std::sync::Mutex::default(),
     };
-    assert!(easynews_rows(&broken, &posted("a.mkv")).await.is_err());
+    assert!(easynews_match(&broken, &posted("a.mkv")).await.is_err());
 }

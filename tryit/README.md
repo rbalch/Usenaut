@@ -73,3 +73,10 @@ search finds nothing); `t=get` answers the PRoDJi NZB for guid `407f2e5e967424dd
 and the PCOK NZB for any other guid; an `apikey` of `bad` answers `error-bad-key.xml`. The Try-it
 config points `[indexer] base_url` at it, and has no key: pass `USENAUT_INDEXER_API_KEY=tryit` (or
 `bad` for the refusal), or leave it unset to see `not configured`.
+
+For `indexer search --on-easynews` the server answers two more video queries: the PCOK NZB's largest
+file name, `hbnvlqjagdtsigjmyzze66emwyxjiy6i`, with a hand-made page
+(`docs/specs/hard-to-find/fixtures/on-easynews/page.json`: 4 rows of a `results` total of 9, one whose
+`fn` is that name in other case, three that only contain it), and the PRoDJi NZB's largest file stem
+(`transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji`: the search text turns every dot and dash into a space) with the 46 `dune part two`
+rows, none of which match. Every sig and sid in them is scrubbed.
