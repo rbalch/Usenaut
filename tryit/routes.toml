@@ -30,6 +30,44 @@ query = "the bear s02"
 page = 1
 file = "docs/specs/easynews-api/fixtures/season-the-bear-s02-p1.json"
 
+# RAR sets for `search --type archive`: ranked search sends `transformers 2` (the year is dropped),
+# `--raw` sends the text as typed.
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 1
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p1.json"
+
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 2
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p2.json"
+
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 3
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p3.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 1
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p1.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 2
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p2.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 3
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p3.json"
+
 # The LLM stand-in (`POST /v1/chat/completions`): each table is the object returned as
 # `message.content`, chosen by the schema name the request asks for. The canned request is the
 # Movie `dune part two` without 2160p. The canned advice is written for the one deterministic

@@ -5,7 +5,8 @@
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
-//! (lower-cased, trimmed) and `pno` in the routes file; an unknown query or page answers
+//! (lower-cased, trimmed), `pno` and `fty[]` (a route's `type`, `video` unless it says
+//! `archive` or `audio`) in the routes file; an unknown query or page answers
 //! `search-empty.json`. A request without an `Authorization` header gets 401. `downURL` in
 //! every response is rewritten to this server's own address. Fixture paths in the routes
 //! file are relative to the repo root.
@@ -114,7 +115,14 @@ struct Route {
     query: String,
     #[serde(default = "first_page")]
     page: u32,
+    /// `video` (the default), `archive` or `audio`, matched against `fty[]`.
+    #[serde(default = "video", rename = "type")]
+    kind: String,
     file: String,
+}
+
+fn video() -> String {
+    "video".to_owned()
 }
 
 fn default_empty() -> String {
@@ -126,7 +134,7 @@ fn first_page() -> u32 {
 }
 
 struct Fixtures {
-    by_route: HashMap<(String, u32), String>,
+    by_route: HashMap<(String, u32, String), String>,
     empty: String,
 }
 
@@ -144,7 +152,11 @@ impl Respond for Fixtures {
         };
         let query = param("gps").unwrap_or_default().trim().to_lowercase();
         let page = param("pno").and_then(|p| p.parse().ok()).unwrap_or(1);
-        let body = self.by_route.get(&(query, page)).unwrap_or(&self.empty);
+        let kind = param("fty[]").unwrap_or_else(video).to_lowercase();
+        let body = self
+            .by_route
+            .get(&(query, page, kind))
+            .unwrap_or(&self.empty);
         // The real endpoint labels its JSON text/html.
         ResponseTemplate::new(200).set_body_raw(body.clone(), "text/html")
     }
@@ -504,7 +516,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sizes = Sizes::new();
     for r in &routes.routes {
         by_route.insert(
-            (r.query.trim().to_lowercase(), r.page),
+            (r.query.trim().to_lowercase(), r.page, r.kind.to_lowercase()),
             load(&r.file, &own_url, scale, &mut sizes)?,
         );
     }

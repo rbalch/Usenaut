@@ -1,5 +1,6 @@
 //! Candidates, the hard filter, and additive scoring: the "why was this picked" engine.
 
+mod archive;
 mod bar;
 mod candidate;
 mod filter;
@@ -11,6 +12,7 @@ use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
+pub use archive::{ArchiveSet, Grouped, group_sets, rank_archive_rows, rank_sets};
 pub use bar::{BarReport, Grade, bar_report, effective_bar, grade};
 pub use candidate::{Candidate, candidates};
 use filter::year_part;
@@ -91,9 +93,20 @@ fn rank_with(
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
 ) -> Ranking {
+    rank_candidates(candidates(rows), request, prefs, behaviour, why)
+}
+
+/// Filter `all` with `why`, score the survivors and sort them.
+fn rank_candidates(
+    all: Vec<Candidate>,
+    request: &Request,
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    why: impl Fn(&Candidate) -> Vec<String>,
+) -> Ranking {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for candidate in candidates(rows) {
+    for candidate in all {
         let why = why(&candidate);
         if why.is_empty() {
             let mut parts = score(&candidate, prefs);

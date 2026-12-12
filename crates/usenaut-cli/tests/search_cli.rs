@@ -872,3 +872,184 @@ fn a_release_name_in_the_report_is_printed_neutralised() -> TestResult {
     );
     Ok(())
 }
+
+// --- HTF-03: RAR sets ---
+
+#[test]
+fn archive_search_prints_one_line_per_set_with_volumes_and_a_grade() -> TestResult {
+    let o = run_search(
+        200,
+        hard_fixture("archive-transformers-2-2009-p1.json")?,
+        &["search", "--type", "archive", "transformers 2 2009"],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let set_lines: Vec<&str> = o.out.lines().filter(|l| l.contains(" vols")).collect();
+    assert!(!set_lines.is_empty(), "{}", o.out);
+    for line in &set_lines {
+        assert!(line.trim_end().ends_with(']'), "{line}");
+        assert!(line.contains("  ["), "{line}");
+    }
+    // A set is named by its set name, never by one of its volumes.
+    assert!(!o.out.contains(".part001"), "{}", o.out);
+    // Archive rows say 0 x 0; that is not a resolution to print.
+    assert!(!set_lines.iter().any(|l| l.contains("0×0")), "{}", o.out);
+    // HTF-01's report lines follow the rows.
+    assert!(o.out.contains("bar"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn archive_search_dropped_lists_dropped_sets_then_skipped_rows() -> TestResult {
+    let o = run_search(
+        200,
+        hard_fixture("archive-transformers-2-2009-p1.json")?,
+        &[
+            "search",
+            "--type",
+            "archive",
+            "--dropped",
+            "transformers 2 2009",
+        ],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let at = o.out.find("dropped:").ok_or("a dropped: section")?;
+    let section = &o.out[at..];
+    assert!(section.contains("not a RAR volume"), "{section}");
+    assert!(
+        section.contains("passworded") || section.contains("title mismatch"),
+        "{section}"
+    );
+    let first_skipped = section.find("not a RAR volume").ok_or("skipped")?;
+    let last_set_reason = section.rfind("title mismatch").unwrap_or(0);
+    assert!(last_set_reason < first_skipped, "{section}");
+    assert!(!section.contains(".part0"), "{section}");
+    Ok(())
+}
+
+#[test]
+fn raw_archive_search_prints_the_volume_rows() -> TestResult {
+    let o = run_search(
+        200,
+        hard_fixture("archive-transformers-2-2009-p1.json")?,
+        &[
+            "search",
+            "--type",
+            "archive",
+            "--raw",
+            "transformers 2 2009",
+        ],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert_eq!(o.out.lines().count(), 251, "{}", o.out);
+    assert!(o.out.contains("250 rows (page 1 of 21)"), "{}", o.out);
+    assert!(!o.out.contains(" vols"), "{}", o.out);
+    Ok(())
+}
+
+/// A page of archive rows as Easynews sends them: `(fn, extension, subject)` per row, every row
+/// with `vcodec` `NONE` and an `alangs` no real row has, so a printed line shows if they leak.
+fn archive_page(rows: &[(&str, &str, &str)]) -> Result<String, Box<dyn Error>> {
+    let mut page: serde_json::Value =
+        serde_json::from_str(&hard_fixture("archive-transformers-2-2009-p1.json")?)?;
+    let template = page["data"][0].clone();
+    let data: Vec<serde_json::Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (name, ext, subject))| {
+            let mut r = template.clone();
+            r["hash"] = format!("hash{i}").into();
+            r["fn"] = (*name).into();
+            r["extension"] = (*ext).into();
+            r["subject"] = (*subject).into();
+            r["rawSize"] = 3_000_000_000_u64.into();
+            r["alangs"] = serde_json::json!(["zzq"]);
+            r["vcodec"] = "NONE".into();
+            r
+        })
+        .collect();
+    page["returned"] = data.len().into();
+    page["data"] = data.into();
+    Ok(page.to_string())
+}
+
+#[test]
+fn a_set_prints_and_drops_by_its_set_name_never_by_a_volume() -> TestResult {
+    let body = archive_page(&[
+        (
+            "Transformer2_1080_2009",
+            ".rar",
+            "HD_esp[001/193] - \"Transformer2_1080_2009.rar\" yEnc",
+        ),
+        (
+            "Transformer2_1080_2009",
+            ".r00",
+            "HD_esp[002/193] - \"Transformer2_1080_2009.r00\" yEnc",
+        ),
+        (
+            "transformers 2.part001",
+            ".rar",
+            "\"transformers 2.part001.rar\" yEnc",
+        ),
+        (
+            "transformers 2.part002",
+            ".rar",
+            "\"transformers 2.part002.rar\" yEnc",
+        ),
+        (
+            "transformers 2.part003",
+            ".rar",
+            "\"transformers 2.part003.rar\" yEnc",
+        ),
+        (
+            "Transformers 2 Die Rache German.part001",
+            ".rar",
+            "\"x.rar\" yEnc",
+        ),
+        (
+            "Transformers 2 Die Rache German.part002",
+            ".rar",
+            "\"x.rar\" yEnc",
+        ),
+        ("Transformers 2 la Revanche", ".zip", "\"x.zip\" yEnc"),
+    ])?;
+    let o = run_search(
+        200,
+        body,
+        &[
+            "search",
+            "--type",
+            "archive",
+            "--dropped",
+            "transformers 2 2009",
+        ],
+    )?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    let has = |line: &str| lines.contains(&line);
+    assert!(
+        has("    Transformer2_1080_2009  [no English audio, title mismatch]"),
+        "{}",
+        o.out
+    );
+    assert!(
+        has("    Transformers 2 Die Rache German  [no English audio]"),
+        "{}",
+        o.out
+    );
+    assert!(
+        has("    Transformers 2 la Revanche.zip  [not a RAR volume]"),
+        "{}",
+        o.out
+    );
+    let ranked: Vec<&&str> = lines.iter().filter(|l| l.contains(" vols")).collect();
+    assert_eq!(ranked.len(), 1, "{}", o.out);
+    let line = ranked[0];
+    assert!(line.contains("  transformers 2  "), "{line}");
+    assert!(line.contains("  3 vols  ["), "{line}");
+    // Nothing of a volume or of the archive rows' own columns shows on the set's line.
+    for leaked in ["part001", ".rar", "NONE", "zzq", "0×0"] {
+        assert!(!line.contains(leaked), "{leaked}: {line}");
+    }
+    assert!(!o.out.contains("part002"), "{}", o.out);
+    Ok(())
+}

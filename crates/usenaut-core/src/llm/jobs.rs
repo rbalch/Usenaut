@@ -84,7 +84,14 @@ fn advice_prompt(near_ties: &[Scored]) -> String {
     prompt.push('\n');
     for (i, s) in near_ties.iter().enumerate() {
         let c = &s.candidate;
-        let name: String = format!("{}{}", c.row.name, c.row.extension)
+        // A set is named by the set, not by its first volume.
+        let name: String = c
+            .archive
+            .as_ref()
+            .map_or_else(
+                || format!("{}{}", c.row.name, c.row.extension),
+                |set| set.name.clone(),
+            )
             .chars()
             .take(MAX_NAME_CHARS)
             .collect();

@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::ArchiveSet;
+use super::archive::{quoted_file, subject_prefix};
 use crate::easynews::Row;
 use crate::release::{Codec, ParsedName, parse};
 
@@ -25,9 +27,63 @@ pub struct Candidate {
     pub runtime_secs: Option<u64>,
     /// Size in GiB, as the CLI prints it.
     pub size_gib: f64,
+    /// The RAR set this candidate stands for, when it is one.
+    pub archive: Option<super::ArchiveSet>,
 }
 
 impl Candidate {
+    /// What to call this candidate: the set's name for a RAR set, else the row's file name.
+    pub fn name(&self) -> &str {
+        self.archive.as_ref().map_or(&self.row.name, |a| &a.name)
+    }
+
+    /// A RAR set as one candidate. Its row is the first volume with the set's total size, no
+    /// runtime (archive rows say `0`, which would read as a sample) and no resolution
+    /// (`xres` is `0`). Release facts come from the set's name, or from the first volume's
+    /// quoted file name when the name says nothing; audio languages also from the poster's
+    /// prefix before the first quote. `None` for a set with no volume.
+    pub(super) fn from_set(set: &ArchiveSet) -> Option<Self> {
+        let first = set.volumes.first()?;
+        let by_name = parse(&set.name);
+        let parsed = if by_name.bare {
+            let file = quoted_file(&first.subject).unwrap_or_default();
+            // The extension is not part of the release name.
+            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            let by_file = parse(stem);
+            if by_file.bare { by_name } else { by_file }
+        } else {
+            by_name
+        };
+        let prefix = parse(subject_prefix(&first.subject));
+        let words = || parsed.languages.iter().chain(&prefix.languages);
+        let multi_tag = words().any(|w| matches!(w.as_str(), "multi" | "dual" | "dl"));
+        let name_langs = words()
+            .filter_map(|w| language_of_word(w))
+            .map(str::to_owned)
+            .collect();
+        let mut row = first.clone();
+        row.raw_size = set.size_bytes;
+        row.runtime_secs = None;
+        row.xres = None;
+        row.yres = None;
+        // The set's own `passworded` reason says it once.
+        row.passwd = false;
+        // Unlike `passwd`, a virus on any volume is a virus in the set.
+        row.virus = set.volumes.iter().any(|v| v.virus);
+        Some(Self {
+            resolution: parsed.resolution,
+            codec: parsed.codec,
+            audio_langs: None,
+            name_langs,
+            multi_tag,
+            runtime_secs: None,
+            size_gib: set.size_bytes as f64 / GIB,
+            parsed,
+            archive: Some(set.clone()),
+            row,
+        })
+    }
+
     pub fn from_row(row: &Row) -> Self {
         let parsed = parse(&row.name);
         let resolution = parsed
@@ -62,6 +118,7 @@ impl Candidate {
             runtime_secs: row.runtime_secs,
             size_gib: row.raw_size as f64 / GIB,
             parsed,
+            archive: None,
             row: row.clone(),
         }
     }
