@@ -6,7 +6,7 @@ mod nzb;
 
 use async_trait::async_trait;
 
-use crate::easynews::{FileType, SearchBackend, SearchQuery};
+use crate::easynews::{FileType, Row, SearchBackend, SearchQuery};
 use crate::error::Result;
 
 pub use newznab::Newznab;
@@ -49,11 +49,40 @@ pub trait Indexer: Send + Sync {
     async fn files(&self, guid: &str) -> Result<Vec<PostedFile>>;
 }
 
-/// How many rows Easynews has for a posted file: a search for its name without the extension.
-/// Zero means Easynews does not serve it (under that name).
-pub async fn easynews_rows(backend: &dyn SearchBackend, file: &PostedFile) -> Result<usize> {
+/// What an Easynews search for a posted file found.
+#[derive(Debug, Clone)]
+pub struct EasynewsMatch {
+    /// Rows whose `fn` equals the posted name, case-insensitive.
+    pub exact: Vec<Row>,
+    /// Rows on the page searched.
+    pub rows_seen: usize,
+    /// Easynews' total result count for the search.
+    pub total: u64,
+}
+
+/// The rows whose name equals the posted file's name without its extension, ASCII
+/// case-insensitive. Extension and size are not compared.
+pub fn exact_rows<'a>(rows: &'a [Row], file: &PostedFile) -> Vec<&'a Row> {
+    let wanted = without_extension(&file.name);
+    rows.iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(wanted))
+        .collect()
+}
+
+/// One Easynews search for the posted file's name without its extension, and the rows of it
+/// that match exactly.
+pub async fn easynews_match(
+    backend: &dyn SearchBackend,
+    file: &PostedFile,
+) -> Result<EasynewsMatch> {
     let query = SearchQuery::new(without_extension(&file.name), FileType::Video);
-    Ok(backend.search(&query).await?.rows.len())
+    let page = backend.search(&query).await?;
+    let exact = exact_rows(&page.rows, file).into_iter().cloned().collect();
+    Ok(EasynewsMatch {
+        exact,
+        rows_seen: page.rows.len(),
+        total: page.total,
+    })
 }
 
 /// `name.mkv` is `name`; a trailing piece that is not a short alphanumeric extension (one with
