@@ -133,6 +133,7 @@ fn rig_for(
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let search = Arc::new(FakeSearch::with_page(page));
     let transport = Arc::new(FakeTransport::failing(failures));
@@ -735,6 +736,7 @@ async fn a_stale_sig_retries_the_tv_download_with_a_fresh_search() -> TestResult
                 password: Secret::new("pw-SENTINEL"),
             },
             tmdb_api_key: None,
+            indexer_api_key: None,
         },
         VideoPrefs::defaults()?,
         Deps {
@@ -789,6 +791,7 @@ async fn an_episode_is_searched_by_its_marker_and_a_search_keyed_by_query_answer
                 password: Secret::new("pw-SENTINEL"),
             },
             tmdb_api_key: None,
+            indexer_api_key: None,
         },
         VideoPrefs::defaults()?,
         Deps {

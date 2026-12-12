@@ -115,6 +115,7 @@ fn rig_meta(
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let search = Arc::new(FakeSearch::with_page(page));
     let transport = Arc::new(FakeTransport::failing(failures));
@@ -584,6 +585,7 @@ async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
                     password: Secret::new("pw-SENTINEL"),
                 },
                 tmdb_api_key: None,
+                indexer_api_key: None,
             },
             VideoPrefs::defaults()?,
             Deps {
@@ -682,6 +684,7 @@ async fn a_leading_tilde_in_the_movies_directory_is_the_home_directory() -> Test
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let transport = Arc::new(FakeTransport::failing(Vec::new()));
     let app = Usenaut::new(
@@ -785,6 +788,7 @@ async fn rates_for_reports(bytes_done: Vec<u64>) -> Result<Vec<f64>, Box<dyn Err
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let app = Usenaut::new(
         config,
@@ -883,6 +887,7 @@ async fn a_refusal_when_the_fresh_search_no_longer_lists_the_release_is_release_
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let search = Arc::new(
         FakeSearch::with_page(dune_page()?).then_returning(fixture_page("search-empty.json")?),

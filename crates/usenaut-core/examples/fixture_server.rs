@@ -33,6 +33,14 @@
 //! file being a 404. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the
 //! `api_key` value.
 //!
+//! NZBGeek: `GET /api` stands in for the indexer. An `apikey` of `bad` answers
+//! `error-bad-key.xml`; `t=movie` with `imdbid=1055369` answers `movie-tt1055369.xml` and with a
+//! `q` that, lower-cased with every non-alphanumeric run one space, is
+//! `transformers revenge of the fallen` answers the captured `movie-q-...` search (any other
+//! search is an empty result); `t=get` answers the PRoDJi NZB for guid
+//! `407f2e5e967424ddeb6491525b68a049` and the PCOK NZB for every other guid. Fixtures are read
+//! from `crates/usenaut-core/tests/fixtures/nzbgeek/` and the `apikey` value is otherwise ignored.
+//!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
 //!
@@ -239,6 +247,55 @@ impl Respond for TmdbMovie {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let id = request.url.path().rsplit('/').next().unwrap_or_default();
         tmdb_file(&format!("movie-{id}.json"))
+    }
+}
+
+/// The recorded NZBGeek responses.
+fn nzbgeek_dir() -> PathBuf {
+    repo_root().join("crates/usenaut-core/tests/fixtures/nzbgeek")
+}
+
+fn nzbgeek_file(name: &str) -> ResponseTemplate {
+    match std::fs::read_to_string(nzbgeek_dir().join(name)) {
+        Ok(body) => ResponseTemplate::new(200).set_body_raw(body, "application/xml"),
+        Err(_) => ResponseTemplate::new(404),
+    }
+}
+
+/// A search with no releases.
+const NZBGEEK_EMPTY: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><newznab:response offset="0" total="0" /></channel></rss>"#;
+
+/// `GET /api`: the NZBGeek stand-in.
+struct NzbgeekApi;
+
+impl Respond for NzbgeekApi {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let param = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        if param("apikey") == "bad" {
+            return nzbgeek_file("error-bad-key.xml");
+        }
+        match param("t").as_str() {
+            "movie" if param("imdbid") == "1055369" => nzbgeek_file("movie-tt1055369.xml"),
+            "movie" if normalised(&param("q")) == "transformers revenge of the fallen" => {
+                nzbgeek_file("movie-q-transformers-revenge-of-the-fallen.xml")
+            }
+            "movie" => ResponseTemplate::new(200).set_body_raw(NZBGEEK_EMPTY, "application/xml"),
+            "get" if param("id") == "407f2e5e967424ddeb6491525b68a049" => {
+                nzbgeek_file("nzb-407f2e-prodji-1080p.nzb")
+            }
+            "get" => nzbgeek_file("nzb-a59d15-pcok-1080p.nzb"),
+            _ => ResponseTemplate::new(200).set_body_raw(
+                r#"<error code="202" description="No such function"/>"#,
+                "application/xml",
+            ),
+        }
     }
 }
 
@@ -519,6 +576,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Mock::given(method("GET"))
         .and(path_regex(r"^/3/movie/[0-9]+$"))
         .respond_with(TmdbMovie)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(NzbgeekApi)
         .mount(&server)
         .await;
 

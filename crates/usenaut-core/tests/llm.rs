@@ -1195,6 +1195,7 @@ async fn session(
                 password: Secret::new("pw-SENTINEL"),
             },
             tmdb_api_key: None,
+            indexer_api_key: None,
         },
         VideoPrefs::defaults()?,
         Deps {

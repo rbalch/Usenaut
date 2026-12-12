@@ -45,3 +45,11 @@ points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside
 the default margin of 10). Add `--llm off` to make the LLM path fail, so the offline banner shows;
 `--no-llm` on `get` and `search` skips the LLM from the CLI's side.
+
+The server also stands in for NZBGeek: `GET /api` answers from `crates/usenaut-core/tests/fixtures/nzbgeek/`.
+`t=movie` with `imdbid=1055369` (any `limit`) answers `movie-tt1055369.xml`, and with a `q` that,
+normalised, is `transformers revenge of the fallen` the captured `movie-q-...` search (any other
+search finds nothing); `t=get` answers the PRoDJi NZB for guid `407f2e5e967424ddeb6491525b68a049`
+and the PCOK NZB for any other guid; an `apikey` of `bad` answers `error-bad-key.xml`. The Try-it
+config points `[indexer] base_url` at it, and has no key: pass `USENAUT_INDEXER_API_KEY=tryit` (or
+`bad` for the refusal), or leave it unset to see `not configured`.
