@@ -6,8 +6,9 @@
 //! (see [`Authorisation`]). Adapters render the session and read the choice; nothing here
 //! prints or prompts.
 
+mod archive;
 mod choice;
-mod movie;
+pub(crate) mod movie;
 mod naming;
 mod season;
 mod sisters;
@@ -36,8 +37,11 @@ use crate::metadata::{
     METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar, normalise_title,
 };
 use crate::paths::expand_tilde;
-use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, Scored, apply_advice, near_ties};
+use crate::prefs::{Bar, VideoPrefs};
+use crate::rank::{
+    BarReport, Grade, Ranking, Scored, apply_advice, bar_report, effective_bar, grade, near_ties,
+    rank_archive_rows,
+};
 use crate::request::{
     ParsedRequest, Request, RequestKind, parse_request_llm, refine_overrides, search_text,
 };
@@ -78,6 +82,9 @@ impl Started {
         }
     }
 }
+
+/// Told when a set moves to a new stage (`volume 2 of 5`, `unpacking`).
+pub type NoteSink = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Result pages a search reads at most.
 const SEARCH_PAGES: u32 = 3;
@@ -216,6 +223,10 @@ struct Found {
     auth: Authorisation,
     /// The film TMDB resolved a movie request to; its runtime is checked on every ranking.
     movie: Option<movie::MovieFound>,
+    /// The grade of every ranked candidate, parallel to `ranking.candidates`.
+    grades: Vec<Grade>,
+    /// What the whole ranking says about the quality bar.
+    report: BarReport,
 }
 
 impl Found {
@@ -233,6 +244,23 @@ impl Session {
     /// without a pick, whatever `--yes` and the user's preference say.
     pub fn title_swapped(&self) -> bool {
         self.title_swapped
+    }
+
+    /// The grades of the page on show, parallel to `shortlist`.
+    pub fn grades(&self) -> Vec<Grade> {
+        let found = &self.search;
+        found
+            .grades
+            .iter()
+            .skip(found.offset)
+            .take(self.shortlist.len())
+            .copied()
+            .collect()
+    }
+
+    /// What the whole ranking says about the bar.
+    pub fn bar_report(&self) -> &BarReport {
+        &self.search.report
     }
 
     /// The request as parsed, with every `Refine` merged in.
@@ -291,6 +319,12 @@ pub struct Usenaut {
     prefs: VideoPrefs,
     deps: Deps,
     history: Option<History>,
+    /// `--bar`: wins over the request's own words and the prefs.
+    bar: Option<Bar>,
+    /// What is searched for and fetched: video files, or RAR sets to unpack.
+    file_type: FileType,
+    /// Told the stages of a set being fetched.
+    notes: Option<NoteSink>,
 }
 
 /// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
@@ -321,6 +355,9 @@ impl Usenaut {
             prefs,
             deps,
             history: None,
+            bar: None,
+            file_type: FileType::Video,
+            notes: None,
         }
     }
 
@@ -331,6 +368,48 @@ impl Usenaut {
             history: Some(history),
             ..self
         }
+    }
+
+    /// Search for and fetch this kind of file; `Video` (the default) is a movie or episode as
+    /// a video file, `Archive` a movie as a RAR set that is downloaded and unpacked.
+    pub fn with_file_type(self, file_type: FileType) -> Usenaut {
+        Usenaut { file_type, ..self }
+    }
+
+    /// Tell `notes` the stages of a RAR set being fetched.
+    pub fn with_notes(self, notes: NoteSink) -> Usenaut {
+        Usenaut {
+            notes: Some(notes),
+            ..self
+        }
+    }
+
+    /// Report against `bar` instead of the request's own or the prefs' default.
+    pub fn with_bar(self, bar: Option<Bar>) -> Usenaut {
+        Usenaut { bar, ..self }
+    }
+
+    /// The grade of every ranked candidate, and the report against the effective bar. A movie
+    /// is measured against TMDB's runtime and an episode against its own, for a row that
+    /// carries none.
+    fn assess(
+        &self,
+        ranking: &Ranking,
+        request: &Request,
+        tv: Option<&tv::TvEpisode>,
+        movie: Option<&movie::MovieFound>,
+    ) -> (Vec<Grade>, BarReport) {
+        let runtime = match tv {
+            Some(episode) => episode.runtime_mins,
+            None => movie.and_then(|m| m.runtime_mins),
+        };
+        let grades = ranking
+            .candidates
+            .iter()
+            .map(|s| grade(&s.candidate, &self.prefs, runtime))
+            .collect();
+        let bar = effective_bar(self.bar, request, &self.prefs);
+        (grades, bar_report(ranking, bar, &self.prefs, runtime))
     }
 
     /// Search for `text` and rank what comes back. A movie or one TV episode gives a
@@ -356,6 +435,11 @@ impl Usenaut {
         let llm = self.session_llm();
         let parsed = parse_request_llm(text, llm.as_deref()).await;
         let request = parsed.request.clone();
+        if self.file_type == FileType::Archive && request.kind != RequestKind::Movie {
+            return Err(Error::Unsupported {
+                what: "--type archive is for movies only".to_owned(),
+            });
+        }
         match (request.kind, request.season, request.episodes.as_slice()) {
             (RequestKind::Season, Some(_), []) => self
                 .start_season(text, auth, parsed, llm)
@@ -412,20 +496,15 @@ impl Usenaut {
             .unwrap_or_else(|| search_text(&request));
         let page = search_all(
             &*self.deps.search,
-            &SearchQuery::new(query.clone(), FileType::Video),
+            &SearchQuery::new(query.clone(), self.file_type),
             SEARCH_PAGES,
         )
         .await?;
         let tv = resolved.as_ref().map(|r| r.episode.clone());
-        let ranking = tv::rank_rows(
-            &page.rows,
-            &request,
-            tv.as_ref(),
-            looked_up.found.as_ref(),
-            &self.prefs,
-            &self.config.behaviour,
-        );
+        let ranking = self.rank_found(&page.rows, &request, tv.as_ref(), looked_up.found.as_ref());
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        let (grades, report) =
+            self.assess(&ranking, &request, tv.as_ref(), looked_up.found.as_ref());
 
         let state = if page.rows.is_empty() {
             State::Failed("no results".to_owned())
@@ -481,6 +560,8 @@ impl Usenaut {
                 offset: 0,
                 auth,
                 movie: looked_up.found,
+                grades,
+                report,
             },
         };
         session.show(0, self.page_size());
@@ -564,6 +645,33 @@ impl Usenaut {
         Some(Arc::new(Tripping::new(inner)))
     }
 
+    /// Rank what a search found: video rows one by one, or archive rows as sets.
+    fn rank_found(
+        &self,
+        rows: &[Row],
+        request: &Request,
+        tv: Option<&tv::TvEpisode>,
+        movie: Option<&movie::MovieFound>,
+    ) -> Ranking {
+        if self.file_type != FileType::Archive {
+            return tv::rank_rows(
+                rows,
+                request,
+                tv,
+                movie,
+                &self.prefs,
+                &self.config.behaviour,
+            );
+        }
+        let mut request = request.clone();
+        if let Some(film) = movie {
+            request.title = film.title.clone();
+            request.year = film.year.or(request.year);
+        }
+        // No video rows are passed: the unpacked-by-Easynews check is not made here.
+        rank_archive_rows(rows, &[], &request, &self.prefs, &self.config.behaviour)
+    }
+
     async fn advise_ranking(
         &self,
         llm: Option<&dyn LlmClient>,
@@ -585,13 +693,11 @@ impl Usenaut {
         let found = &mut session.search;
         let before = found.request.overrides.clone();
         found.request.overrides = before.clone().merge(&refinement.overrides);
-        let ranking = tv::rank_rows(
+        let ranking = self.rank_found(
             &found.page.rows,
             &found.request,
             found.tv.as_ref(),
             found.movie.as_ref(),
-            &self.prefs,
-            &self.config.behaviour,
         );
         if ranking.candidates.is_empty() {
             // A limit that leaves nothing is not applied: the list stays as it was.
@@ -600,6 +706,15 @@ impl Usenaut {
             return;
         }
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        let found = &session.search;
+        let (grades, report) = self.assess(
+            &ranking,
+            &found.request,
+            found.tv.as_ref(),
+            found.movie.as_ref(),
+        );
+        session.search.grades = grades;
+        session.search.report = report;
         session.advice = advice;
         session.note_advice();
         session.preselected = ranking.clear_winner.then_some(0);
@@ -732,7 +847,10 @@ impl Usenaut {
             episode,
             path: file.path.clone(),
             size: file.bytes,
-            release: format!("{}{}", row.name, row.extension),
+            release: match &picked.candidate.archive {
+                Some(set) => set.name.clone(),
+                None => format!("{}{}", row.name, row.extension),
+            },
             group: picked.candidate.parsed.group.clone(),
             score: picked.score,
             breakdown: choice::breakdown(picked),
@@ -753,6 +871,9 @@ impl Usenaut {
         pick: &Scored,
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
+        if let Some(set) = &pick.candidate.archive {
+            return self.fetch_archive(found, set, progress).await;
+        }
         let row = &pick.candidate.row;
         let downloads = &self.config.downloads;
         let mut target = match &found.tv {
@@ -811,7 +932,7 @@ impl Usenaut {
             Err(Error::AuthOrStaleSig) => {}
             done => return done,
         }
-        let query = SearchQuery::new(query.to_owned(), FileType::Video);
+        let query = SearchQuery::new(query.to_owned(), self.file_type);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);
@@ -861,7 +982,7 @@ impl Usenaut {
 /// A row of the shortlist as history keeps it.
 fn shown_row(scored: &Scored) -> ShownRow {
     ShownRow {
-        name: scored.candidate.row.name.clone(),
+        name: scored.candidate.name().to_owned(),
         score: scored.score,
     }
 }

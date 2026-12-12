@@ -12,6 +12,7 @@ use usenaut_core::doctor::{
 };
 use usenaut_core::easynews::{SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::{Error, Result};
+use usenaut_core::indexer::{Indexer, IndexerRelease, PostedFile};
 use usenaut_core::secrets::Secrets;
 
 type TestResult = std::result::Result<(), Box<dyn StdError>>;
@@ -112,6 +113,53 @@ impl SearchBackend for FakeBackend {
     }
 }
 
+/// What the fake indexer answers to `movie_by_imdb`.
+#[derive(Clone, Copy)]
+enum Lookup {
+    Answers,
+    BadKey,
+}
+
+type Calls = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+struct FakeIndexer {
+    lookup: Lookup,
+    calls: Calls,
+}
+
+#[async_trait]
+impl Indexer for FakeIndexer {
+    async fn movie_by_imdb(&self, imdb_id: &str) -> Result<Vec<IndexerRelease>> {
+        if let Ok(mut v) = self.calls.lock() {
+            v.push(imdb_id.to_owned());
+        }
+        match self.lookup {
+            Lookup::Answers => Ok(Vec::new()),
+            Lookup::BadKey => Err(Error::Indexer {
+                code: 107,
+                description: "Account Flagged - Logon To View Reason".to_owned(),
+            }),
+        }
+    }
+    async fn movie_by_title(&self, _: &str) -> Result<Vec<IndexerRelease>> {
+        Err(Error::Unsupported {
+            what: "doctor must not search by title".to_owned(),
+        })
+    }
+    async fn files(&self, _: &str) -> Result<Vec<PostedFile>> {
+        Err(Error::Unsupported {
+            what: "doctor must not fetch an NZB".to_owned(),
+        })
+    }
+}
+
+/// An indexer factory for the tests that are not about the indexer.
+fn no_indexer(_: &Config, _: &Secrets) -> Result<Box<dyn Indexer>> {
+    Err(Error::Unsupported {
+        what: "no indexer in this test".to_owned(),
+    })
+}
+
 struct FakeProbe(ProbeResult);
 
 #[async_trait]
@@ -156,6 +204,7 @@ async fn run_counted(
         live,
         &Deps {
             search: &factory,
+            indexer: &no_indexer,
             llm: &probe,
             free_space: &free_space,
         },
@@ -388,6 +437,7 @@ async fn a_free_space_error_warns() -> TestResult {
         false,
         &Deps {
             search: &factory,
+            indexer: &no_indexer,
             llm: &probe,
             free_space: &free,
         },
@@ -566,6 +616,7 @@ async fn http_probe_on_a_closed_port_is_unreachable_and_doctor_leaks_nothing() -
         true,
         &Deps {
             search: &factory,
+            indexer: &no_indexer,
             llm: &probe,
             free_space: &free,
         },
@@ -765,6 +816,7 @@ async fn the_llm_probe_is_built_only_for_a_live_run_with_a_loaded_config() -> Te
     let env = s.env(true, true);
     let deps = Deps {
         search: &factory,
+        indexer: &no_indexer,
         llm: &probe,
         free_space: &free,
     };
@@ -811,6 +863,7 @@ async fn the_llm_probe_factory_receives_the_loaded_llm_config() -> TestResult {
         true,
         &Deps {
             search: &factory,
+            indexer: &no_indexer,
             llm: &probe,
             free_space: &free,
         },
@@ -822,5 +875,119 @@ async fn the_llm_probe_factory_receives_the_loaded_llm_config() -> TestResult {
         vec![(format!("http://{LLM_HOST}:9/v1"), 7)],
         "the probe must be built from the loaded [llm] config"
     );
+    Ok(())
+}
+
+// HTF-05: the `nzbgeek` check.
+
+/// Run doctor with an indexer fake; returns the report, how many clients were built and
+/// the IMDb ids it was asked for.
+async fn run_indexer(
+    key_env: Option<&str>,
+    key_file: bool,
+    live: bool,
+    lookup: Lookup,
+) -> std::result::Result<(Report, usize, Vec<String>), Box<dyn StdError>> {
+    let s = Setup::new()?;
+    if key_file {
+        s.write_secrets(
+            &format!(
+                "[easynews]\nusername=\"{USER}\"\npassword=\"{PASS}\"\n[indexer]\napi_key=\"file-key\"\n"
+            ),
+            0o600,
+        )?;
+    }
+    let base = s.env(true, true);
+    let key = key_env.map(str::to_owned);
+    let env = move |k: &str| match k {
+        "USENAUT_INDEXER_API_KEY" => key.clone(),
+        other => base(other),
+    };
+    let calls = Calls::default();
+    let built = AtomicUsize::new(0);
+    let indexer = |_: &Config, _: &Secrets| -> Result<Box<dyn Indexer>> {
+        built.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeIndexer {
+            lookup,
+            calls: calls.clone(),
+        }))
+    };
+    let search = |_: &Config, _: &Secrets| -> Result<Box<dyn SearchBackend>> {
+        Ok(Box::new(FakeBackend(Search::Page)))
+    };
+    let probe = |_: &LlmConfig| -> Box<dyn LlmProbe> { Box::new(FakeProbe(ProbeResult::Answered)) };
+    let free = |_: &Path| -> std::io::Result<u64> { Ok(500 * GB) };
+    let report = doctor::run(
+        &env,
+        live,
+        &Deps {
+            search: &search,
+            indexer: &indexer,
+            llm: &probe,
+            free_space: &free,
+        },
+    )
+    .await;
+    let asked = calls.lock().map_err(|e| e.to_string())?.clone();
+    Ok((report, built.load(Ordering::SeqCst), asked))
+}
+
+#[tokio::test]
+async fn no_key_the_nzbgeek_check_warns_not_configured_and_is_no_failure() -> TestResult {
+    for live in [false, true] {
+        let (r, built, asked) = run_indexer(None, false, live, Lookup::Answers).await?;
+        let c = check(&r, "nzbgeek")?;
+        assert_eq!(c.status, Status::Warn, "live={live}");
+        assert_eq!(c.detail, "not configured", "live={live}");
+        assert!(!r.has_failures(), "live={live}: {r:?}");
+        assert_eq!(
+            (built, asked.len()),
+            (0, 0),
+            "no call without a key, live={live}"
+        );
+        assert_eq!(
+            r.checks.iter().filter(|c| c.name == "nzbgeek").count(),
+            1,
+            "one nzbgeek line, live={live}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_without_live_is_configured_and_calls_nothing() -> TestResult {
+    for (env_key, file_key) in [(Some("env-key"), false), (None, true)] {
+        let (r, built, asked) = run_indexer(env_key, file_key, false, Lookup::Answers).await?;
+        let c = check(&r, "nzbgeek")?;
+        assert_eq!(c.status, Status::Ok);
+        assert_eq!(c.detail, "configured");
+        assert_eq!((built, asked.len()), (0, 0), "no network without --live");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_with_a_key_asks_the_ordinary_imdb_search_and_reports_ok() -> TestResult {
+    let (r, built, asked) = run_indexer(Some("k"), false, true, Lookup::Answers).await?;
+    let c = check(&r, "nzbgeek")?;
+    assert_eq!((c.status, c.detail.as_str()), (Status::Ok, "ok"));
+    assert_eq!(built, 1);
+    assert_eq!(asked, vec!["tt1055369"]);
+    assert_eq!(r.checks.iter().filter(|c| c.name == "nzbgeek").count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_with_the_bad_key_answer_fails_with_the_refusal_text() -> TestResult {
+    let (r, _, _) = run_indexer(Some("k"), false, true, Lookup::BadKey).await?;
+    let c = check(&r, "nzbgeek")?;
+    assert_eq!(c.status, Status::Fail);
+    assert!(
+        c.detail
+            .contains("NZBGeek refused the API key (Account Flagged - Logon To View Reason)"),
+        "{c:?}"
+    );
+    assert!(r.has_failures());
+    assert!(!format!("{r:?}").contains("file-key"));
     Ok(())
 }

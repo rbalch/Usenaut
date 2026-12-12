@@ -9,6 +9,14 @@ query = "dune part two"
 file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"
 
 [[route]]
+query = "transformers revenge of the fallen"
+file = "docs/specs/hard-to-find/fixtures/movie-transformers-rotf.json"
+
+[[route]]
+query = "transformers 2 2009"
+file = "docs/specs/hard-to-find/fixtures/movie-transformers-2.json"
+
+[[route]]
 query = "babylon 5 s03e01"
 file = "docs/specs/easynews-api/fixtures/tv-babylon5-s03e01.json"
 
@@ -25,6 +33,64 @@ file = "docs/specs/easynews-api/fixtures/season-babylon5-s05-p1.json"
 query = "the bear s02"
 page = 1
 file = "docs/specs/easynews-api/fixtures/season-the-bear-s02-p1.json"
+
+# RAR sets for `search --type archive`: ranked search sends `transformers 2` (the year is dropped),
+# `--raw` sends the text as typed.
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 1
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p1.json"
+
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 2
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p2.json"
+
+[[route]]
+query = "transformers 2"
+type = "archive"
+page = 3
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p3.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 1
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p1.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 2
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p2.json"
+
+[[route]]
+query = "transformers 2 2009"
+type = "archive"
+page = 3
+file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p3.json"
+
+# A RAR5 set of three committed volumes, for `get --type archive "tryit rar movie"`. The farm serves
+# each volume's own bytes (a `[[serve]]` table: row `hash` to a committed `file`) instead of the
+# fixed pattern, so the set really unpacks to a 256 KiB file.
+[[route]]
+query = "tryit rar movie"
+type = "archive"
+file = "docs/specs/easynews-api/fixtures/archive-tryit-set.json"
+
+[[serve]]
+hash = "tryitrarmovie0010000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part1.rar"
+
+[[serve]]
+hash = "tryitrarmovie0020000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part2.rar"
+
+[[serve]]
+hash = "tryitrarmovie0030000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part3.rar"
 
 # The LLM stand-in (`POST /v1/chat/completions`): each table is the object returned as
 # `message.content`, chosen by the schema name the request asks for. The canned request is the
@@ -52,3 +118,8 @@ titles = ["dune part two"]
 # What the LLM stand-in says about uncertain poster names of a season: none is a throwaway.
 [llm.poster_names]
 throwaway = []
+
+# What the LLM stand-in suggests for step 2b of the title ladder (the phrases it would search
+# when a film's other titles found nothing that meets the bar).
+[llm.title_phrases]
+phrases = ["rotf 2009"]

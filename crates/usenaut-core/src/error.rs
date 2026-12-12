@@ -148,9 +148,27 @@ pub enum Error {
         airs: Option<Date>,
     },
 
+    /// NZBGeek answered with an error document. Carries NZBGeek's own words, never the key.
+    #[error("{}", indexer_text(*code, description))]
+    Indexer { code: u32, description: String },
+
+    /// An NZBGeek request failed or its answer was not usable. The message never carries the
+    /// URL, which holds the key.
+    #[error("NZBGeek request failed: {message}")]
+    IndexerRequest { message: String },
+
     /// TVmaze failed. The message never carries the URL.
     #[error("TVmaze failed: {message}")]
     Metadata { message: String },
+}
+
+/// NZBGeek's own words. Key refusals (107, and the 100-series) are named as such.
+fn indexer_text(code: u32, description: &str) -> String {
+    if (100..200).contains(&code) {
+        format!("NZBGeek refused the API key ({description})")
+    } else {
+        format!("NZBGeek error {code}: {description}")
+    }
 }
 
 fn not_aired_text(show: &str, season: u32, episode: u32, airs: Option<Date>) -> String {

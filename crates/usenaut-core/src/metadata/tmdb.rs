@@ -13,7 +13,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use super::{Date, Episode, MetadataProvider, MovieMatch, ShowMatch, normalise_title};
+use super::{
+    AltTitle, Date, Episode, FilmFacts, MetadataProvider, MovieMatch, ShowMatch, normalise_title,
+};
 use crate::config::is_http_url;
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
@@ -72,6 +74,16 @@ impl Tmdb {
     /// `base` with `segments` added to its path and the key as a query parameter, then
     /// `query` (if any) as `query=`.
     fn url(&self, segments: &[&str], query: Option<&str>) -> Result<Url> {
+        self.url_with(segments, query, &[])
+    }
+
+    /// As [`Tmdb::url`], with `extra` name and value pairs between the query and the key.
+    fn url_with(
+        &self,
+        segments: &[&str],
+        query: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> Result<Url> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| failed("the base URL cannot take a path"))?
@@ -81,6 +93,9 @@ impl Tmdb {
             let mut pairs = url.query_pairs_mut();
             if let Some(query) = query {
                 pairs.append_pair("query", query);
+            }
+            for (name, value) in extra {
+                pairs.append_pair(name, value);
             }
             pairs.append_pair("api_key", self.key.expose());
         }
@@ -155,6 +170,73 @@ struct RawMovie {
 struct Detail {
     #[serde(default)]
     runtime: Option<u32>,
+}
+
+/// `movie/{id}?append_to_response=alternative_titles,external_ids`: everything a film's facts
+/// need but the collection. Every key but the id may be missing.
+#[derive(Deserialize)]
+struct Full {
+    id: u32,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    original_title: Option<String>,
+    #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    runtime: Option<u32>,
+    #[serde(default)]
+    belongs_to_collection: Option<CollectionRef>,
+    #[serde(default)]
+    alternative_titles: Option<AltTitles>,
+    #[serde(default)]
+    external_ids: Option<ExternalIds>,
+}
+
+#[derive(Deserialize)]
+struct CollectionRef {
+    id: u32,
+}
+
+#[derive(Deserialize)]
+struct AltTitles {
+    #[serde(default)]
+    titles: Vec<RawAlt>,
+}
+
+#[derive(Deserialize)]
+struct RawAlt {
+    #[serde(default)]
+    iso_3166_1: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct ExternalIds {
+    #[serde(default)]
+    imdb_id: Option<String>,
+}
+
+/// `collection/{id}`.
+#[derive(Deserialize)]
+struct Collection {
+    #[serde(default)]
+    parts: Vec<RawPart>,
+}
+
+#[derive(Deserialize)]
+struct RawPart {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+}
+
+fn year_of(date: Option<&str>) -> Option<u16> {
+    date.and_then(Date::parse).map(|d| d.year)
 }
 
 /// A search hit with what its ordering needs.
@@ -242,6 +324,66 @@ impl MetadataProvider for Tmdb {
             first.runtime_mins = detail.runtime.filter(|m| *m > 0);
         }
         Ok(Some(matches))
+    }
+
+    async fn film_facts(&self, tmdb_id: u32) -> Result<Option<FilmFacts>> {
+        let id = tmdb_id.to_string();
+        let url = self.url_with(
+            &["movie", &id],
+            None,
+            &[("append_to_response", "alternative_titles,external_ids")],
+        )?;
+        let full: Full = self.get_json(url).await?;
+        // A film in a collection lists its siblings; a collection that cannot be read leaves
+        // the facts without them rather than failing them.
+        let mut parts: Vec<(String, Option<u16>)> = Vec::new();
+        if let Some(collection) = &full.belongs_to_collection {
+            let collection_id = collection.id.to_string();
+            if let Ok(url) = self.url(&["collection", &collection_id], None)
+                && let Ok(found) = self.get_json::<Collection>(url).await
+            {
+                parts = found
+                    .parts
+                    .into_iter()
+                    .filter_map(|p| {
+                        let title = p.title.filter(|t| !t.trim().is_empty())?;
+                        Some((title, year_of(p.release_date.as_deref())))
+                    })
+                    .collect();
+                // Release order; a film with no date goes last, and equal dates keep TMDB's.
+                parts.sort_by_key(|(_, year)| year.unwrap_or(u16::MAX));
+            }
+        }
+        let title = full
+            .title
+            .clone()
+            .or_else(|| full.original_title.clone())
+            .unwrap_or_default();
+        Ok(Some(FilmFacts {
+            tmdb_id: full.id,
+            year: year_of(full.release_date.as_deref()),
+            // TMDB writes 0 for a runtime it does not know.
+            runtime_mins: full.runtime.filter(|m| *m > 0),
+            imdb_id: full
+                .external_ids
+                .and_then(|ids| ids.imdb_id)
+                .filter(|id| !id.trim().is_empty()),
+            original_title: full.original_title.unwrap_or_else(|| title.clone()),
+            original_language: full.original_language.unwrap_or_default(),
+            alternative_titles: full
+                .alternative_titles
+                .map(|a| a.titles)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| !t.title.trim().is_empty())
+                .map(|t| AltTitle {
+                    country: t.iso_3166_1,
+                    title: t.title,
+                })
+                .collect(),
+            title,
+            collection: parts,
+        }))
     }
 }
 

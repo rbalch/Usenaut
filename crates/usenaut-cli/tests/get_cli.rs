@@ -67,6 +67,8 @@ struct Setup<'a> {
     llm: Llm,
     /// A TMDB stand-in is served and a key is set: it knows `dune part two` and nothing else.
     tmdb: bool,
+    /// When set, the fixture keeps its real sizes and its Kebab group is renamed to this.
+    kebab_as: Option<&'a str>,
 }
 
 impl Outcome {
@@ -97,13 +99,25 @@ impl Outcome {
 }
 
 fn scaled_fixture(uri: &str) -> Result<(String, HashMap<String, u64>), Box<dyn Error>> {
+    fixture_with(uri, SCALE, None)
+}
+
+fn fixture_with(
+    uri: &str,
+    scale: u64,
+    kebab_as: Option<&str>,
+) -> Result<(String, HashMap<String, u64>), Box<dyn Error>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/specs/easynews-api/fixtures/movie-dune-part-two.json");
-    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+    let mut text = std::fs::read_to_string(p)?;
+    if let Some(name) = kebab_as {
+        text = text.replace("-Kebab", name);
+    }
+    let mut json: serde_json::Value = serde_json::from_str(&text)?;
     json["downURL"] = format!("{uri}/dl").into();
     let mut sizes = HashMap::new();
     for row in json["data"].as_array_mut().ok_or("no rows")? {
-        let size = row["rawSize"].as_u64().ok_or("no size")? / SCALE;
+        let size = row["rawSize"].as_u64().ok_or("no size")? / scale;
         row["rawSize"] = size.into();
         sizes.insert(row["hash"].as_str().ok_or("no hash")?.to_owned(), size);
     }
@@ -158,6 +172,7 @@ fn go_with_home(
         seed: Seed::None,
         llm: Llm::Off,
         tmdb: false,
+        kebab_as: None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -173,7 +188,11 @@ fn run_setup(
     let rt = tokio::runtime::Runtime::new()?;
     let server = rt.block_on(MockServer::start());
     let uri = server.uri();
-    let (page, sizes) = scaled_fixture(&uri)?;
+    let (page, sizes) = fixture_with(
+        &uri,
+        if setup.kebab_as.is_some() { 1 } else { SCALE },
+        setup.kebab_as,
+    )?;
     let farm_base = uri.clone();
     let (tmdb_search, tmdb_movie) = if setup.tmdb {
         (
@@ -875,6 +894,7 @@ fn a_download_url_off_the_configured_host_is_refused_without_a_request() -> Test
         seed: Seed::None,
         llm: Llm::Off,
         tmdb: false,
+        kebab_as: None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 1, "{}{}", o.out, o.err);
@@ -904,6 +924,7 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
         seed: Seed::None,
         llm: Llm::Off,
         tmdb: false,
+        kebab_as: None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -1340,6 +1361,7 @@ fn seeded(
         seed,
         llm: Llm::Off,
         tmdb: false,
+        kebab_as: None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1635,6 +1657,7 @@ fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, B
         seed: Seed::None,
         llm,
         tmdb: false,
+        kebab_as: None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -2149,6 +2172,7 @@ fn a_swapped_title_says_why_yes_was_ignored_once_and_still_asks() -> TestResult 
             seed: Seed::None,
             llm: llm.clone(),
             tmdb: true,
+            kebab_as: None,
         };
         let o = run_setup(&setup, &["get", "dune prat two", "--yes"], "", false)?;
         assert_eq!(o.code, 2, "no terminal, so the refusal: {}", o.err);
@@ -2168,5 +2192,359 @@ fn a_swapped_title_says_why_yes_was_ignored_once_and_still_asks() -> TestResult 
         assert!(!o.err.contains("--yes ignored"), "{}", o.err);
         assert!(!o.err.contains("tmdb-key-SENTINEL") && !o.out.contains("tmdb-key-SENTINEL"));
     }
+    Ok(())
+}
+
+// ---- HTF-01: the quality bar on the shortlist ----
+
+/// The shortlist rows of `out`: a rank number first, and a size.
+fn shortlist_rows(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|l| {
+            l.contains(" GiB ")
+                && l.split_whitespace()
+                    .next()
+                    .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect()
+}
+
+#[test]
+fn the_shortlist_rows_carry_a_grade_and_the_report_comes_before_the_prompt() -> TestResult {
+    let o = go("", Farm::Serves, &["get", "dune part two"], "s\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    let rows = shortlist_rows(&o.out);
+    assert_eq!(rows.len(), 3, "{}", o.out);
+    // The fixture's sizes are divided by 1000 here, so every row is under its band.
+    for row in &rows {
+        assert!(row.ends_with("  [below 720p]"), "{row}");
+    }
+    let lines: Vec<&str> = o.out.lines().collect();
+    let last_row = lines
+        .iter()
+        .rposition(|l| l.ends_with("[below 720p]"))
+        .ok_or("no graded row")?;
+    assert_eq!(
+        lines[last_row + 1],
+        "nothing meets your 1080p bar",
+        "{}",
+        o.out
+    );
+    assert_eq!(lines[last_row + 2], "good 4K: none", "{}", o.out);
+    let prompt = o.out.find("Pick 1-").ok_or("no prompt")?;
+    let report = o.out.find("good 4K: none").ok_or("no report")?;
+    assert!(report < prompt, "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn the_flag_sets_the_bar_the_report_names() -> TestResult {
+    let o = go(
+        "",
+        Farm::Serves,
+        &["get", "dune part two", "--bar", "720p"],
+        "s\n",
+        true,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("nothing meets your 720p bar"), "{}", o.out);
+    let o = go(
+        "",
+        Farm::Serves,
+        &["get", "dune part two in 4k"],
+        "s\n",
+        true,
+    )?;
+    assert!(o.out.contains("nothing meets your 2160p bar"), "{}", o.out);
+    let o = go(
+        "",
+        Farm::Serves,
+        &["get", "dune part two", "--bar", "4k"],
+        "s\n",
+        true,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    Ok(())
+}
+
+#[test]
+fn a_refine_to_in_4k_prints_the_list_again_with_the_raised_bar() -> TestResult {
+    let o = go(
+        "",
+        Farm::Serves,
+        &["get", "dune part two"],
+        "r in 4k\ns\n",
+        true,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    let first = o.out.find("nothing meets your 1080p bar").ok_or("first")?;
+    let second = o.out.find("nothing meets your 2160p bar").ok_or("second")?;
+    assert!(first < second, "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn a_release_name_in_the_report_is_printed_neutralised() -> TestResult {
+    let setup = Setup {
+        extra: "",
+        farm: Farm::Serves,
+        home: Some("/nonexistent-home"),
+        base_host: "127.0.0.1",
+        output_is_tty: false,
+        seed: Seed::None,
+        llm: Llm::Off,
+        tmdb: false,
+        kebab_as: Some("-Keb\\u202eab"),
+    };
+    let o = run_setup(&setup, &["get", "dune part two"], "s\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(!o.out.contains('\u{202e}'), "{}", o.out);
+    assert!(
+        o.out
+            .lines()
+            .any(|l| l.starts_with("good 4K: 1 (best: ") && l.contains("Keb?ab")),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+// HTF-04: `get --type archive`, against wiremock serving the committed RAR5 fixture volumes.
+
+const TRYIT_VOLUMES: [&str; 3] = [
+    "tryit.rar.movie.part1.rar",
+    "tryit.rar.movie.part2.rar",
+    "tryit.rar.movie.part3.rar",
+];
+
+fn rar_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../usenaut-core/tests/fixtures/rar")
+        .join(name)
+}
+
+/// What `get --type archive` printed and left behind.
+struct ArchiveRun {
+    code: i32,
+    out: String,
+    err: String,
+    movies: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn archive_page(uri: &str) -> Result<String, Box<dyn Error>> {
+    let mut rows = Vec::new();
+    for file in TRYIT_VOLUMES {
+        let size = std::fs::metadata(rar_fixture(file))?.len();
+        let (name, ext) = file.rsplit_once('.').ok_or("no extension")?;
+        rows.push(serde_json::json!({
+            "hash": format!("hash{}", rows.len()), "fn": name, "extension": format!(".{ext}"),
+            "rawSize": size, "runtime": 0, "xres": 0, "yres": 0, "vcodec": "NONE",
+            "alangs": null, "passwd": false, "virus": false, "poster": "poster@example.com",
+            "subject": format!("\"{file}\" yEnc (1/1)"), "ts": 1_700_000_000,
+            "type": "ARCHIVE", "sig": "sig",
+        }));
+    }
+    Ok(serde_json::json!({
+        "sid": "sid", "results": 3, "numPages": 1, "page": 1, "perPage": 250, "returned": 3,
+        "downURL": format!("{uri}/dl"), "dlFarm": "auto", "dlPort": 443, "data": rows,
+    })
+    .to_string())
+}
+
+fn run_archive(args: &[&str], input: &str, tty: bool) -> Result<ArchiveRun, Box<dyn Error>> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server = rt.block_on(MockServer::start());
+    let uri = server.uri();
+    let page = archive_page(&uri)?;
+    let farm_base = uri.clone();
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/2.0/search/solr-search/advanced"))
+            .and(query_param("fty[]", "ARCHIVE"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/dl/"))
+            .respond_with(move |r: &Request| {
+                let rest = r.url.path().trim_start_matches("/dl");
+                ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{farm_base}/farm{rest}?sig={SIG}").as_str(),
+                )
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/farm/"))
+            .respond_with(|r: &Request| {
+                let name = r
+                    .url
+                    .path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .unwrap_or_default()
+                    .to_owned();
+                match std::fs::read(rar_fixture(&name)) {
+                    Ok(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes),
+                    Err(_) => ResponseTemplate::new(404),
+                }
+            })
+            .mount(&server)
+            .await;
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let cfg = tempfile::tempdir()?;
+    let movies = cfg.path().join("movies");
+    std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+    std::fs::write(
+        cfg.path().join("usenaut/config.toml"),
+        format!(
+            "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
+             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n",
+            closed.local_addr()?.port(),
+            cfg.path().display(),
+            movies.display()
+        ),
+    )?;
+    let xdg = cfg.path().to_string_lossy().into_owned();
+    let data_home = cfg.path().join("data").to_string_lossy().into_owned();
+    let env = move |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "XDG_DATA_HOME" => Some(data_home.clone()),
+        "HOME" => Some("/nonexistent-home".to_owned()),
+        "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+        "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+        _ => None,
+    };
+    let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    args.push("--no-llm".to_owned());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input = Cursor::new(input.as_bytes().to_vec());
+    let code =
+        usenaut_cli::run_with_terminals(&args, &env, &mut input, tty, false, &mut out, &mut err);
+    drop(server);
+    drop(rt);
+    Ok(ArchiveRun {
+        code,
+        out: String::from_utf8(out)?,
+        err: String::from_utf8(err)?,
+        movies,
+        _tmp: cfg,
+    })
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, base: &std::path::Path, into: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, base, into);
+            } else if let Ok(rel) = p.strip_prefix(base) {
+                into.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, dir, &mut v);
+    v.sort();
+    v
+}
+
+#[test]
+fn get_type_archive_picks_a_set_downloads_its_volumes_and_unpacks_the_movie() -> TestResult {
+    let o = run_archive(
+        &["get", "--type", "archive", "--pick", "1", "tryit rar movie"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("tryit.rar.movie"),
+        "the set is listed: {}",
+        o.out
+    );
+    assert!(o.out.contains("volume 1 of 3"), "{}", o.out);
+    assert!(o.out.contains("unpacking"), "{}", o.out);
+    assert_eq!(
+        files_under(&o.movies),
+        vec!["Tryit Rar Movie/Tryit Rar Movie.mkv".to_owned()],
+        "no volumes left"
+    );
+    let saved = std::fs::read(o.movies.join("Tryit Rar Movie/Tryit Rar Movie.mkv"))?;
+    assert_eq!(saved, body(262_144));
+    assert!(
+        o.out.contains("Tryit Rar Movie.mkv (262144 bytes)"),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_for_a_tv_request_is_refused_with_a_message() -> TestResult {
+    let o = run_archive(
+        &[
+            "get",
+            "--type",
+            "archive",
+            "--pick",
+            "1",
+            "babylon 5 s03e01",
+        ],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("movies only"), "{}", o.err);
+    assert!(files_under(&o.movies).is_empty());
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_without_a_terminal_and_without_pick_refuses_as_video_does() -> TestResult {
+    let o = run_archive(&["get", "--type", "archive", "tryit rar movie"], "", false)?;
+    assert_eq!(o.code, 2);
+    assert!(
+        o.err
+            .contains("refusing to choose without a terminal: pass --pick N"),
+        "{}",
+        o.err
+    );
+    assert!(
+        o.out.contains("tryit.rar.movie"),
+        "the shortlist is shown: {}",
+        o.out
+    );
+    assert!(files_under(&o.movies).is_empty());
+    Ok(())
+}
+
+#[test]
+fn get_type_takes_video_or_archive_and_anything_else_is_a_usage_error() -> TestResult {
+    let o = run_archive(&["get", "--type", "audio", "tryit rar movie"], "", false)?;
+    assert_eq!(o.code, 2);
+    assert!(
+        o.err.contains("archive") && o.err.contains("video"),
+        "{}",
+        o.err
+    );
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_shows_a_set_as_search_does_not_as_its_first_volume() -> TestResult {
+    let o = run_archive(&["get", "--type", "archive", "tryit rar movie"], "", false)?;
+    let line = o
+        .out
+        .lines()
+        .find(|l| l.contains("tryit.rar.movie"))
+        .ok_or_else(|| format!("no set line in {:?}", o.out))?;
+    assert!(line.contains("3 vols"), "{line}");
+    assert!(!line.contains("part1"), "{line}");
+    assert!(!line.contains("NONE"), "{line}");
     Ok(())
 }

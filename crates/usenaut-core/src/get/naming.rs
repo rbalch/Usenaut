@@ -52,7 +52,7 @@ pub(super) fn common_year(rows: &[Row], title: &str) -> Option<u16> {
 
 /// A value that is safe as part of a path: no separators, no control characters, `:` as
 /// ` -`, and no leading dots.
-fn sanitise(value: &str) -> String {
+pub(super) fn sanitise(value: &str) -> String {
     let mut out = String::new();
     for c in value.chars() {
         match c {

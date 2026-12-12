@@ -17,6 +17,9 @@ audio = ["en"]
 require = true                       # drop releases known to lack English audio
 # Points subtracted when English is only a secondary track (MULTI, or a dub plus eng).
 dual_audio_penalty = 15
+# When a movie is hard to find, TMDB's other titles for it are searched too, but only those
+# written for these countries (ISO 3166-1): a German title would find German releases.
+title_countries = ["US", "GB", "CA", "AU", "NZ", "IE"]
 
 [limits]
 # Hard limits run before scoring and the LLM, which can never override them. Sizes are in
@@ -54,6 +57,14 @@ max_gb_per_hour = 8.0
 [size_bands.hdtv]
 min_gb_per_hour = 1.0
 max_gb_per_hour = 6.0
+
+# The quality bar: the lowest resolution that counts as good enough. A shortlist says, per
+# row, the highest bar the row meets, and ends by saying whether anything meets the bar for
+# this request. "in 4k" in a request, or `--bar`, raises it for that request only. Each is
+# "2160p", "1080p" or "720p".
+[bar]
+movies = "1080p"
+tv = "1080p"
 
 # HDR policy (Plex on every client). Positive is a bonus, negative a penalty.
 [hdr]
