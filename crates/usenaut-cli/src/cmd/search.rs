@@ -450,9 +450,9 @@ fn print_ranking(
     )
 }
 
-/// One ranked line: a RAR set shows its set name, no resolution columns that archive rows
+/// One ranked line, for `search` and `get` alike: a RAR set shows its set name, no resolution columns that archive rows
 /// do not have, and its volume count.
-fn candidate_row(lead: &str, c: &Candidate) -> String {
+pub(super) fn candidate_row(lead: &str, c: &Candidate) -> String {
     let Some(set) = &c.archive else {
         return format_row(lead, &c.row, c.resolution);
     };

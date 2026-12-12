@@ -26,6 +26,12 @@ The 750 rows are 718 RAR volumes in 86 sets and 32 `.zip` or `.cbr` rows. Ranked
 ladder that finds anything: `usenaut search` climbs to it from `transformers revenge of the
 fallen`.
 
+The server answers `tryit rar movie` with `type = "archive"` from `docs/specs/easynews-api/fixtures/archive-tryit-set.json`:
+the three volumes of a RAR5 store-mode set (`tryit.rar.movie.part1.rar` ...), which `get --type archive` downloads and
+unpacks. Which bytes a download serves is a `[[serve]]` table in `routes.toml`: `hash` to `file` (a committed volume
+under `crates/usenaut-core/tests/fixtures/rar/`); a hash with no entry gets the fixed byte pattern, as below, and
+`--scale` leaves a served file's `rawSize` alone.
+
 The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
 server, which serves a fixed byte pattern as long as the row's `rawSize` and answers 401 if a
 request carries an `Authorization` header. A real movie is far too big to serve, so add
