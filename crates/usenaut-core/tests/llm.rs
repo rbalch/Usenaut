@@ -1755,6 +1755,7 @@ async fn the_advice_prompt_names_a_set_by_the_set_never_by_its_first_volume() ->
         &parse_request("dune part two"),
         &VideoPrefs::defaults()?,
         &behaviour(1000.0),
+        &std::collections::HashMap::new(),
     );
     let ties = near_ties(&ranking, 1000.0, 5);
     assert_eq!(ties.len(), 2);

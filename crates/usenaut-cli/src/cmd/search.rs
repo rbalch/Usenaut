@@ -8,7 +8,7 @@ use clap::{Args as ClapArgs, ValueEnum};
 use usenaut_core::config::Config;
 use usenaut_core::easynews::{FileType, HttpsSearch, Row, SearchQuery, search_all};
 use usenaut_core::get::advised;
-use usenaut_core::ladder::{self, Climb, LLM_OFFLINE, StepReport};
+use usenaut_core::ladder::{self, Climb, LLM_OFFLINE, Provenance, StepReport};
 use usenaut_core::llm::{self, Advice, LlmClient, RulesOnlyReason, Tripping};
 use usenaut_core::metadata::FilmFacts;
 use usenaut_core::metadata::tmdb::{Tmdb, TmdbSetup};
@@ -58,6 +58,10 @@ pub struct Args {
     /// The quality bar to report against: 2160p, 1080p or 720p. Beats "in 4k" in the request.
     #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
     bar: Option<Bar>,
+    /// Search a movie's own title only: do not try its other titles, the LLM's phrases or RAR
+    /// sets when it is not found.
+    #[arg(long)]
+    no_dig: bool,
 }
 
 pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -312,6 +316,11 @@ fn movie_search(
         prefs: cx.prefs,
         behaviour: &cx.config.behaviour,
         bar,
+        max_step: if cx.args.no_dig {
+            ladder::Step::Title
+        } else {
+            ladder::Step::Archives
+        },
     };
     let mut failed = None;
     let climbed = {
@@ -324,7 +333,14 @@ fn movie_search(
         };
         runtime.block_on(ask.during(
             err,
-            ladder::climb_with(cx.backend, llm, &case, cx.args.pages.max(1), &mut progress),
+            ladder::climb_with(
+                cx.backend,
+                llm,
+                &case,
+                cx.args.pages.max(1),
+                None,
+                &mut progress,
+            ),
         ))
     }
     .map_err(|e| e.to_string())?;
@@ -418,12 +434,15 @@ fn print_ranking(
         if args.why {
             write_breakdown(scored, out)?;
             if let Some(how) = graded.climb.and_then(|c| c.provenance.get(hash)) {
-                writeln!(
-                    out,
-                    "      found by: \"{}\" ({})",
-                    printable(how.query()),
-                    how.kind()
-                )?;
+                let queries = match how {
+                    Provenance::Archive { queries } => queries
+                        .iter()
+                        .map(|(q, _)| format!("\"{}\"", printable(q)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    other => format!("\"{}\"", printable(other.query())),
+                };
+                writeln!(out, "      found by: {queries} ({})", how.kind())?;
             }
         }
     }

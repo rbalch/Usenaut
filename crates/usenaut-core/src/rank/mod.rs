@@ -162,7 +162,6 @@ fn rank_candidates(
     kept.sort_by_key(|s| std::cmp::Reverse(s.score));
     // A row marked down for its year is never a clear winner, whatever the gap: it is
     // somebody else's film until the user says otherwise.
-    let year_differs = |s: &Scored| s.parts.iter().any(|p| p.component == "year");
     let clear_winner = match kept.as_slice() {
         [] => false,
         [first] => !year_differs(first),
@@ -176,6 +175,42 @@ fn rank_candidates(
         dropped,
         clear_winner,
     }
+}
+
+/// One ranking out of a video ranking and a set ranking: every candidate in one score order
+/// (ties keep video rows first), the dropped rows of both. #1 is a clear winner as in
+/// [`rank`], and never when its hash is in `unchecked`.
+pub fn merge_rankings(
+    video: Ranking,
+    sets: Ranking,
+    unchecked: &[String],
+    behaviour: &BehaviourConfig,
+) -> Ranking {
+    let mut kept = video.candidates;
+    kept.extend(sets.candidates);
+    kept.sort_by_key(|s| std::cmp::Reverse(s.score));
+    let mut dropped = video.dropped;
+    dropped.extend(sets.dropped);
+    let clear_winner = match kept.as_slice() {
+        [] => false,
+        [first, rest @ ..] => {
+            !year_differs(first)
+                && !unchecked.contains(&first.candidate.row.hash)
+                && rest.first().is_none_or(|second| {
+                    f64::from(first.score - second.score) >= behaviour.clear_winner_margin
+                })
+        }
+    };
+    Ranking {
+        candidates: kept,
+        dropped,
+        clear_winner,
+    }
+}
+
+/// Was `s` marked down for a year other than the one asked for?
+fn year_differs(s: &Scored) -> bool {
+    s.parts.iter().any(|p| p.component == "year")
 }
 
 /// #1 and the candidates after it whose gap to #1 is less than `margin`, at most

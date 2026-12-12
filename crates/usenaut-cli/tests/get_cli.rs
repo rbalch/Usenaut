@@ -69,7 +69,17 @@ struct Setup<'a> {
     tmdb: bool,
     /// When set, the fixture keeps its real sizes and its Kebab group is renamed to this.
     kebab_as: Option<&'a str>,
+    /// `prefs/video.toml`, when the run needs one.
+    prefs: Option<&'a str>,
 }
+
+/// Prefs under which the scaled fixture's rows meet the quality bar: no band has a minimum, so
+/// a row 1000 times too small still counts as the size its resolution says.
+const NO_SIZE_MINIMUMS: &str = "[size_bands.remux]\nmin_gb_per_hour = 0.0\nmax_gb_per_hour = 40.0\n\
+    [size_bands.bluray]\nmin_gb_per_hour = 0.0\nmax_gb_per_hour = 15.0\n\
+    [size_bands.web-dl]\nmin_gb_per_hour = 0.0\nmax_gb_per_hour = 10.0\n\
+    [size_bands.webrip]\nmin_gb_per_hour = 0.0\nmax_gb_per_hour = 8.0\n\
+    [size_bands.hdtv]\nmin_gb_per_hour = 0.0\nmax_gb_per_hour = 6.0\n";
 
 impl Outcome {
     /// Every file under the movies directory, relative to it.
@@ -173,6 +183,7 @@ fn go_with_home(
         llm: Llm::Off,
         tmdb: false,
         kebab_as: None,
+        prefs: None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -323,6 +334,10 @@ fn run_setup(
             String::new()
         },
     )?;
+    if let Some(prefs) = setup.prefs {
+        std::fs::create_dir_all(cfg.path().join("usenaut/prefs"))?;
+        std::fs::write(cfg.path().join("usenaut/prefs/video.toml"), prefs)?;
+    }
     let xdg = cfg.path().to_string_lossy().into_owned();
     let data_home = cfg.path().join("data");
     let db = data_home.join("usenaut/history.sqlite");
@@ -363,10 +378,16 @@ fn run_setup(
         .count();
     drop(server);
     drop(rt);
+    // The ladder's step lines are progress, which the tests of this harness are not about.
+    let err: String = String::from_utf8(err)?
+        .lines()
+        .filter(|l| !l.starts_with("step "))
+        .map(|l| format!("{l}\n"))
+        .collect();
     Ok(Outcome {
         code,
         out: String::from_utf8(out)?,
-        err: String::from_utf8(err)?,
+        err,
         movies,
         dl_requests,
         llm_requests,
@@ -533,9 +554,12 @@ fn run_delegates_with_empty_non_terminal_input() -> TestResult {
 
 #[test]
 fn yes_with_auto_and_a_clear_winner_downloads_without_asking() -> TestResult {
-    let o = go(
+    // The scaled fixture's rows are a thousandth of the size their resolution says, so they meet
+    // no bar unless the prefs have no size minimum (`--yes` never takes a pick below the bar).
+    let o = seeded_with(
         AUTO_CLEAR,
-        Farm::Serves,
+        Seed::None,
+        Some(NO_SIZE_MINIMUMS),
         &["get", "dune part two", "--yes"],
         "",
         false,
@@ -895,6 +919,7 @@ fn a_download_url_off_the_configured_host_is_refused_without_a_request() -> Test
         llm: Llm::Off,
         tmdb: false,
         kebab_as: None,
+        prefs: None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 1, "{}{}", o.out, o.err);
@@ -925,6 +950,7 @@ fn on_a_terminal_the_progress_line_is_redrawn_in_place() -> TestResult {
         llm: Llm::Off,
         tmdb: false,
         kebab_as: None,
+        prefs: None,
     };
     let o = run_setup(&setup, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -1352,6 +1378,18 @@ fn seeded(
     input: &str,
     tty: bool,
 ) -> Result<Outcome, Box<dyn Error>> {
+    seeded_with(extra, seed, None, args, input, tty)
+}
+
+/// As `seeded`, with a `prefs/video.toml`.
+fn seeded_with(
+    extra: &str,
+    seed: Seed,
+    prefs: Option<&str>,
+    args: &[&str],
+    input: &str,
+    tty: bool,
+) -> Result<Outcome, Box<dyn Error>> {
     let setup = Setup {
         extra,
         farm: Farm::Serves,
@@ -1362,6 +1400,7 @@ fn seeded(
         llm: Llm::Off,
         tmdb: false,
         kebab_as: None,
+        prefs,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1485,9 +1524,10 @@ fn yes_never_bypasses_the_warning_but_redownload_yes_does() -> TestResult {
     );
     assert!(o.err.contains(&hit_line(&o)), "{}", o.err);
 
-    let o = seeded(
+    let o = seeded_with(
         AUTO_CLEAR,
         Seed::Dune,
+        Some(NO_SIZE_MINIMUMS),
         &["get", "dune part two", "--redownload", "--yes"],
         "",
         false,
@@ -1497,6 +1537,52 @@ fn yes_never_bypasses_the_warning_but_redownload_yes_does() -> TestResult {
     assert!(!o.err.contains("--yes ignored"), "{}", o.err);
     let by = db_text(&o, "picked_by", "choices")?;
     assert_eq!(by, vec!["auto".to_owned()], "fetched and recorded as Auto");
+    Ok(())
+}
+
+#[test]
+fn redownload_yes_below_the_bar_gives_one_reason_the_bar_and_downloads_nothing() -> TestResult {
+    // The scaled fixture's rows meet no bar: the clear winner is below it, and an earlier
+    // download is on record. `--yes` is ignored for the bar, once, and nothing is fetched.
+    let o = seeded(
+        AUTO_CLEAR,
+        Seed::Dune,
+        &["get", "dune part two", "--redownload", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert_eq!(o.dl_requests, 0);
+    assert!(o.files().is_empty());
+    let said: Vec<&str> = o
+        .out
+        .lines()
+        .chain(o.err.lines())
+        .filter(|l| l.contains("--yes ignored"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}\n{}\n{}", o.out, o.err);
+    assert!(
+        said[0].contains("the best pick is below your 1080p bar"),
+        "{said:?}"
+    );
+    assert!(!o.err.contains("there is no clear winner"), "{}", o.err);
+
+    // Without `--redownload` the earlier download is the thing to confirm, and is said.
+    let o = seeded(
+        AUTO_CLEAR,
+        Seed::Dune,
+        &["get", "dune part two", "--yes"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert_eq!(o.dl_requests, 0);
+    assert!(
+        o.err
+            .contains("--yes ignored: already downloaded (pass --redownload)"),
+        "{}",
+        o.err
+    );
     Ok(())
 }
 
@@ -1658,6 +1744,7 @@ fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, B
         llm,
         tmdb: false,
         kebab_as: None,
+        prefs: None,
     };
     run_setup(&setup, args, input, tty)
 }
@@ -1714,7 +1801,8 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
 /// The first line of `out` that is not a banner. With no TMDB key, a movie's banners open with
 /// `metadata unavailable`.
 fn first_row_line(out: &str) -> Option<&str> {
-    out.lines().find(|l| !l.starts_with("metadata unavailable"))
+    out.lines()
+        .find(|l| !l.starts_with("metadata unavailable") && !l.starts_with("step "))
 }
 
 #[test]
@@ -2173,6 +2261,7 @@ fn a_swapped_title_says_why_yes_was_ignored_once_and_still_asks() -> TestResult 
             llm: llm.clone(),
             tmdb: true,
             kebab_as: None,
+            prefs: None,
         };
         let o = run_setup(&setup, &["get", "dune prat two", "--yes"], "", false)?;
         assert_eq!(o.code, 2, "no terminal, so the refusal: {}", o.err);
@@ -2295,6 +2384,7 @@ fn a_release_name_in_the_report_is_printed_neutralised() -> TestResult {
         llm: Llm::Off,
         tmdb: false,
         kebab_as: Some("-Keb\\u202eab"),
+        prefs: None,
     };
     let o = run_setup(&setup, &["get", "dune part two"], "s\n", true)?;
     assert_eq!(o.code, 0, "{}", o.err);
@@ -2547,4 +2637,437 @@ fn get_type_archive_shows_a_set_as_search_does_not_as_its_first_volume() -> Test
     assert!(!line.contains("part1"), "{line}");
     assert!(!line.contains("NONE"), "{line}");
     Ok(())
+}
+
+// ---- HTF-07: the full ladder in get ----
+
+mod ladder {
+    use super::*;
+
+    const ROTF: &str = "transformers revenge of the fallen";
+    const KEY: &str = "TMDBKEY-SENTINEL-4c1d";
+
+    thread_local! {
+        /// Set by a test of this thread to make the TMDB stand-in and the LLM stand-in carry a
+        /// terminal escape and a bidi override in the film's title and the phrase.
+        static HOSTILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    const TMDB_TITLE: &str = "Transformers: Revenge of the Fallen";
+    const HOSTILE_TITLE: &str = "Transformers\\u001b[31m: Revenge\\u202e of the Fallen";
+
+    fn hard_fixture(name: &str) -> Result<String, Box<dyn Error>> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs/hard-to-find/fixtures")
+            .join(name);
+        Ok(std::fs::read_to_string(p)?)
+    }
+
+    fn search_empty() -> Result<String, Box<dyn Error>> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs/easynews-api/fixtures/search-empty.json");
+        Ok(std::fs::read_to_string(p)?)
+    }
+
+    /// The page `rotf 2009` answers: one 1080p row named for the film's short name, with no
+    /// runtime of its own.
+    fn phrase_page() -> Result<String, Box<dyn Error>> {
+        let mut page: serde_json::Value =
+            serde_json::from_str(&hard_fixture("movie-transformers-2.json")?)?;
+        let mut row = page["data"][0].clone();
+        row["hash"] = "llmphraserow".into();
+        row["fn"] = "ROTF 2009 1080p WEB-DL x264-GRP".into();
+        row["rawSize"] = 9_663_676_416_u64.into();
+        row["xres"] = 1920.into();
+        row["yres"] = 1080.into();
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("runtime");
+        }
+        page["data"] = serde_json::json!([row]);
+        page["results"] = 1.into();
+        page["returned"] = 1.into();
+        Ok(page.to_string())
+    }
+
+    struct Run {
+        code: i32,
+        out: String,
+        err: String,
+        /// `(gps, fty[])` of every search, in order.
+        searches: Vec<(String, String)>,
+        downloads: usize,
+    }
+
+    impl Run {
+        fn archive_queries(&self) -> Vec<&str> {
+            self.searches
+                .iter()
+                .filter(|(_, t)| t == "ARCHIVE")
+                .map(|(q, _)| q.as_str())
+                .collect()
+        }
+
+        fn step_lines(text: &str) -> Vec<&str> {
+            text.lines().filter(|l| l.starts_with("step ")).collect()
+        }
+    }
+
+    /// `usenaut get ...` in-process against a mock Easynews that knows the demo film's videos
+    /// and archive sets, a TMDB that knows the film, and (with `llm`) an LLM that suggests
+    /// `rotf 2009`. Anything else answers an empty page.
+    fn run(
+        extra: &str,
+        args: &[&str],
+        input: &str,
+        tty: bool,
+        llm: bool,
+    ) -> Result<Run, Box<dyn Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let hostile = HOSTILE.get();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            let page = |body: String| ResponseTemplate::new(200).set_body_raw(body, "text/html");
+            let search =
+                || Mock::given(method("GET")).and(path("/2.0/search/solr-search/advanced"));
+            let video = |m: wiremock::MockBuilder, q: &str| {
+                m.and(query_param("gps", q))
+                    .and(query_param("fty[]", "VIDEO"))
+            };
+            video(search(), ROTF)
+                .respond_with(page(
+                    hard_fixture("movie-transformers-rotf.json").unwrap_or_default(),
+                ))
+                .mount(&server)
+                .await;
+            video(search(), "transformers 2 2009")
+                .respond_with(page(
+                    hard_fixture("movie-transformers-2.json").unwrap_or_default(),
+                ))
+                .mount(&server)
+                .await;
+            video(search(), "rotf 2009")
+                .respond_with(page(phrase_page().unwrap_or_default()))
+                .mount(&server)
+                .await;
+            for n in 1..=3 {
+                search()
+                    .and(query_param("gps", "transformers 2 2009"))
+                    .and(query_param("fty[]", "ARCHIVE"))
+                    .and(query_param("pno", n.to_string()))
+                    .respond_with(page(
+                        hard_fixture(&format!("archive-transformers-2-2009-p{n}.json"))
+                            .unwrap_or_default(),
+                    ))
+                    .mount(&server)
+                    .await;
+            }
+            search()
+                .respond_with(page(search_empty().unwrap_or_default()))
+                .mount(&server)
+                .await;
+            let json =
+                |text: String| ResponseTemplate::new(200).set_body_raw(text, "application/json");
+            let read = move |n: &str| {
+                let text = std::fs::read_to_string(tmdb_fixture(n)).unwrap_or_default();
+                if hostile {
+                    text.replace(TMDB_TITLE, HOSTILE_TITLE)
+                } else {
+                    text
+                }
+            };
+            Mock::given(method("GET"))
+                .and(path("/3/search/movie"))
+                .respond_with(json(read("search-transformers-revenge-of-the-fallen.json")))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/3/movie/8373"))
+                .respond_with(json(read("movie-8373.json")))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/3/collection/8650"))
+                .respond_with(json(read("collection-8650.json")))
+                .mount(&server)
+                .await;
+            if llm {
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(move |r: &Request| {
+                        let sent: serde_json::Value =
+                            serde_json::from_slice(&r.body).unwrap_or_default();
+                        match sent["response_format"]["json_schema"]["name"].as_str() {
+                            Some("title_phrases") => ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant",
+                                    "content": if hostile {
+                                        "{\"phrases\": [\"rotf\\u001b[31m 2009\\u202e\"]}"
+                                    } else {
+                                        "{\"phrases\": [\"rotf 2009\"]}"
+                                    }}}]}),
+                            ),
+                            _ => ResponseTemplate::new(500),
+                        }
+                    })
+                    .mount(&server)
+                    .await;
+            }
+            server
+        });
+        let uri = server.uri();
+        let llm_url = if llm {
+            format!("{uri}/v1")
+        } else {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+            format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port())
+        };
+        let cfg = tempfile::tempdir()?;
+        std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+        std::fs::write(
+            cfg.path().join("usenaut/config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
+                 [metadata]\ntmdb_base_url = \"{uri}/3\"\n[downloads]\nmovies = \"{d}/movies\"\n\
+                 tv = \"{d}/tv\"\n{extra}",
+                d = cfg.path().display()
+            ),
+        )?;
+        let xdg = cfg.path().to_string_lossy().into_owned();
+        let data = cfg.path().join("data").to_string_lossy().into_owned();
+        let env = move |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "XDG_DATA_HOME" => Some(data.clone()),
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            "USENAUT_TMDB_API_KEY" => Some(KEY.to_owned()),
+            _ => None,
+        };
+        let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        if !llm {
+            args.push("--no-llm".to_owned());
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdin = Cursor::new(input.as_bytes().to_vec());
+        let code = usenaut_cli::run_with_terminals(
+            &args, &env, &mut stdin, tty, false, &mut out, &mut err,
+        );
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let param = |r: &Request, key: &str| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        let mut searches: Vec<(String, String)> = received
+            .iter()
+            .filter(|r| {
+                r.url.path().ends_with("/advanced")
+                    && param(r, "pno") != "2"
+                    && param(r, "pno") != "3"
+            })
+            .map(|r| (param(r, "gps"), param(r, "fty[]")))
+            .collect();
+        searches.dedup();
+        let downloads = received
+            .iter()
+            .filter(|r| r.url.path().starts_with("/dl/"))
+            .count();
+        drop(server);
+        drop(rt);
+        Ok(Run {
+            code,
+            out: String::from_utf8(out)?,
+            err: String::from_utf8(err)?,
+            searches,
+            downloads,
+        })
+    }
+
+    fn position(text: &str, needle: &str) -> Result<usize, Box<dyn Error>> {
+        text.find(needle)
+            .ok_or_else(|| format!("no {needle:?} in {text}").into())
+    }
+
+    #[test]
+    fn the_whole_ladder_runs_and_the_steps_the_bar_and_the_4k_line_come_above_the_prompt()
+    -> TestResult {
+        let got = run(
+            "",
+            &["get", "transformers revenge of the fallen in 4k"],
+            "s\n",
+            true,
+            false,
+        )?;
+        assert_eq!(got.code, 0, "stderr: {}", got.err);
+        // Progress, as the climb runs: on stderr.
+        let progress = Run::step_lines(&got.err);
+        assert!(
+            progress.contains(
+                &"step 1 \"transformers revenge of the fallen\": 0 candidates, none meets 2160p"
+            ),
+            "{}",
+            got.err
+        );
+        assert_eq!(
+            progress
+                .iter()
+                .filter(|l| l.starts_with("step 2a "))
+                .count(),
+            4
+        );
+        let threes: Vec<&&str> = progress
+            .iter()
+            .filter(|l| l.starts_with("step 3 "))
+            .collect();
+        assert_eq!(threes.len(), 2, "{progress:?}");
+        assert!(threes[0].starts_with("step 3 \"transformers revenge of the fallen\": "));
+        assert!(threes[1].starts_with("step 3 \"transformers 2 2009\": "));
+        // The same lines, as a summary above the shortlist.
+        assert_eq!(Run::step_lines(&got.out), progress, "{}", got.out);
+        let last_step = got.out.rfind("\nstep 3 ").ok_or("no step 3 in stdout")?;
+        let first_row = position(&got.out, "Die Rache")?;
+        let sets = position(&got.out, " vols")?;
+        let bar = position(&got.out, "nothing meets your 2160p bar")?;
+        let four_k = position(&got.out, "good 4K: none")?;
+        let prompt = position(&got.out, "Pick 1-")?;
+        assert!(last_step < first_row.min(sets), "{}", got.out);
+        assert!(
+            first_row.max(sets) < bar && bar < four_k && four_k < prompt,
+            "{}",
+            got.out
+        );
+        // Searches: the title, the variants, then archives for the text and the 2a query that
+        // found rows.
+        assert_eq!(got.archive_queries(), [ROTF, "transformers 2 2009"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_that_meets_the_bar_stops_the_climb_and_the_prompt_is_refused_without_a_terminal()
+    -> TestResult {
+        let got = run(
+            "",
+            &["get", "transformers revenge of the fallen"],
+            "",
+            false,
+            false,
+        )?;
+        assert_eq!(got.code, 2, "{}", got.err);
+        assert!(
+            got.err.contains("refusing to choose without a terminal"),
+            "{}",
+            got.err
+        );
+        let steps = Run::step_lines(&got.out);
+        assert!(
+            steps
+                .iter()
+                .all(|l| l.starts_with("step 1 ") || l.starts_with("step 2a ")),
+            "{steps:?}"
+        );
+        assert!(got.archive_queries().is_empty(), "{:?}", got.searches);
+        Ok(())
+    }
+
+    #[test]
+    fn no_dig_makes_one_search_and_says_nothing_passed_the_filter() -> TestResult {
+        let got = run(
+            "",
+            &["get", "--no-dig", "transformers revenge of the fallen"],
+            "",
+            false,
+            false,
+        )?;
+        assert_eq!(got.code, 1, "{}", got.err);
+        assert_eq!(got.searches, [(ROTF.to_owned(), "VIDEO".to_owned())]);
+        assert_eq!(Run::step_lines(&got.out).len(), 1, "{}", got.out);
+        assert!(
+            got.err.contains("no candidates passed the filter"),
+            "{}",
+            got.err
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn yes_with_a_clear_winner_below_the_bar_gives_one_reason_and_downloads_nothing() -> TestResult
+    {
+        let auto = "[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 0.0\n";
+        let got = run(
+            auto,
+            &["get", "--yes", "transformers revenge of the fallen in 4k"],
+            "",
+            false,
+            false,
+        )?;
+        assert_eq!(got.code, 2, "{}", got.err);
+        let note = "--yes ignored: the best pick is below your 2160p bar";
+        assert!(got.out.contains(note), "{}", got.out);
+        let both = format!("{}{}", got.out, got.err);
+        assert_eq!(both.matches("--yes ignored").count(), 1, "{both}");
+        assert!(!got.err.contains("usenaut: --yes ignored"), "{}", got.err);
+        assert_eq!(got.downloads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_an_llm_phrase_found_carries_its_provenance_tag() -> TestResult {
+        let got = run(
+            "",
+            &["get", "transformers revenge of the fallen in 4k"],
+            "s\n",
+            true,
+            true,
+        )?;
+        assert_eq!(got.code, 0, "stderr: {}", got.err);
+        let lines: Vec<&str> = got.out.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("ROTF 2009 1080p WEB-DL x264-GRP"))
+            .ok_or_else(|| format!("no phrase row in {}", got.out))?;
+        assert_eq!(
+            lines[at + 1].trim(),
+            "LLM phrase, runtime unchecked",
+            "{}",
+            got.out
+        );
+        assert!(
+            Run::step_lines(&got.out)
+                .iter()
+                .any(|l| l.starts_with("step 2b \"rotf 2009\": ")),
+            "{}",
+            got.out
+        );
+        // The other rows carry no tag.
+        assert_eq!(got.out.matches("LLM phrase").count(), 1, "{}", got.out);
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_titles_and_phrases_reach_get_output_neutralised() -> TestResult {
+        HOSTILE.set(true);
+        let got = run(
+            "",
+            &["get", "transformers revenge of the fallen in 4k"],
+            "",
+            false,
+            true,
+        );
+        HOSTILE.set(false);
+        let got = got?;
+        for (name, text) in [("stdout", &got.out), ("stderr", &got.err)] {
+            assert!(!text.contains('\u{1b}'), "ESC in {name}: {text:?}");
+            assert!(!text.contains('\u{202e}'), "RLO in {name}: {text:?}");
+        }
+        // The hostile words are in the progress lines (stderr) and in the summary (stdout).
+        for (name, text) in [("stdout", &got.out), ("stderr", &got.err)] {
+            assert!(
+                text.contains("step 1 \"transformers 31m revenge of the fallen\""),
+                "{name}: {text}"
+            );
+            assert!(text.contains("step 2b \"rotf 31m 2009\""), "{name}: {text}");
+        }
+        Ok(())
+    }
 }

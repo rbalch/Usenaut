@@ -30,11 +30,13 @@ use crate::error::{Error, Result};
 use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
+use crate::ladder::{self, Case, Climb, LLM_OFFLINE, Provenance, RowSource, Step, StepReport};
 use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
 use crate::metadata::tmdb::{Tmdb, TmdbSetup};
 use crate::metadata::tvmaze::Tvmaze;
 use crate::metadata::{
-    METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar, normalise_title,
+    FilmFacts, METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar,
+    normalise_title,
 };
 use crate::paths::expand_tilde;
 use crate::prefs::{Bar, VideoPrefs};
@@ -82,6 +84,13 @@ impl Started {
         }
     }
 }
+
+/// What the note starts with when `--yes` is not taken.
+const YES_IGNORED: &str = "--yes ignored";
+
+/// TMDB named the film but its details could not be read: the climb's variants then come from
+/// the film's own title alone, without its alternative titles.
+pub const FILM_FACTS_UNAVAILABLE_BANNER: &str = "metadata unavailable: TMDB's alternative titles could not be read, variants use the film's title only";
 
 /// Told when a set moves to a new stage (`volume 2 of 5`, `unpacking`).
 pub type NoteSink = Arc<dyn Fn(String) + Send + Sync>;
@@ -215,7 +224,11 @@ struct Found {
     year: Option<u16>,
     /// The episode asked for, when this is a TV get.
     tv: Option<tv::TvEpisode>,
-    page: SearchPage,
+    /// The first search's page, which a row with no source of its own is fetched from.
+    page: Arc<SearchPage>,
+    /// What the title ladder found, for a movie `get`; every row is fetched from the search that
+    /// found it.
+    climb: Option<Climb>,
     ranking: Ranking,
     offset: usize,
     /// Who said "go" for this get; history records it. `Asked` after a title swap, whatever
@@ -230,6 +243,25 @@ struct Found {
 }
 
 impl Found {
+    /// The search `hash`'s row came from: its own when the ladder ran, else the only one.
+    fn source_of(&self, hash: &str, file_type: FileType) -> RowSource {
+        self.climb
+            .as_ref()
+            .and_then(|c| c.sources.get(hash).cloned())
+            .unwrap_or_else(|| RowSource {
+                query: self.query.clone(),
+                file_type,
+                page: self.page.clone(),
+            })
+    }
+
+    /// Does the best pick meet the bar the whole ranking is reported against?
+    fn top_meets_bar(&self) -> bool {
+        self.grades
+            .first()
+            .is_some_and(|g| g.meets(self.report.bar))
+    }
+
     /// What kind of thing this is in history: its kind, season and episode.
     fn media(&self) -> (MediaKind, Option<u32>, Option<u32>) {
         match &self.tv {
@@ -256,6 +288,31 @@ impl Session {
             .take(self.shortlist.len())
             .copied()
             .collect()
+    }
+
+    /// Does a banner say why `--yes` was not taken (a changed title, a pick below the bar)?
+    pub fn yes_explained(&self) -> bool {
+        self.title_swapped || self.banners.iter().any(|b| b.starts_with(YES_IGNORED))
+    }
+
+    /// What each step of the title ladder found, in the order the steps ran.
+    pub fn steps(&self) -> &[StepReport] {
+        self.search.climb.as_ref().map_or(&[], |c| &c.steps)
+    }
+
+    /// Was row `index` of the page on show found only by an LLM phrase, with no runtime of
+    /// its own to check the film's against?
+    pub fn unchecked(&self, index: usize) -> bool {
+        self.shortlist
+            .get(index)
+            .zip(self.search.climb.as_ref())
+            .is_some_and(|(s, c)| c.unchecked.contains(&s.candidate.row.hash))
+    }
+
+    /// What found row `index` of the page on show, when the ladder ran.
+    pub fn provenance(&self, index: usize) -> Option<&Provenance> {
+        let hash = &self.shortlist.get(index)?.candidate.row.hash;
+        self.search.climb.as_ref()?.provenance.get(hash)
     }
 
     /// What the whole ranking says about the bar.
@@ -325,6 +382,10 @@ pub struct Usenaut {
     file_type: FileType,
     /// Told the stages of a set being fetched.
     notes: Option<NoteSink>,
+    /// Told each step of the title ladder as it is reported, worded as `StepReport::line`.
+    step_notes: Option<NoteSink>,
+    /// The furthest step of the ladder a movie `get` climbs.
+    max_step: Step,
 }
 
 /// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
@@ -358,6 +419,8 @@ impl Usenaut {
             bar: None,
             file_type: FileType::Video,
             notes: None,
+            step_notes: None,
+            max_step: Step::Archives,
         }
     }
 
@@ -380,6 +443,22 @@ impl Usenaut {
     pub fn with_notes(self, notes: NoteSink) -> Usenaut {
         Usenaut {
             notes: Some(notes),
+            ..self
+        }
+    }
+
+    /// Climb the title ladder no further than `step`; the default is the whole ladder.
+    pub fn with_max_step(self, step: Step) -> Usenaut {
+        Usenaut {
+            max_step: step,
+            ..self
+        }
+    }
+
+    /// Tell `notes` each step of the title ladder as it is reported, as its line reads.
+    pub fn with_step_notes(self, notes: NoteSink) -> Usenaut {
+        Usenaut {
+            step_notes: Some(notes),
             ..self
         }
     }
@@ -486,27 +565,56 @@ impl Usenaut {
         let swapped = looked_up.swapped;
         let asked_for = auth;
         let auth = if swapped { Authorisation::Asked } else { auth };
-        // Easynews is sent the title words, never a clause of limits: TMDB's spelling of them
-        // when it named the film.
+        let ladder = request.kind == RequestKind::Movie && self.file_type == FileType::Video;
+        let mut looked_up = looked_up;
+        // A movie climbs the title ladder; anything else is searched once. Easynews is sent the
+        // title words, never a clause of limits: TMDB's spelling of them when it named the film.
         let query = looked_up
             .found
             .as_ref()
             .map(|f| normalise_title(&f.title, false))
             .filter(|q| !q.is_empty())
             .unwrap_or_else(|| search_text(&request));
-        let page = search_all(
-            &*self.deps.search,
-            &SearchQuery::new(query.clone(), self.file_type),
-            SEARCH_PAGES,
-        )
-        .await?;
         let tv = resolved.as_ref().map(|r| r.episode.clone());
-        let ranking = self.rank_found(&page.rows, &request, tv.as_ref(), looked_up.found.as_ref());
+        let mut facts_failed = false;
+        let (page, climb, ranking) = if ladder {
+            let (facts, failed) = self.film_facts(looked_up.found.as_mut()).await;
+            facts_failed = failed;
+            let canonical = canonical_request(&request, looked_up.found.as_ref());
+            let climb = self
+                .climb(&canonical, facts.as_ref(), llm.as_deref())
+                .await?;
+            let first = climb
+                .first
+                .as_ref()
+                .map(|f| f.page.clone())
+                .ok_or_else(|| Error::Unsupported {
+                    what: "the title ladder made no search".to_owned(),
+                })?;
+            let ranking = climb.ranking.clone();
+            (first, Some(climb), ranking)
+        } else {
+            let page = Arc::new(
+                search_all(
+                    &*self.deps.search,
+                    &SearchQuery::new(query.clone(), self.file_type),
+                    SEARCH_PAGES,
+                )
+                .await?,
+            );
+            let ranking =
+                self.rank_found(&page.rows, &request, tv.as_ref(), looked_up.found.as_ref());
+            (page, None, ranking)
+        };
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
         let (grades, report) =
             self.assess(&ranking, &request, tv.as_ref(), looked_up.found.as_ref());
 
-        let state = if page.rows.is_empty() {
+        let nothing_found = match &climb {
+            Some(c) => c.provenance.is_empty(),
+            None => page.rows.is_empty(),
+        };
+        let state = if nothing_found {
             State::Failed("no results".to_owned())
         } else if ranking.candidates.is_empty() {
             State::Failed("no candidates passed the filter".to_owned())
@@ -514,12 +622,20 @@ impl Usenaut {
             State::Choosing
         };
         let preselected = (ranking.clear_winner && !ranking.candidates.is_empty()).then_some(0);
-        let fetch_now = state == State::Choosing
+        // `--yes` and "auto" take a clear winner of the ladder only when it meets the bar.
+        let meets = grades.first().is_some_and(|g| g.meets(report.bar));
+        let would_fetch = state == State::Choosing
             && choice::fetches_at_once(
                 auth,
                 self.config.behaviour.on_clear_winner,
                 ranking.clear_winner,
             );
+        let below_bar = ladder && would_fetch && !meets;
+        let fetch_now = would_fetch && !below_bar;
+        let rows_found: Vec<Row> = match &climb {
+            Some(c) => c.video_rows().to_vec(),
+            None => page.rows.clone(),
+        };
         let mut session = Session {
             shortlist: Vec::new(),
             preselected,
@@ -551,11 +667,12 @@ impl Usenaut {
                     // which after a swap is not the one typed.
                     (None, found) => request.year.or_else(|| {
                         let title = found.as_ref().map_or(&request.title, |f| &f.title);
-                        naming::common_year(&page.rows, title)
+                        naming::common_year(&rows_found, title)
                     }),
                 },
                 tv,
                 page,
+                climb,
                 ranking,
                 offset: 0,
                 auth,
@@ -578,9 +695,22 @@ impl Usenaut {
         for line in looked_up.banners {
             session.note(line);
         }
-        if swapped && asked_for == Authorisation::PreAuthorised {
-            session.note("--yes ignored: the title was changed, confirm the pick".to_owned());
+        if facts_failed {
+            session.note(FILM_FACTS_UNAVAILABLE_BANNER.to_owned());
         }
+        if session
+            .steps()
+            .iter()
+            .any(|s| s.skipped.as_deref() == Some(LLM_OFFLINE))
+        {
+            session.note_llm_failure(RulesOnlyReason::Unreachable, None);
+        }
+        if swapped && asked_for == Authorisation::PreAuthorised {
+            session.note(format!(
+                "{YES_IGNORED}: the title was changed, confirm the pick"
+            ));
+        }
+
         if let Some(r) = resolved.filter(|r| r.degraded) {
             session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
             if let Some(why) = r.reason {
@@ -589,6 +719,13 @@ impl Usenaut {
         }
         if session.state == State::Choosing {
             self.look_up_previous(&mut session);
+        }
+        // Whether or not an earlier download also asks first, a pick below the bar says so.
+        if below_bar {
+            session.note(format!(
+                "{YES_IGNORED}: the best pick is below your {} bar",
+                session.search.report.bar
+            ));
         }
         // An earlier download always asks first, whoever pre-authorised this one.
         if fetch_now && session.previous.is_none() {
@@ -663,13 +800,67 @@ impl Usenaut {
                 &self.config.behaviour,
             );
         }
-        let mut request = request.clone();
-        if let Some(film) = movie {
-            request.title = film.title.clone();
-            request.year = film.year.or(request.year);
-        }
+        let request = canonical_request(request, movie);
         // No video rows are passed: the unpacked-by-Easynews check is not made here.
         rank_archive_rows(rows, &[], &request, &self.prefs, &self.config.behaviour)
+    }
+
+    /// What TMDB knows of the film `found` names, one question; the film's runtime then stands
+    /// for the one the search said. When TMDB cannot say (or says nothing), the facts the search
+    /// gave are all there is, and the flag says the lookup failed.
+    async fn film_facts(&self, found: Option<&mut movie::MovieFound>) -> (Option<FilmFacts>, bool) {
+        let Some(found) = found else {
+            return (None, false);
+        };
+        let (asked, failed) = match self.deps.metadata.film_facts(found.tmdb_id).await {
+            Ok(facts) => (facts, false),
+            Err(_) => (None, true),
+        };
+        let facts = asked.unwrap_or_else(|| FilmFacts {
+            tmdb_id: found.tmdb_id,
+            title: found.title.clone(),
+            year: found.year,
+            runtime_mins: found.runtime_mins,
+            imdb_id: None,
+            original_title: found.title.clone(),
+            original_language: String::new(),
+            alternative_titles: Vec::new(),
+            collection: Vec::new(),
+        });
+        found.runtime_mins = facts.runtime_mins.or(found.runtime_mins);
+        (Some(facts), failed)
+    }
+
+    /// Climb the title ladder for `request`, telling the step sink each step as it is reported.
+    async fn climb(
+        &self,
+        request: &Request,
+        facts: Option<&FilmFacts>,
+        llm: Option<&dyn LlmClient>,
+    ) -> Result<Climb> {
+        let case = Case {
+            request,
+            facts,
+            prefs: &self.prefs,
+            behaviour: &self.config.behaviour,
+            bar: effective_bar(self.bar, request, &self.prefs),
+            max_step: self.max_step,
+        };
+        let bar = case.bar;
+        let mut progress = |report: &StepReport| {
+            if let Some(sink) = &self.step_notes {
+                sink(report.line(bar));
+            }
+        };
+        ladder::climb_with(
+            &*self.deps.search,
+            llm,
+            &case,
+            SEARCH_PAGES,
+            None,
+            &mut progress,
+        )
+        .await
     }
 
     async fn advise_ranking(
@@ -693,12 +884,20 @@ impl Usenaut {
         let found = &mut session.search;
         let before = found.request.overrides.clone();
         found.request.overrides = before.clone().merge(&refinement.overrides);
-        let ranking = self.rank_found(
-            &found.page.rows,
-            &found.request,
-            found.tv.as_ref(),
-            found.movie.as_ref(),
-        );
+        let ranking = match &found.climb {
+            Some(climb) => climb.rerank(
+                &canonical_request(&found.request, found.movie.as_ref()),
+                found.movie.as_ref().and_then(|m| m.runtime_mins),
+                &self.prefs,
+                &self.config.behaviour,
+            ),
+            None => self.rank_found(
+                &found.page.rows,
+                &found.request,
+                found.tv.as_ref(),
+                found.movie.as_ref(),
+            ),
+        };
         if ranking.candidates.is_empty() {
             // A limit that leaves nothing is not applied: the list stays as it was.
             found.request.overrides = before;
@@ -740,11 +939,12 @@ impl Usenaut {
     /// that needs confirming? The same rule `start_get` applies, for an adapter that makes
     /// the pick itself once the user has confirmed.
     pub fn would_fetch_at_once(&self, session: &Session) -> bool {
+        let found = &session.search;
         choice::fetches_at_once(
-            session.search.auth,
+            found.auth,
             self.config.behaviour.on_clear_winner,
-            session.search.ranking.clear_winner,
-        )
+            found.ranking.clear_winner,
+        ) && (found.climb.is_none() || found.top_meets_bar())
     }
 
     /// Look the movie or episode up in history, and note what was found (or why it could not be).
@@ -871,10 +1071,11 @@ impl Usenaut {
         pick: &Scored,
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
-        if let Some(set) = &pick.candidate.archive {
-            return self.fetch_archive(found, set, progress).await;
-        }
         let row = &pick.candidate.row;
+        let source = found.source_of(&row.hash, self.file_type);
+        if let Some(set) = &pick.candidate.archive {
+            return self.fetch_archive(found, set, &source, progress).await;
+        }
         let downloads = &self.config.downloads;
         let mut target = match &found.tv {
             Some(tv) => naming::tv_target(
@@ -894,22 +1095,51 @@ impl Usenaut {
             ),
         };
         target.file = naming::unused_name(&target.dir, &target.file);
-        self.fetch_row(
-            &target,
-            &found.query,
-            &found.page,
-            row,
-            self.timed(progress),
-        )
-        .await
+        self.fetch_from(&target, &source, row, self.timed(progress))
+            .await
     }
 
-    /// Fetch `row`, found by `query` on `page`, into `target`. A refusal re-runs the search
-    /// once for a fresh sig and retries once; a second refusal is `AuthExpired`.
+    /// Fetch `row`, found by `query` on `page` (a search for the kind of file the use case is
+    /// set to), into `target`. See [`Usenaut::fetch_from`].
     async fn fetch_row(
         &self,
         target: &naming::Target,
         query: &str,
+        page: &SearchPage,
+        row: &Row,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
+        self.fetch_by(target, query, self.file_type, page, row, progress)
+            .await
+    }
+
+    /// Fetch `row` from `source`, the search that found it.
+    async fn fetch_from(
+        &self,
+        target: &naming::Target,
+        source: &RowSource,
+        row: &Row,
+        progress: ProgressSink,
+    ) -> Result<FetchedFile> {
+        self.fetch_by(
+            target,
+            &source.query,
+            source.file_type,
+            &source.page,
+            row,
+            progress,
+        )
+        .await
+    }
+
+    /// Fetch `row`, found by `query` for `file_type` on `page`, into `target`. A refusal
+    /// re-runs that search once for a fresh sig and retries once; a second refusal is
+    /// `AuthExpired`.
+    async fn fetch_by(
+        &self,
+        target: &naming::Target,
+        query: &str,
+        file_type: FileType,
         page: &SearchPage,
         row: &Row,
         progress: ProgressSink,
@@ -932,7 +1162,7 @@ impl Usenaut {
             Err(Error::AuthOrStaleSig) => {}
             done => return done,
         }
-        let query = SearchQuery::new(query.to_owned(), self.file_type);
+        let query = SearchQuery::new(query.to_owned(), file_type);
         let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);
@@ -977,6 +1207,16 @@ impl Usenaut {
             });
         })
     }
+}
+
+/// `request` with TMDB's title and year when it named the film: what rows are matched against.
+fn canonical_request(request: &Request, movie: Option<&movie::MovieFound>) -> Request {
+    let mut request = request.clone();
+    if let Some(film) = movie {
+        request.title = film.title.clone();
+        request.year = film.year.or(request.year);
+    }
+    request
 }
 
 /// A row of the shortlist as history keeps it.

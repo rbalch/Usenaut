@@ -21,6 +21,11 @@ with `type = "archive"`, pages 1 to 3, from `docs/specs/hard-to-find/fixtures/ar
 The 750 rows are 718 RAR volumes in 86 sets and 32 `.zip` or `.cbr` rows. Ranked `search --type archive` sends the first text (the year is dropped),
 `--raw` the second.
 
+`usenaut get` and `usenaut search` for a movie climb the whole title ladder against these routes: step 1 the title,
+2a the variants, 2b the LLM's phrases (not with `--no-llm`), then step 3, one archive search for the step-1 text and for each
+variant that found a row. Only `transformers 2` and `transformers 2 2009` have archive captures; any other archive query
+answers the empty fixture, a valid "found nothing". `--no-dig` stops after step 1.
+
 `routes.toml` also maps the video query `transformers 2 2009` to the captured rows of the film's other title
 (`docs/specs/hard-to-find/fixtures/movie-transformers-2.json`), the one variant of the title
 ladder that finds anything: `usenaut search` climbs to it from `transformers revenge of the

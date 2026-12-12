@@ -43,7 +43,7 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
     }
     // The year is not the filter's: a row labelled with another year ranks lower instead.
     let title_ok = match &c.archive {
-        Some(set) => set_title_matches(set, &request.title),
+        Some(set) => set_title_matches(set, &request.title, &[]),
         None => title_matches(&c.row.name, &request.title, None),
     };
     if !title_ok {
@@ -64,22 +64,23 @@ fn run_together(text: &str) -> String {
         .collect()
 }
 
-/// The looser title check for a set: the run-together title appears anywhere in the set's
-/// name, or in the first volume's quoted file name (`transformers 2` is found in
-/// `bdr-transformers2`).
-fn set_title_matches(set: &ArchiveSet, title: &str) -> bool {
-    let want = run_together(title);
-    if want.is_empty() {
-        return false;
-    }
+/// The looser title check for a set: the run-together title, or any of the set's own
+/// `aliases` (the words of the queries that found it), appears anywhere in the set's name, or
+/// in the first volume's quoted file name (`transformers 2` is found in `bdr-transformers2`).
+pub(super) fn set_title_matches(set: &ArchiveSet, title: &str, aliases: &[String]) -> bool {
     let quoted = set
         .volumes
         .first()
         .and_then(|v| super::archive::quoted_file(&v.subject));
-    [Some(set.name.as_str()), quoted]
+    let texts: Vec<String> = [Some(set.name.as_str()), quoted]
         .into_iter()
         .flatten()
-        .any(|text| run_together(text).contains(&want))
+        .map(run_together)
+        .collect();
+    std::iter::once(title)
+        .chain(aliases.iter().map(String::as_str))
+        .map(run_together)
+        .any(|want| !want.is_empty() && texts.iter().any(|text| text.contains(&want)))
 }
 
 /// `reasons`, plus `too short for the episode` for a row under half of `episode_runtime_mins`.
