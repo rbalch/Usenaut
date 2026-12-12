@@ -55,6 +55,14 @@ max_gb_per_hour = 8.0
 min_gb_per_hour = 1.0
 max_gb_per_hour = 6.0
 
+# The quality bar: the lowest resolution that counts as good enough. A shortlist says, per
+# row, the highest bar the row meets, and ends by saying whether anything meets the bar for
+# this request. "in 4k" in a request, or `--bar`, raises it for that request only. Each is
+# "2160p", "1080p" or "720p".
+[bar]
+movies = "1080p"
+tv = "1080p"
+
 # HDR policy (Plex on every client). Positive is a bonus, negative a penalty.
 [hdr]
 hdr10 = 10

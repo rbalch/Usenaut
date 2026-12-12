@@ -36,8 +36,10 @@ use crate::metadata::{
     METADATA_UNAVAILABLE_BANNER, MetadataProvider, Providers, SystemCalendar, normalise_title,
 };
 use crate::paths::expand_tilde;
-use crate::prefs::VideoPrefs;
-use crate::rank::{Ranking, Scored, apply_advice, near_ties};
+use crate::prefs::{Bar, VideoPrefs};
+use crate::rank::{
+    BarReport, Grade, Ranking, Scored, apply_advice, bar_report, effective_bar, grade, near_ties,
+};
 use crate::request::{
     ParsedRequest, Request, RequestKind, parse_request_llm, refine_overrides, search_text,
 };
@@ -216,6 +218,10 @@ struct Found {
     auth: Authorisation,
     /// The film TMDB resolved a movie request to; its runtime is checked on every ranking.
     movie: Option<movie::MovieFound>,
+    /// The grade of every ranked candidate, parallel to `ranking.candidates`.
+    grades: Vec<Grade>,
+    /// What the whole ranking says about the quality bar.
+    report: BarReport,
 }
 
 impl Found {
@@ -233,6 +239,23 @@ impl Session {
     /// without a pick, whatever `--yes` and the user's preference say.
     pub fn title_swapped(&self) -> bool {
         self.title_swapped
+    }
+
+    /// The grades of the page on show, parallel to `shortlist`.
+    pub fn grades(&self) -> Vec<Grade> {
+        let found = &self.search;
+        found
+            .grades
+            .iter()
+            .skip(found.offset)
+            .take(self.shortlist.len())
+            .copied()
+            .collect()
+    }
+
+    /// What the whole ranking says about the bar.
+    pub fn bar_report(&self) -> &BarReport {
+        &self.search.report
     }
 
     /// The request as parsed, with every `Refine` merged in.
@@ -291,6 +314,8 @@ pub struct Usenaut {
     prefs: VideoPrefs,
     deps: Deps,
     history: Option<History>,
+    /// `--bar`: wins over the request's own words and the prefs.
+    bar: Option<Bar>,
 }
 
 /// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
@@ -321,6 +346,7 @@ impl Usenaut {
             prefs,
             deps,
             history: None,
+            bar: None,
         }
     }
 
@@ -331,6 +357,34 @@ impl Usenaut {
             history: Some(history),
             ..self
         }
+    }
+
+    /// Report against `bar` instead of the request's own or the prefs' default.
+    pub fn with_bar(self, bar: Option<Bar>) -> Usenaut {
+        Usenaut { bar, ..self }
+    }
+
+    /// The grade of every ranked candidate, and the report against the effective bar. A movie
+    /// is measured against TMDB's runtime and an episode against its own, for a row that
+    /// carries none.
+    fn assess(
+        &self,
+        ranking: &Ranking,
+        request: &Request,
+        tv: Option<&tv::TvEpisode>,
+        movie: Option<&movie::MovieFound>,
+    ) -> (Vec<Grade>, BarReport) {
+        let runtime = match tv {
+            Some(episode) => episode.runtime_mins,
+            None => movie.and_then(|m| m.runtime_mins),
+        };
+        let grades = ranking
+            .candidates
+            .iter()
+            .map(|s| grade(&s.candidate, &self.prefs, runtime))
+            .collect();
+        let bar = effective_bar(self.bar, request, &self.prefs);
+        (grades, bar_report(ranking, bar, &self.prefs, runtime))
     }
 
     /// Search for `text` and rank what comes back. A movie or one TV episode gives a
@@ -426,6 +480,8 @@ impl Usenaut {
             &self.config.behaviour,
         );
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        let (grades, report) =
+            self.assess(&ranking, &request, tv.as_ref(), looked_up.found.as_ref());
 
         let state = if page.rows.is_empty() {
             State::Failed("no results".to_owned())
@@ -481,6 +537,8 @@ impl Usenaut {
                 offset: 0,
                 auth,
                 movie: looked_up.found,
+                grades,
+                report,
             },
         };
         session.show(0, self.page_size());
@@ -600,6 +658,15 @@ impl Usenaut {
             return;
         }
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
+        let found = &session.search;
+        let (grades, report) = self.assess(
+            &ranking,
+            &found.request,
+            found.tv.as_ref(),
+            found.movie.as_ref(),
+        );
+        session.search.grades = grades;
+        session.search.report = report;
         session.advice = advice;
         session.note_advice();
         session.preselected = ranking.clear_winner.then_some(0);

@@ -21,7 +21,7 @@ use usenaut_core::get::{
 };
 use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::paths::{self, EnvLookup};
-use usenaut_core::prefs::VideoPrefs;
+use usenaut_core::prefs::{Bar, VideoPrefs};
 use usenaut_core::secrets::Secrets;
 
 use super::llm::{self, Ask};
@@ -55,6 +55,10 @@ pub struct Args {
     /// Do not ask the LLM: parse the request and rank by the rules alone.
     #[arg(long)]
     no_llm: bool,
+    /// The quality bar to report against: 2160p, 1080p or 720p. Beats "in 4k" in the request;
+    /// a season is planned as before.
+    #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
+    bar: Option<Bar>,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -212,7 +216,7 @@ fn execute(
         llm,
     )
     .map_err(Stop::failed)?;
-    let app = Usenaut::new(config, secrets, prefs, deps);
+    let app = Usenaut::new(config, secrets, prefs, deps).with_bar(args.bar);
     let ctx = Ctx {
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
@@ -676,8 +680,10 @@ fn write_banners(session: &Session, out: &mut dyn Write) {
     }
 }
 
-/// The page on show as `search` prints its rows, with `▶` on the preselected one.
+/// The page on show as `search` prints its rows, each ending in its grade, with `▶` on the
+/// preselected one, then what the whole ranking says about the quality bar.
 fn write_shortlist(session: &Session, out: &mut dyn Write) {
+    let grades = session.grades();
     for (i, scored) in session.shortlist.iter().enumerate() {
         let mark = if session.preselected == Some(i) {
             '▶'
@@ -685,15 +691,19 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
             ' '
         };
         let lead = format!("{:>3} {mark} {:>4}", i + 1, scored.score);
+        let grade = grades.get(i).map_or(String::new(), |g| format!("  [{g}]"));
         let _ = writeln!(
             out,
-            "{}",
+            "{}{grade}",
             format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
         );
         // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = session.reason(i) {
             let _ = writeln!(out, "      LLM: {}", printable(reason));
         }
+    }
+    for line in session.bar_report().lines() {
+        let _ = writeln!(out, "{}", printable(&line));
     }
 }
 

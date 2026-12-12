@@ -1,5 +1,6 @@
 //! Candidates, the hard filter, and additive scoring: the "why was this picked" engine.
 
+mod bar;
 mod candidate;
 mod filter;
 mod score;
@@ -10,6 +11,7 @@ use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
+pub use bar::{BarReport, Grade, bar_report, effective_bar, grade};
 pub use candidate::{Candidate, candidates};
 use filter::year_part;
 pub use filter::{reasons, reasons_for_movie, reasons_with_runtime};

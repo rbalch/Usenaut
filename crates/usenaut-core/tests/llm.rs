@@ -1300,11 +1300,13 @@ fn merging_overrides_unites_exclusions_and_replaces_limits() {
         exclude_resolutions: vec![2160],
         max_resolution: Some(1080),
         max_size_gb: Some(10.0),
+        bar: None,
     };
     let b = Overrides {
         exclude_resolutions: vec![2160, 720],
         max_resolution: None,
         max_size_gb: Some(5.0),
+        bar: None,
     };
     let m = a.merge(&b);
     assert_eq!(m.exclude_resolutions, [2160, 720]);

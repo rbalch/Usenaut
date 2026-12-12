@@ -10,8 +10,8 @@ use usenaut_core::easynews::{FileType, HttpsSearch, Row, SearchQuery, search_all
 use usenaut_core::get::advised;
 use usenaut_core::llm::{self, Advice, LlmClient, Tripping};
 use usenaut_core::paths::{self, EnvLookup};
-use usenaut_core::prefs::VideoPrefs;
-use usenaut_core::rank::{Ranking, Scored, rank};
+use usenaut_core::prefs::{Bar, VideoPrefs};
+use usenaut_core::rank::{BarReport, Ranking, Scored, bar_report, effective_bar, grade, rank};
 use usenaut_core::release::{ParsedName, parse};
 use usenaut_core::request::{parse_request_llm, search_text};
 use usenaut_core::secrets::Secrets;
@@ -47,9 +47,20 @@ pub struct Args {
     /// Do not ask the LLM: parse the request and rank by the rules alone.
     #[arg(long)]
     no_llm: bool,
+    /// The quality bar to report against: 2160p, 1080p or 720p. Beats "in 4k" in the request.
+    #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
+    bar: Option<Bar>,
 }
 
 pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.bar.is_some() && (args.raw || matches!(args.kind, Kind::Audio)) {
+        // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
+        let _ = writeln!(
+            err,
+            "usenaut: --bar cannot be used with --raw or --type audio: those print rows as found"
+        );
+        return 2;
+    }
     match execute(args, env, out, err) {
         Ok(()) => 0,
         Err(message) => {
@@ -142,9 +153,16 @@ fn execute(
     let (ranking, advice) =
         runtime.block_on(ask.during(err, advised(llm.as_deref(), ranking, &config.behaviour)));
     write_banners(&llm::banners(&parsed, advice.as_ref()), out).map_err(io_err)?;
+    // `search` looks no film up: a row with no runtime of its own stays unchecked.
+    let bar = effective_bar(args.bar, &parsed.request, &prefs);
+    let report = bar_report(&ranking, bar, &prefs, None);
     print_ranking(
         args,
         &ranking,
+        &Graded {
+            prefs: &prefs,
+            report: &report,
+        },
         advice.as_ref(),
         (page.page, page.num_pages),
         out,
@@ -160,11 +178,18 @@ fn write_banners(lines: &[String], out: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The ranked rows best first (`★` on a clear winner), then, as asked, each row's breakdown
-/// and the dropped rows with their reasons.
+/// What grades a row and what the bar report says.
+struct Graded<'a> {
+    prefs: &'a VideoPrefs,
+    report: &'a BarReport,
+}
+
+/// The ranked rows best first (`★` on a clear winner), each ending in its grade, then the bar
+/// report and, as asked, each row's breakdown and the dropped rows with their reasons.
 fn print_ranking(
     args: &Args,
     ranking: &Ranking,
+    graded: &Graded<'_>,
     advice: Option<&Advice>,
     (page, pages): (u32, u32),
     out: &mut dyn Write,
@@ -181,8 +206,9 @@ fn print_ranking(
         let lead = format!("{:>3} {star} {:>4}", i + 1, scored.score);
         writeln!(
             out,
-            "{}",
-            format_row(&lead, &scored.candidate.row, scored.candidate.resolution,)
+            "{}  [{}]",
+            format_row(&lead, &scored.candidate.row, scored.candidate.resolution,),
+            grade(&scored.candidate, graded.prefs, None)
         )?;
         // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = advice.and_then(|a| a.reason_for(i)) {
@@ -191,6 +217,9 @@ fn print_ranking(
         if args.why {
             write_breakdown(scored, out)?;
         }
+    }
+    for line in graded.report.lines() {
+        writeln!(out, "{}", printable(&line))?;
     }
     if args.dropped {
         writeln!(out, "dropped:")?;
