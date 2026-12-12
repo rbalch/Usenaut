@@ -2308,3 +2308,243 @@ fn a_release_name_in_the_report_is_printed_neutralised() -> TestResult {
     );
     Ok(())
 }
+
+// HTF-04: `get --type archive`, against wiremock serving the committed RAR5 fixture volumes.
+
+const TRYIT_VOLUMES: [&str; 3] = [
+    "tryit.rar.movie.part1.rar",
+    "tryit.rar.movie.part2.rar",
+    "tryit.rar.movie.part3.rar",
+];
+
+fn rar_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../usenaut-core/tests/fixtures/rar")
+        .join(name)
+}
+
+/// What `get --type archive` printed and left behind.
+struct ArchiveRun {
+    code: i32,
+    out: String,
+    err: String,
+    movies: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn archive_page(uri: &str) -> Result<String, Box<dyn Error>> {
+    let mut rows = Vec::new();
+    for file in TRYIT_VOLUMES {
+        let size = std::fs::metadata(rar_fixture(file))?.len();
+        let (name, ext) = file.rsplit_once('.').ok_or("no extension")?;
+        rows.push(serde_json::json!({
+            "hash": format!("hash{}", rows.len()), "fn": name, "extension": format!(".{ext}"),
+            "rawSize": size, "runtime": 0, "xres": 0, "yres": 0, "vcodec": "NONE",
+            "alangs": null, "passwd": false, "virus": false, "poster": "poster@example.com",
+            "subject": format!("\"{file}\" yEnc (1/1)"), "ts": 1_700_000_000,
+            "type": "ARCHIVE", "sig": "sig",
+        }));
+    }
+    Ok(serde_json::json!({
+        "sid": "sid", "results": 3, "numPages": 1, "page": 1, "perPage": 250, "returned": 3,
+        "downURL": format!("{uri}/dl"), "dlFarm": "auto", "dlPort": 443, "data": rows,
+    })
+    .to_string())
+}
+
+fn run_archive(args: &[&str], input: &str, tty: bool) -> Result<ArchiveRun, Box<dyn Error>> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server = rt.block_on(MockServer::start());
+    let uri = server.uri();
+    let page = archive_page(&uri)?;
+    let farm_base = uri.clone();
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/2.0/search/solr-search/advanced"))
+            .and(query_param("fty[]", "ARCHIVE"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/dl/"))
+            .respond_with(move |r: &Request| {
+                let rest = r.url.path().trim_start_matches("/dl");
+                ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{farm_base}/farm{rest}?sig={SIG}").as_str(),
+                )
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/farm/"))
+            .respond_with(|r: &Request| {
+                let name = r
+                    .url
+                    .path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .unwrap_or_default()
+                    .to_owned();
+                match std::fs::read(rar_fixture(&name)) {
+                    Ok(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes),
+                    Err(_) => ResponseTemplate::new(404),
+                }
+            })
+            .mount(&server)
+            .await;
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let cfg = tempfile::tempdir()?;
+    let movies = cfg.path().join("movies");
+    std::fs::create_dir_all(cfg.path().join("usenaut"))?;
+    std::fs::write(
+        cfg.path().join("usenaut/config.toml"),
+        format!(
+            "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
+             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n",
+            closed.local_addr()?.port(),
+            cfg.path().display(),
+            movies.display()
+        ),
+    )?;
+    let xdg = cfg.path().to_string_lossy().into_owned();
+    let data_home = cfg.path().join("data").to_string_lossy().into_owned();
+    let env = move |k: &str| match k {
+        "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "XDG_DATA_HOME" => Some(data_home.clone()),
+        "HOME" => Some("/nonexistent-home".to_owned()),
+        "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+        "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+        _ => None,
+    };
+    let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    args.push("--no-llm".to_owned());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input = Cursor::new(input.as_bytes().to_vec());
+    let code =
+        usenaut_cli::run_with_terminals(&args, &env, &mut input, tty, false, &mut out, &mut err);
+    drop(server);
+    drop(rt);
+    Ok(ArchiveRun {
+        code,
+        out: String::from_utf8(out)?,
+        err: String::from_utf8(err)?,
+        movies,
+        _tmp: cfg,
+    })
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, base: &std::path::Path, into: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, base, into);
+            } else if let Ok(rel) = p.strip_prefix(base) {
+                into.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, dir, &mut v);
+    v.sort();
+    v
+}
+
+#[test]
+fn get_type_archive_picks_a_set_downloads_its_volumes_and_unpacks_the_movie() -> TestResult {
+    let o = run_archive(
+        &["get", "--type", "archive", "--pick", "1", "tryit rar movie"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("tryit.rar.movie"),
+        "the set is listed: {}",
+        o.out
+    );
+    assert!(o.out.contains("volume 1 of 3"), "{}", o.out);
+    assert!(o.out.contains("unpacking"), "{}", o.out);
+    assert_eq!(
+        files_under(&o.movies),
+        vec!["Tryit Rar Movie/Tryit Rar Movie.mkv".to_owned()],
+        "no volumes left"
+    );
+    let saved = std::fs::read(o.movies.join("Tryit Rar Movie/Tryit Rar Movie.mkv"))?;
+    assert_eq!(saved, body(262_144));
+    assert!(
+        o.out.contains("Tryit Rar Movie.mkv (262144 bytes)"),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_for_a_tv_request_is_refused_with_a_message() -> TestResult {
+    let o = run_archive(
+        &[
+            "get",
+            "--type",
+            "archive",
+            "--pick",
+            "1",
+            "babylon 5 s03e01",
+        ],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("movies only"), "{}", o.err);
+    assert!(files_under(&o.movies).is_empty());
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_without_a_terminal_and_without_pick_refuses_as_video_does() -> TestResult {
+    let o = run_archive(&["get", "--type", "archive", "tryit rar movie"], "", false)?;
+    assert_eq!(o.code, 2);
+    assert!(
+        o.err
+            .contains("refusing to choose without a terminal: pass --pick N"),
+        "{}",
+        o.err
+    );
+    assert!(
+        o.out.contains("tryit.rar.movie"),
+        "the shortlist is shown: {}",
+        o.out
+    );
+    assert!(files_under(&o.movies).is_empty());
+    Ok(())
+}
+
+#[test]
+fn get_type_takes_video_or_archive_and_anything_else_is_a_usage_error() -> TestResult {
+    let o = run_archive(&["get", "--type", "audio", "tryit rar movie"], "", false)?;
+    assert_eq!(o.code, 2);
+    assert!(
+        o.err.contains("archive") && o.err.contains("video"),
+        "{}",
+        o.err
+    );
+    Ok(())
+}
+
+#[test]
+fn get_type_archive_shows_a_set_as_search_does_not_as_its_first_volume() -> TestResult {
+    let o = run_archive(&["get", "--type", "archive", "tryit rar movie"], "", false)?;
+    let line = o
+        .out
+        .lines()
+        .find(|l| l.contains("tryit.rar.movie"))
+        .ok_or_else(|| format!("no set line in {:?}", o.out))?;
+    assert!(line.contains("3 vols"), "{line}");
+    assert!(!line.contains("part1"), "{line}");
+    assert!(!line.contains("NONE"), "{line}");
+    Ok(())
+}

@@ -72,6 +72,26 @@ type = "archive"
 page = 3
 file = "docs/specs/hard-to-find/fixtures/archive-transformers-2-2009-p3.json"
 
+# A RAR5 set of three committed volumes, for `get --type archive "tryit rar movie"`. The farm serves
+# each volume's own bytes (a `[[serve]]` table: row `hash` to a committed `file`) instead of the
+# fixed pattern, so the set really unpacks to a 256 KiB file.
+[[route]]
+query = "tryit rar movie"
+type = "archive"
+file = "docs/specs/easynews-api/fixtures/archive-tryit-set.json"
+
+[[serve]]
+hash = "tryitrarmovie0010000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part1.rar"
+
+[[serve]]
+hash = "tryitrarmovie0020000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part2.rar"
+
+[[serve]]
+hash = "tryitrarmovie0030000000000000000000000000000000000"
+file = "crates/usenaut-core/tests/fixtures/rar/tryit.rar.movie.part3.rar"
+
 # The LLM stand-in (`POST /v1/chat/completions`): each table is the object returned as
 # `message.content`, chosen by the schema name the request asks for. The canned request is the
 # Movie `dune part two` without 2160p. The canned advice is written for the one deterministic

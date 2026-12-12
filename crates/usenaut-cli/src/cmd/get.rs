@@ -10,10 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::Args as ClapArgs;
-use tokio::sync::mpsc::unbounded_channel;
+use clap::{Args as ClapArgs, ValueEnum};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use usenaut_core::config::{Config, OnClearWinner, parse_rate};
 use usenaut_core::download::{CancelHandle, ProgressEvent, ProgressSink};
+use usenaut_core::easynews::FileType;
 use usenaut_core::error::Error;
 use usenaut_core::get::{
     Action, Authorisation, Deps, DownloadOverrides, SeasonReport, SeasonSession, Session, Started,
@@ -25,7 +27,7 @@ use usenaut_core::prefs::{Bar, VideoPrefs};
 use usenaut_core::secrets::Secrets;
 
 use super::llm::{self, Ask};
-use super::search::{format_row, printable};
+use super::search::{candidate_row, printable};
 
 const REFUSAL: &str = "refusing to choose without a terminal: pass --pick N";
 const REFUSAL_REDOWNLOAD: &str =
@@ -34,6 +36,15 @@ const REFUSAL_REDOWNLOAD: &str =
 const ALREADY_DOWNLOADED: i32 = 3;
 /// The progress line is redrawn at most this often (the last event always draws).
 const REDRAW: Duration = Duration::from_millis(100);
+
+/// What `get` searches for.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Kind {
+    /// Video files, as they are.
+    Video,
+    /// RAR sets: downloaded, unpacked, and the volumes removed. Movies only.
+    Archive,
+}
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -59,6 +70,10 @@ pub struct Args {
     /// a season is planned as before.
     #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
     bar: Option<Bar>,
+    /// What to search for: `video` files (the default) or RAR sets (`archive`), which are
+    /// downloaded and unpacked; movies only.
+    #[arg(long = "type", value_enum, default_value_t = Kind::Video)]
+    kind: Kind,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -73,6 +88,8 @@ struct Ctx {
     input_is_tty: bool,
     /// Ctrl-C asks a season not to start more episodes.
     cancel: CancelHandle,
+    /// The stages of a RAR set (`volume 2 of 5`, `unpacking`), as the core reports them.
+    notes: Mutex<UnboundedReceiver<String>>,
 }
 
 impl Ctx {
@@ -112,7 +129,8 @@ impl Stop {
     fn failed(message: impl std::fmt::Display) -> Self {
         Stop {
             code: 1,
-            line: format!("usenaut: {message}"),
+            // Names inside a message come from outside (a set's, a show's): printable.
+            line: format!("usenaut: {}", printable(&message.to_string())),
         }
     }
 
@@ -216,7 +234,18 @@ fn execute(
         llm,
     )
     .map_err(Stop::failed)?;
-    let app = Usenaut::new(config, secrets, prefs, deps).with_bar(args.bar);
+    let (notes_tx, notes_rx) = unbounded_channel::<String>();
+    let file_type = match args.kind {
+        Kind::Video => FileType::Video,
+        Kind::Archive => FileType::Archive,
+    };
+    let app = Usenaut::new(config, secrets, prefs, deps)
+        .with_bar(args.bar)
+        .with_file_type(file_type)
+        .with_notes(Arc::new(move |line| {
+            // Ignored on purpose: the receiver only goes away when the command is over.
+            let _ = notes_tx.send(line);
+        }));
     let ctx = Ctx {
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
@@ -225,6 +254,7 @@ fn execute(
         history_noted: Cell::new(false),
         input_is_tty: terminals.input,
         cancel,
+        notes: Mutex::new(notes_rx),
     };
     // History is a convenience: without it `get` carries on, saying so once.
     let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
@@ -262,7 +292,9 @@ async fn drive(
         .ask
         .during(
             err,
-            with_progress(out, ctx.live, |sink| app.start_get(&text, auth, sink)),
+            with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
+                app.start_get(&text, auth, sink)
+            }),
         )
         .await;
     let mut session = match started.map_err(Stop::from_error)? {
@@ -647,7 +679,7 @@ async fn pick(
     ctx: &Ctx,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
-    with_progress(out, ctx.live, |sink| {
+    with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
         app.act(session, Action::PickVia(index, by), sink)
     })
     .await
@@ -692,11 +724,7 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
         };
         let lead = format!("{:>3} {mark} {:>4}", i + 1, scored.score);
         let grade = grades.get(i).map_or(String::new(), |g| format!("  [{g}]"));
-        let _ = writeln!(
-            out,
-            "{}{grade}",
-            format_row(&lead, &scored.candidate.row, scored.candidate.resolution)
-        );
+        let _ = writeln!(out, "{}{grade}", candidate_row(&lead, &scored.candidate));
         // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = session.reason(i) {
             let _ = writeln!(out, "      LLM: {}", printable(reason));
@@ -717,6 +745,28 @@ async fn with_progress<T, F>(
 where
     F: std::future::Future<Output = T>,
 {
+    with_progress_notes(out, live, None, work).await
+}
+
+/// The next stage line the core reported, or never when there is nowhere they come from.
+async fn next_note(notes: Option<&Mutex<UnboundedReceiver<String>>>) -> Option<String> {
+    match notes {
+        Some(cell) => cell.lock().await.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// As [`with_progress`], and every line `notes` yields while `work` runs is printed on a line
+/// of its own, ahead of the progress that follows it.
+async fn with_progress_notes<T, F>(
+    out: &mut dyn Write,
+    live: bool,
+    notes: Option<&Mutex<UnboundedReceiver<String>>>,
+    work: impl FnOnce(ProgressSink) -> F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
     let (tx, mut rx) = unbounded_channel::<ProgressEvent>();
     // The only sender lives in the sink, which `work` owns: when it finishes the channel
     // closes and the drawing loop ends.
@@ -725,10 +775,24 @@ where
         let _ = tx.send(event);
     });
     let drawing = async {
-        let mut drawn = false;
+        // A progress line is on screen, not yet ended with a newline.
+        let mut open = false;
         let mut last_drawn: Option<Instant> = None;
         let mut latest: Option<ProgressEvent> = None;
-        while let Some(event) = rx.recv().await {
+        loop {
+            let event = tokio::select! {
+                biased;
+                Some(note) = next_note(notes) => {
+                    let clear = if open { "\r\x1b[K" } else { "" };
+                    let _ = writeln!(out, "{clear}{}", printable(&note));
+                    open = false;
+                    continue;
+                }
+                event = rx.recv() => event,
+            };
+            let Some(event) = event else {
+                break;
+            };
             if latest.is_none() && resumed(&event) {
                 // Its own line, before any progress is drawn.
                 let _ = writeln!(
@@ -741,11 +805,18 @@ where
             if live && redraw_due(last_drawn.map(|t| t.elapsed()), &event) {
                 let _ = write!(out, "\r{}\x1b[K", progress_line(&event));
                 let _ = out.flush();
-                drawn = true;
+                open = true;
                 last_drawn = Some(Instant::now());
             }
         }
-        if drawn {
+        if let Some(cell) = notes {
+            while let Ok(note) = cell.lock().await.try_recv() {
+                let clear = if open { "\r\x1b[K" } else { "" };
+                let _ = writeln!(out, "{clear}{}", printable(&note));
+                open = false;
+            }
+        }
+        if open {
             let _ = writeln!(out);
         } else if let (false, Some(event)) = (live, latest) {
             let _ = writeln!(out, "{}", progress_line(&event));
@@ -835,6 +906,20 @@ mod tests {
             assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
             assert!(stop.line.contains("Evil?[31m?Show?next"), "{:?}", stop.line);
         }
+    }
+
+    #[test]
+    fn an_escape_in_a_set_name_is_not_printed_in_an_unpack_refusal() {
+        let hostile = "cannot unpack \u{1b}[31mFilm\u{202E}: compressed";
+        let stop = Stop::from_error(Error::Unsupported {
+            what: hostile.to_owned(),
+        });
+        assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
+        assert!(!stop.line.contains('\u{202E}'), "{:?}", stop.line);
+        assert!(stop.line.contains("cannot unpack ?[31mFilm?: compressed"));
+        // Any other failure is printed the same way.
+        let stop = Stop::failed("a \u{1b}[0m b");
+        assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
     }
 
     #[test]
