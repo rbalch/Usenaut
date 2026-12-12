@@ -242,7 +242,7 @@ so this is a fresh one. Its brief:
   Then fix to green. A thread that cannot be tested (a doc comment) says so instead.
 - `make check` exit 0 with its cargo `test result:` lines quoted, and the PR's Try it (from its body) still producing what it says.
 - Scope is the threads. Anything else it notices is reported, not fixed.
-- The same secret hygiene and structured return as `orchestrate` section 1.
+- The same secret hygiene, every human hold in force, and structured return as `orchestrate` section 1.
 
 **Reviewers:** as `orchestrate` sections 2 and 3, with the originating review stage
 and prior accepted limitations in both briefs. In `pr-feedback`, the shared risk
