@@ -11,6 +11,10 @@ Setup, from the repo root in the devShell:
     export XDG_CONFIG_HOME=$PWD/tryit/config XDG_DATA_HOME=/tmp/usenaut-tryit/data USENAUT_EASYNEWS_USER=tryit USENAUT_EASYNEWS_PASS=tryit
     # ... run the task's steps, then: kill $!
 
+The server also answers `transformers revenge of the fallen` with the captured rows of a film that is
+hard to find (`docs/specs/hard-to-find/fixtures/movie-transformers-rotf.json`): two 480p XviD rows
+survive the filter, and the quality bar's report says nothing meets it.
+
 The server also serves downloads: `/dl/...` (Basic auth) redirects to `/farm/...` on the same
 server, which serves a fixed byte pattern as long as the row's `rawSize` and answers 401 if a
 request carries an `Authorization` header. A real movie is far too big to serve, so add

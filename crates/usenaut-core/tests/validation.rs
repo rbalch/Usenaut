@@ -282,3 +282,20 @@ fn the_release_bonus_keys_have_shipped_defaults_can_be_set_and_reject_unknown_ke
     assert!(err.to_string().contains("proper_bonuss"), "{err}");
     Ok(())
 }
+
+#[test]
+fn a_bad_bar_in_the_prefs_names_the_key() -> TestResult {
+    for (text, key) in [
+        ("[bar]\nmovies = \"4k\"\n", "bar.movies"),
+        ("[bar]\ntv = \"480p\"\n", "bar.tv"),
+    ] {
+        let err = VideoPrefs::from_toml_str(text)
+            .err()
+            .ok_or("a bad bar should be rejected")?;
+        assert!(err.to_string().contains(key), "{key}: {err}");
+    }
+    let ok = VideoPrefs::from_toml_str("[bar]\nmovies = \"2160p\"\ntv = \"720p\"\n")?;
+    assert_eq!(ok.bar.movies.to_string(), "2160p");
+    assert_eq!(ok.bar.tv.to_string(), "720p");
+    Ok(())
+}

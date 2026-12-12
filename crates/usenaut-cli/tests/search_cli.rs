@@ -19,6 +19,14 @@ fn fixture(name: &str) -> Result<String, Box<dyn Error>> {
     Ok(std::fs::read_to_string(p)?)
 }
 
+/// A fixture captured while planning `hard-to-find`.
+fn hard_fixture(name: &str) -> Result<String, Box<dyn Error>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/specs/hard-to-find/fixtures")
+        .join(name);
+    Ok(std::fs::read_to_string(p)?)
+}
+
 struct Outcome {
     code: i32,
     out: String,
@@ -701,5 +709,166 @@ fn raw_searches_the_text_as_typed_and_never_asks_an_llm() -> TestResult {
     assert_eq!(got.queries, ["dune part two but not 4k"]);
     assert_eq!(got.llm_requests, 0);
     assert!(got.out.err.is_empty(), "{}", got.out.err);
+    Ok(())
+}
+
+// ---- HTF-01: the quality bar ----
+
+fn transformers(args: &[&str]) -> Result<Outcome, Box<dyn Error>> {
+    run_search(200, hard_fixture("movie-transformers-rotf.json")?, args)
+}
+
+#[test]
+fn each_ranked_row_ends_with_its_grade_in_brackets() -> TestResult {
+    let o = transformers(&["search", "transformers revenge of the fallen"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let rows = ranked_rows(&o.out);
+    assert_eq!(rows.len(), 2, "{}", o.out);
+    for row in &rows {
+        assert!(row.ends_with("  [below 720p]"), "{row}");
+        assert!(row.contains("8ballrips"), "{row}");
+    }
+    let dune = dune(&["search", "dune part two"])?;
+    let rows = ranked_rows(&dune.out);
+    assert_eq!(rows.len(), 3, "{}", dune.out);
+    assert!(
+        rows[0].contains(KEBAB) && rows[0].ends_with("  [2160p]"),
+        "{}",
+        rows[0]
+    );
+    assert!(rows[1].ends_with("  [1080p]"), "{}", rows[1]);
+    assert!(rows[2].ends_with("  [720p]"), "{}", rows[2]);
+    Ok(())
+}
+
+#[test]
+fn the_report_follows_the_rows_and_comes_before_dropped() -> TestResult {
+    let o = transformers(&["search", "transformers revenge of the fallen", "--dropped"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
+    let last_row = lines
+        .iter()
+        .rposition(|l| l.ends_with("[below 720p]"))
+        .ok_or("no graded row")?;
+    assert_eq!(
+        lines[last_row + 1],
+        "nothing meets your 1080p bar",
+        "{}",
+        o.out
+    );
+    assert_eq!(lines[last_row + 2], "good 4K: none", "{}", o.out);
+    assert_eq!(at("dropped:"), Some(last_row + 3), "{}", o.out);
+    assert!(
+        lines.last().is_some_and(|l| l.contains(" ranked, ")),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn the_default_report_says_nothing_meets_the_1080p_bar_and_there_is_no_good_4k() -> TestResult {
+    let o = transformers(&["search", "transformers revenge of the fallen"])?;
+    assert!(o.out.contains("nothing meets your 1080p bar"), "{}", o.out);
+    assert!(o.out.contains("good 4K: none"), "{}", o.out);
+    let o = transformers(&[
+        "search",
+        "transformers revenge of the fallen",
+        "--bar",
+        "720p",
+    ])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(o.out.contains("nothing meets your 720p bar"), "{}", o.out);
+    assert!(!o.out.contains("1080p bar"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn dune_reports_two_of_three_at_1080p_and_names_its_best_4k() -> TestResult {
+    let o = dune(&["search", "dune part two"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(o.out.contains("meets your 1080p bar: 2 of 3"), "{}", o.out);
+    assert!(
+        o.out
+            .lines()
+            .any(|l| l == format!("good 4K: 1 (best: {})", KEBAB.trim_end_matches(".mkv"))),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn in_4k_raises_the_bar_and_the_flag_beats_the_words() -> TestResult {
+    let o = dune(&["search", "dune part two in 4k"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert_eq!(ranked_rows(&o.out).len(), 3, "{}", o.out);
+    assert!(o.out.contains("meets your 2160p bar: 1 of 3"), "{}", o.out);
+    let o = dune(&["search", "dune part two", "--bar", "2160p"])?;
+    assert!(o.out.contains("meets your 2160p bar: 1 of 3"), "{}", o.out);
+    let o = dune(&["search", "dune part two in 4k", "--bar", "720p"])?;
+    assert!(o.out.contains("meets your 720p bar: 3 of 3"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn a_bar_in_the_prefs_is_the_default() -> TestResult {
+    let o = run_search_with(
+        200,
+        fixture("movie-dune-part-two.json")?,
+        &["search", "dune part two"],
+        "",
+        Some("[bar]\nmovies = \"2160p\"\n"),
+    )?;
+    assert!(o.out.contains("meets your 2160p bar: 1 of 3"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn a_bad_bar_or_one_with_rows_printed_as_found_is_a_usage_error() -> TestResult {
+    for args in [
+        &["search", "dune part two", "--bar", "4k"][..],
+        &["search", "dune part two", "--bar", "1080p", "--raw"],
+        &[
+            "search",
+            "dune part two",
+            "--bar",
+            "1080p",
+            "--type",
+            "audio",
+        ],
+    ] {
+        let o = dune(args)?;
+        assert_eq!(o.code, 2, "{args:?}: {} {}", o.out, o.err);
+        assert!(o.out.is_empty(), "{args:?}: {}", o.out);
+        assert!(o.err.contains("--bar"), "{args:?}: {}", o.err);
+    }
+    // `--type video` is the default, said out loud.
+    let o = dune(&[
+        "search",
+        "dune part two",
+        "--bar",
+        "1080p",
+        "--type",
+        "video",
+    ])?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    Ok(())
+}
+
+#[test]
+fn a_release_name_in_the_report_is_printed_neutralised() -> TestResult {
+    let body = fixture("movie-dune-part-two.json")?.replace("-Kebab", "-Keb\\u202eab");
+    let o = run_search(200, body, &["search", "dune part two"])?;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(!o.out.contains('\u{202e}'), "{}", o.out);
+    assert!(
+        o.out
+            .lines()
+            .any(|l| l.starts_with("good 4K: 1 (best: ") && l.contains("Keb?ab")),
+        "{}",
+        o.out
+    );
     Ok(())
 }

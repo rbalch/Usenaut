@@ -9,6 +9,10 @@ query = "dune part two"
 file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"
 
 [[route]]
+query = "transformers revenge of the fallen"
+file = "docs/specs/hard-to-find/fixtures/movie-transformers-rotf.json"
+
+[[route]]
 query = "babylon 5 s03e01"
 file = "docs/specs/easynews-api/fixtures/tv-babylon5-s03e01.json"
 

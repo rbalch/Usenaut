@@ -39,6 +39,8 @@ pub struct VideoPrefs {
     pub releases: ReleaseBonuses,
     pub movies: MediaOverrides,
     pub tv: TvPrefs,
+    /// The quality bar a shortlist is reported against, per kind.
+    pub bar: BarPrefs,
 }
 
 impl VideoPrefs {
@@ -215,6 +217,80 @@ pub struct ReleaseBonuses {
 pub struct MediaOverrides {
     pub min_size_gb: Option<f64>,
     pub max_size_gb: Option<f64>,
+}
+
+/// A quality bar: the lowest resolution a release must reach to count as good enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Bar {
+    P720,
+    P1080,
+    P2160,
+}
+
+impl Bar {
+    /// The height in pixels a release must reach to meet this bar.
+    pub fn height(self) -> u16 {
+        match self {
+            Bar::P720 => 720,
+            Bar::P1080 => 1080,
+            Bar::P2160 => 2160,
+        }
+    }
+
+    /// The bars, lowest first, with their labels.
+    const ALL: [(Bar, &'static str); 3] = [
+        (Bar::P720, "720p"),
+        (Bar::P1080, "1080p"),
+        (Bar::P2160, "2160p"),
+    ];
+}
+
+impl std::fmt::Display for Bar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Bar::P720 => "720p",
+            Bar::P1080 => "1080p",
+            Bar::P2160 => "2160p",
+        })
+    }
+}
+
+impl std::str::FromStr for Bar {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        Bar::ALL
+            .iter()
+            .find(|(_, label)| *label == text)
+            .map(|(bar, _)| *bar)
+            .ok_or_else(|| format!("{text:?} is not a bar: use 2160p, 1080p or 720p"))
+    }
+}
+
+impl TryFrom<String> for Bar {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        text.parse()
+    }
+}
+
+/// `[bar]`: the quality bar a request is held to unless its words or `--bar` say otherwise.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BarPrefs {
+    pub movies: Bar,
+    pub tv: Bar,
+}
+
+impl Default for BarPrefs {
+    fn default() -> Self {
+        Self {
+            movies: Bar::P1080,
+            tv: Bar::P1080,
+        }
+    }
 }
 
 /// `[tv]`.
