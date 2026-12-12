@@ -50,12 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-release-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
-          restore-prefixes-first-match: nix-release-${{ matrix.system }}-
-          # Only main saves, as in ci.yml: PRs restore its cache but never save their own.
-          save: ${{ github.event_name == 'push' }}
+      # No Nix store cache, as in ci.yml (H-1211-ci-nix-cache-merge-failed-with-the-same-nix-version).
       - run: nix build -L
       - run: nix flake check -L
       - run: ./result/bin/usenaut --version | grep -E '^usenaut '
