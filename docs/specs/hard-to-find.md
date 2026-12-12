@@ -214,6 +214,12 @@ them, so a name-for-name bridge finds nothing for the film it was planned around
   wants English; `search` printed `page 0 of 0`; `--on-easynews` looks up `.rar` and `.iso`
   main files as video; NZBGeek's `password=-1` is shown as is; an unknown field in
   `secrets.toml` is reported by line only, withholding its (non-secret) name.
+- More follow-ups from HTF-07's review (owner: the human): HTF-03 keeps single-volume
+  `.rar` files with no video in them (game cracks, keygens, soundtracks) as sets, and step 3
+  now lists them under every movie `get` (69 for `transformers 2 2009`); a filter on size
+  against the film's band, or on the inner file, would drop them. Whether
+  `P-1211-yes-never-takes-a-pick-below-the-bar` covers TV and `get --type archive` too:
+  HTF-07 applies it to the movie ladder only.
 - Whether `follow` (watch list plus timer) joins `tui-and-mcp` or a later epic. Owner: the
   human (carried from `docs/specs/tui-and-mcp.md`).
 
