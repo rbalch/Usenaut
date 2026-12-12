@@ -11,7 +11,8 @@ use crate::easynews::Row;
 use crate::prefs::VideoPrefs;
 use crate::request::Request;
 
-use super::filter::reasons;
+use super::filter::TITLE_MISMATCH;
+use super::filter::{reasons, set_title_matches};
 use super::{Candidate, Dropped, Ranking, rank_candidates};
 
 /// One RAR set: the distinct volumes of one name from one poster.
@@ -198,13 +199,15 @@ fn unpacked_sets(video_rows: &[Row]) -> HashSet<(String, String)> {
 /// Filter, score and sort `sets` for `request` as [`super::rank`] does video rows. A set is
 /// dropped as `passworded` (any volume is), as `unpacked by Easynews` when one of
 /// `video_rows` says Easynews unpacked it, and for every hard rule it fails: with the title
-/// check loosened for sets.
+/// check loosened for sets. A set's own `aliases` (the words of the queries that found it, by
+/// its first volume's hash) are titles it may be named by as well as the request's.
 pub fn rank_sets(
     sets: &[ArchiveSet],
     video_rows: &[Row],
     request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
+    aliases: &HashMap<String, Vec<String>>,
 ) -> Ranking {
     let unpacked = unpacked_sets(video_rows);
     let candidates = sets.iter().filter_map(Candidate::from_set).collect();
@@ -218,7 +221,14 @@ pub fn rank_sets(
                 why.push("unpacked by Easynews".to_owned());
             }
         }
-        why.extend(reasons(c, request, prefs));
+        let mut rest = reasons(c, request, prefs);
+        if let Some(set) = &c.archive
+            && let Some(own) = aliases.get(&c.row.hash)
+            && set_title_matches(set, &request.title, own)
+        {
+            rest.retain(|r| r != TITLE_MISMATCH);
+        }
+        why.extend(rest);
         why
     })
 }
@@ -234,7 +244,14 @@ pub fn rank_archive_rows(
     behaviour: &BehaviourConfig,
 ) -> Ranking {
     let grouped = group_sets(rows);
-    let mut ranking = rank_sets(&grouped.sets, video_rows, request, prefs, behaviour);
+    let mut ranking = rank_sets(
+        &grouped.sets,
+        video_rows,
+        request,
+        prefs,
+        behaviour,
+        &HashMap::new(),
+    );
     ranking
         .dropped
         .extend(grouped.skipped.iter().map(|(row, why)| Dropped {

@@ -1109,11 +1109,26 @@ struct LadderOutcome {
     llm_schemas: Vec<String>,
 }
 
+thread_local! {
+    /// Set by a test of this thread to make the TMDB stand-in and the LLM stand-in carry a
+    /// terminal escape and a bidi override in the film's title and the phrase.
+    static HOSTILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The film's title as TMDB's captures spell it, and as a hostile TMDB would.
+const TMDB_TITLE: &str = "Transformers: Revenge of the Fallen";
+const HOSTILE_TITLE: &str = "Transformers\\u001b[31m: Revenge\\u202e of the Fallen";
+
 fn tmdb_fixture(name: &str) -> Result<String, Box<dyn Error>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../usenaut-core/tests/fixtures/tmdb")
         .join(name);
-    Ok(std::fs::read_to_string(p)?)
+    let text = std::fs::read_to_string(p)?;
+    Ok(if HOSTILE.get() {
+        text.replace(TMDB_TITLE, HOSTILE_TITLE)
+    } else {
+        text
+    })
 }
 
 /// `usenaut search ...` in-process, against a mock Easynews that answers each of `routes`
@@ -1126,6 +1141,7 @@ fn run_ladder(
 ) -> Result<LadderOutcome, Box<dyn Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     let empty = fixture("search-empty.json")?;
+    let hostile = HOSTILE.get();
     let server = rt.block_on(async {
         let server = MockServer::start().await;
         for (query, body) in routes {
@@ -1191,6 +1207,8 @@ fn run_ladder(
                                 "message": {"role": "assistant",
                                     "content": if llm == Ladder::BadPhrases {
                                         "{\"nope\": 1}"
+                                    } else if hostile {
+                                        "{\"phrases\": [\"rotf\\u001b[31m 2009\\u202e\"]}"
                                     } else {
                                         "{\"phrases\": [\"rotf 2009\"]}"
                                     }}}]}),
@@ -1297,6 +1315,14 @@ fn rotf_routes() -> Result<Vec<(&'static str, String)>, Box<dyn Error>> {
 
 fn step_lines(out: &str) -> Vec<&str> {
     out.lines().filter(|l| l.starts_with("step ")).collect()
+}
+
+/// The lines of steps 1 to 2b: what the climb said before it searched archives.
+fn title_step_lines(out: &str) -> Vec<&str> {
+    step_lines(out)
+        .into_iter()
+        .filter(|l| !l.starts_with("step 3 "))
+        .collect()
 }
 
 #[test]
@@ -1464,7 +1490,8 @@ fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm() ->
         step_lines(&o.out),
         [
             "step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p",
-            "step 2b skipped: no film facts"
+            "step 2b skipped: no film facts",
+            "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p"
         ],
         "{}",
         o.out
@@ -1489,7 +1516,7 @@ fn an_llm_that_is_down_skips_2b_and_the_offline_banner_shows() -> TestResult {
     )?;
     let o = &got.out;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
-    let steps = step_lines(&o.out);
+    let steps = title_step_lines(&o.out);
     assert_eq!(
         steps.last().copied(),
         Some("step 2b skipped: LLM offline"),
@@ -1519,12 +1546,13 @@ fn the_llms_phrases_are_searched_and_reported_when_the_bar_is_still_unmet() -> T
     let o = &got.out;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     assert_eq!(
-        step_lines(&o.out).last().copied(),
+        title_step_lines(&o.out).last().copied(),
         Some("step 2b \"rotf 2009\": 0 new, none meets 2160p"),
         "{}",
         o.out
     );
-    assert_eq!(got.queries.last().map(String::as_str), Some("rotf 2009"));
+    // The phrase is the last video search; the archive searches of step 3 follow.
+    assert_eq!(got.queries.get(5).map(String::as_str), Some("rotf 2009"));
     assert_eq!(
         got.llm_schemas
             .iter()
@@ -1544,7 +1572,7 @@ fn no_llm_has_no_2b_line_and_no_banner() -> TestResult {
         &["search", "--bar", "2160p", ROTF],
     )?;
     let o = &got.out;
-    assert_eq!(step_lines(&o.out).len(), 5, "{}", o.out);
+    assert_eq!(title_step_lines(&o.out).len(), 5, "{}", o.out);
     assert!(!o.out.contains("2b"), "{}", o.out);
     assert!(!o.out.contains("LLM"), "{}", o.out);
     Ok(())
@@ -1571,8 +1599,11 @@ fn a_failed_lookup_says_so_once_without_the_key_and_the_climb_runs_without_facts
     }
     assert_eq!(
         step_lines(&o.out),
-        ["step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p"],
-        "no facts: no 2a, and no LLM: no 2b"
+        [
+            "step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p",
+            "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p"
+        ],
+        "no facts: no 2a, and no LLM: no 2b, then the archives of the step-1 text"
     );
     Ok(())
 }
@@ -1724,7 +1755,7 @@ fn an_unusable_phrase_answer_is_discarded_not_called_offline() -> TestResult {
     let o = &got.out;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
     assert_eq!(
-        step_lines(&o.out).last().copied(),
+        title_step_lines(&o.out).last().copied(),
         Some("step 2b skipped: LLM answer discarded"),
         "{}",
         o.out
@@ -1753,5 +1784,99 @@ fn an_llm_that_cannot_suggest_a_film_is_said_offline_once_before_no_results() ->
     assert_eq!(banners.len(), 1, "{}", o.out);
     assert_eq!(lines.last(), Some(&"no results"), "{}", o.out);
     assert!(banners[0] < lines.len() - 1, "{}", o.out);
+    Ok(())
+}
+
+// ---- HTF-07: step 3 in search ----
+
+#[test]
+fn search_for_a_movie_that_climbs_prints_a_step_3_line_per_archive_query() -> TestResult {
+    let got = run_ladder(
+        &rotf_routes()?,
+        Tmdb::Knows,
+        Ladder::NoLlm,
+        &["search", "transformers revenge of the fallen in 4k"],
+    )?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    let steps = step_lines(&o.out);
+    let threes: Vec<&&str> = steps.iter().filter(|l| l.starts_with("step 3 ")).collect();
+    assert_eq!(threes.len(), 2, "{}", o.out);
+    assert!(
+        threes[0].starts_with("step 3 \"transformers revenge of the fallen\": "),
+        "{threes:?}"
+    );
+    assert!(
+        threes[1].starts_with("step 3 \"transformers 2 2009\": "),
+        "the one 2a query that returned rows: {threes:?}"
+    );
+    // Step lines still come before the rows.
+    let lines: Vec<&str> = o.out.lines().collect();
+    let last_step = lines
+        .iter()
+        .rposition(|l| l.starts_with("step "))
+        .ok_or("no step line")?;
+    let first_row = lines
+        .iter()
+        .position(|l| Some(*l) == ranked_rows(&o.out).first().copied())
+        .ok_or("no row")?;
+    assert!(last_step < first_row, "{}", o.out);
+    // The step-1 text was searched for archives too, after the five video searches.
+    assert!(got.queries.len() > 5, "{:?}", got.queries);
+    assert_eq!(got.queries[5], ROTF, "{:?}", got.queries);
+    Ok(())
+}
+
+#[test]
+fn no_dig_stops_search_after_step_1() -> TestResult {
+    let got = run_ladder(
+        &rotf_routes()?,
+        Tmdb::Knows,
+        Ladder::NoLlm,
+        &["search", "--no-dig", "transformers revenge of the fallen"],
+    )?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert_eq!(step_lines(&o.out).len(), 1, "{}", o.out);
+    assert_eq!(got.queries, [ROTF]);
+    Ok(())
+}
+
+// ---- HTF-07 fix round: step and provenance lines are printable --------------------------------
+
+/// A TMDB title and an LLM phrase that carry an escape and a bidi override. The climb searches
+/// under their words, so the output shows them (`31m`), and no raw control or format character.
+#[test]
+fn hostile_titles_and_phrases_reach_search_output_neutralised() -> TestResult {
+    HOSTILE.set(true);
+    let got = run_ladder(
+        &[],
+        Tmdb::Knows,
+        Ladder::Phrases,
+        &["search", "--why", "--bar", "2160p", ROTF],
+    );
+    HOSTILE.set(false);
+    let got = got?;
+    for (name, text) in [("stdout", &got.out.out), ("stderr", &got.out.err)] {
+        assert!(!text.contains('\u{1b}'), "ESC in {name}: {text:?}");
+        assert!(!text.contains('\u{202e}'), "RLO in {name}: {text:?}");
+    }
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("Transformers?[31m: Revenge? of the Fallen"),
+        "the hostile title reached the banner, neutralised: {}",
+        o.out
+    );
+    assert!(
+        o.out.contains("step 2a \"transformers 31m 2009\""),
+        "the hostile title reached a step line: {}",
+        o.out
+    );
+    assert!(
+        o.out.contains("step 2b \"rotf 31m 2009\""),
+        "the hostile phrase reached the step line: {}",
+        o.out
+    );
     Ok(())
 }

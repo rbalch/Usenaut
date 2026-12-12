@@ -15,6 +15,7 @@ use super::{Found, Usenaut, naming};
 use crate::download::{FetchedFile, ProgressEvent, ProgressSink};
 use crate::easynews::Row;
 use crate::error::{Error, Result};
+use crate::ladder::RowSource;
 use crate::paths::expand_tilde;
 use crate::rank::ArchiveSet;
 use crate::unrar::{self, Inner};
@@ -64,6 +65,7 @@ impl Usenaut {
         &self,
         found: &Found,
         set: &ArchiveSet,
+        source: &RowSource,
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
         let downloads = &self.config.downloads;
@@ -80,7 +82,14 @@ impl Usenaut {
         for (i, (row, name)) in set.volumes.iter().zip(&names).enumerate() {
             self.note(format!("volume {} of {count}", i + 1));
             let sink = shifted(&timed, done, total);
-            let path = self.fetch_volume(found, &dir, name, row, sink).await?;
+            // Each volume comes from the search that returned it; the set's first volume's
+            // search stands in for one the climb did not record.
+            let own = found
+                .climb
+                .as_ref()
+                .and_then(|c| c.sources.get(&row.hash))
+                .unwrap_or(source);
+            let path = self.fetch_volume(own, &dir, name, row, sink).await?;
             done += row.raw_size;
             if i == 0 {
                 // The peek: what is inside, before the bulk of the set is fetched.
@@ -145,7 +154,7 @@ impl Usenaut {
     /// One volume into `dir`: as it is when a complete one is already there, else fetched.
     async fn fetch_volume(
         &self,
-        found: &Found,
+        source: &RowSource,
         dir: &Path,
         name: &str,
         row: &Row,
@@ -165,9 +174,7 @@ impl Usenaut {
             dir: dir.to_path_buf(),
             file: name.to_owned(),
         };
-        let fetched = self
-            .fetch_row(&target, &found.query, &found.page, row, progress)
-            .await?;
+        let fetched = self.fetch_from(&target, source, row, progress).await?;
         Ok(fetched.path)
     }
 

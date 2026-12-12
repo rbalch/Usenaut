@@ -9,10 +9,10 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use usenaut_core::config::{BehaviourConfig, Config};
-use usenaut_core::easynews::{SearchBackend, SearchPage, SearchQuery};
+use usenaut_core::easynews::{FileType, SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::{Error as CoreError, Result};
 use usenaut_core::ladder::{
-    Case, Climb, Provenance, StepReport, climb, climb_with, lookup_film, lookup_film_with,
+    Case, Climb, Provenance, Step, StepReport, climb, climb_with, lookup_film, lookup_film_with,
     title_variants,
 };
 use usenaut_core::llm::LlmClient;
@@ -20,6 +20,7 @@ use usenaut_core::metadata::{
     AltTitle, Episode, FilmFacts, MetadataProvider, MovieMatch, ShowMatch,
 };
 use usenaut_core::prefs::{Bar, VideoPrefs};
+use usenaut_core::rank::{Candidate, Ranking, Scored, merge_rankings};
 use usenaut_core::request::{Request, parse_request};
 
 type TestResult = std::result::Result<(), Box<dyn Error>>;
@@ -861,9 +862,10 @@ async fn every_query_of_every_step_fetches_the_pages_asked_for_and_progress_hear
         prefs: &prefs,
         behaviour: &behaviour,
         bar: Bar::P1080,
+        max_step: Step::Phrases,
     };
     let mut heard = Vec::new();
-    let got = climb_with(&search, None, &case, 2, &mut |r: &StepReport| {
+    let got = climb_with(&search, None, &case, 2, None, &mut |r: &StepReport| {
         heard.push(r.clone());
     })
     .await?;
@@ -1123,5 +1125,800 @@ async fn lookup_film_is_none_when_there_is_no_film_and_an_error_when_tmdb_is_dow
         .map(|e| e.to_string())
         .ok_or("an error was wanted")?;
     assert!(message.contains("the request failed"), "{message}");
+    Ok(())
+}
+
+// ---- HTF-07: step 3, the RAR sets -------------------------------------------------------------
+
+/// Answers a query for one kind of file with its rows (any other with an empty page), and
+/// records `(query, file type)` for every search. Each page's `downURL` names the search that
+/// made it, so a test can tell which page a row came from.
+struct TypedSearch {
+    routes: Vec<(String, FileType, Vec<Value>)>,
+    calls: Mutex<Vec<(String, FileType)>>,
+}
+
+impl TypedSearch {
+    fn new(video: Vec<(&str, Vec<Value>)>, archive: Vec<(&str, Vec<Value>)>) -> TypedSearch {
+        let mut routes = Vec::new();
+        for (q, rows) in video {
+            routes.push((q.to_lowercase(), FileType::Video, rows));
+        }
+        for (q, rows) in archive {
+            routes.push((q.to_lowercase(), FileType::Archive, rows));
+        }
+        TypedSearch {
+            routes,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, FileType)> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn archive_queries(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|(_, t)| *t == FileType::Archive)
+            .map(|(q, _)| q)
+            .collect()
+    }
+}
+
+fn page_url(text: &str, file_type: FileType) -> String {
+    let kind = if file_type == FileType::Archive {
+        "archive"
+    } else {
+        "video"
+    };
+    format!(
+        "http://127.0.0.1:1/{kind}/{}",
+        text.to_lowercase().replace(' ', "-")
+    )
+}
+
+#[async_trait]
+impl SearchBackend for TypedSearch {
+    async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push((q.text.clone(), q.file_type));
+        }
+        let wanted = q.text.to_lowercase();
+        let rows = self
+            .routes
+            .iter()
+            .find(|(query, t, _)| *query == wanted && *t == q.file_type)
+            .map(|(_, _, rows)| rows.clone())
+            .unwrap_or_default();
+        let mut page = page_of(rows);
+        page.down_url = page_url(&q.text, q.file_type);
+        Ok(page)
+    }
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The volumes of one RAR set (`.rar`, `.r00`, ...) from one poster, `total_gib` in all. The
+/// first volume's hash is `<name>-0`.
+fn set_rows(name: &str, volumes: usize, total_gib: f64) -> Vec<Value> {
+    (0..volumes)
+        .map(|i| {
+            let ext = if i == 0 {
+                ".rar".to_owned()
+            } else {
+                format!(".r{:02}", i - 1)
+            };
+            json!({
+                "hash": format!("{name}-{i}"), "fn": name, "extension": ext,
+                "rawSize": (total_gib * GIB / volumes as f64) as u64,
+                "runtime": 0, "xres": 0, "yres": 0, "vcodec": "NONE", "alangs": null,
+                "passwd": false, "virus": false, "poster": "poster@example.com",
+                "subject": format!("\"{name}{ext}\" yEnc (1/1)"), "ts": 1_700_000_000,
+                "type": "ARCHIVE", "sig": "s",
+            })
+        })
+        .collect()
+}
+
+/// A set that passes every rule and meets 1080p, named for the film's other title.
+const GOOD_SET: &str = "Transformers.2.2009.1080p.WEB-DL.x264-GRP";
+
+/// A row the `transformers 2 2009` search returns that meets no bar, so the climb goes on.
+fn weak_two() -> Value {
+    row(
+        "Transformers.2.2009.480p.DVDRip.XviD-GRP",
+        "weak-two",
+        1.4,
+        Some(RUNTIME_SECS),
+        640,
+    )
+}
+
+async fn climb_to(
+    search: &TypedSearch,
+    llm: Option<&FakeLlm>,
+    facts: Option<&FilmFacts>,
+    max_step: Step,
+    step1: Option<&str>,
+) -> std::result::Result<Climb, Box<dyn Error>> {
+    let (request, prefs, behaviour) = (request(), prefs()?, BehaviourConfig::default());
+    let case = Case {
+        request: &request,
+        facts,
+        prefs: &prefs,
+        behaviour: &behaviour,
+        bar: Bar::P1080,
+        max_step,
+    };
+    Ok(climb_with(
+        search,
+        llm.map(|l| l as &dyn LlmClient),
+        &case,
+        1,
+        step1,
+        &mut |_| {},
+    )
+    .await?)
+}
+
+fn set_names_of(climb: &Climb) -> Vec<String> {
+    climb
+        .ranking
+        .candidates
+        .iter()
+        .filter_map(|s| s.candidate.archive.as_ref().map(|a| a.name.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_climb_that_meets_nothing_in_steps_1_to_2b_searches_archives_and_stops_at_3() -> TestResult
+{
+    let facts = demo_facts();
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![weak_two()]),
+        ],
+        vec![("transformers 2 2009", set_rows(GOOD_SET, 3, 9.0))],
+    );
+    let got = climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+    assert_eq!(
+        steps_of(&got),
+        ["1", "2a", "2a", "2a", "2a", "3", "3"],
+        "{:?}",
+        got.steps
+    );
+    // The step-1 text, then each 2a query that returned a raw row; no query of 2a that found
+    // nothing is searched for sets.
+    assert_eq!(
+        search.archive_queries(),
+        [STEP_1, "transformers 2 2009"],
+        "{:?}",
+        search.calls()
+    );
+    assert_eq!(got.steps[5].query.as_deref(), Some(STEP_1));
+    assert_eq!((got.steps[5].new_rows, got.steps[5].met), (0, 0));
+    assert_eq!(got.steps[6].query.as_deref(), Some("transformers 2 2009"));
+    assert_eq!((got.steps[6].new_rows, got.steps[6].met), (1, 1));
+    assert_eq!(set_names_of(&got), [GOOD_SET]);
+    assert_eq!(
+        got.provenance.get(&format!("{GOOD_SET}-0")),
+        Some(&Provenance::Archive {
+            queries: vec![("transformers 2 2009".to_owned(), false)]
+        })
+    );
+    assert_eq!(Provenance::Archive { queries: vec![] }.kind(), "archive");
+    Ok(())
+}
+
+#[tokio::test]
+async fn when_a_step_meets_the_bar_no_later_step_searches_anything() -> TestResult {
+    let facts = demo_facts();
+    // 2a meets: no phrase is asked for and no archive is searched.
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![good_two()]),
+        ],
+        vec![(STEP_1, set_rows(GOOD_SET, 2, 9.0))],
+    );
+    let llm = FakeLlm::phrases(&["rotf 2009"]);
+    let got = climb_to(&search, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    assert_eq!(steps_of(&got), ["1", "2a", "2a", "2a", "2a"]);
+    assert!(search.archive_queries().is_empty(), "{:?}", search.calls());
+    assert!(llm.calls().is_empty());
+
+    // 2b meets: no archive is searched.
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            (
+                "rotf 2009",
+                vec![good("ROTF.2009.1080p.WEB-DL.x264-GRP", "rotf")],
+            ),
+        ],
+        vec![(STEP_1, set_rows(GOOD_SET, 2, 9.0))],
+    );
+    let llm = FakeLlm::phrases(&["rotf 2009"]);
+    let got = climb_to(&search, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    assert_eq!(steps_of(&got).last(), Some(&"2b"));
+    assert!(search.archive_queries().is_empty(), "{:?}", search.calls());
+
+    // Step 1 meets: one search, of video.
+    let search = TypedSearch::new(
+        vec![(
+            STEP_1,
+            vec![good(
+                "Transformers.Revenge.of.the.Fallen.2009.1080p.WEB-DL.x264-GRP",
+                "a",
+            )],
+        )],
+        vec![],
+    );
+    climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+    assert_eq!(search.calls(), [(STEP_1.to_owned(), FileType::Video)]);
+
+    // And the contrast: with nothing meeting the bar, the archive search is made.
+    let search = TypedSearch::new(vec![(STEP_1, vec![junk()])], vec![]);
+    climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+    assert_eq!(search.archive_queries(), [STEP_1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_archive_query_asks_for_archives_and_the_2b_queries_that_found_rows_are_included()
+-> TestResult {
+    let facts = demo_facts();
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![weak_two()]),
+            (
+                "rotf 2009",
+                vec![row(
+                    "ROTF.2009.480p.DVDRip.XviD-GRP",
+                    "rotf-junk",
+                    1.4,
+                    Some(RUNTIME_SECS),
+                    640,
+                )],
+            ),
+        ],
+        vec![],
+    );
+    let llm = FakeLlm::phrases(&["rotf 2009", "revenge fallen 2009"]);
+    let got = climb_to(&search, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    assert_eq!(
+        search.archive_queries(),
+        [STEP_1, "transformers 2 2009", "rotf 2009"],
+        "one per query that found a raw row, in step order, and no other"
+    );
+    let three: Vec<&str> = got
+        .steps
+        .iter()
+        .filter(|s| s.step == "3")
+        .filter_map(|s| s.query.as_deref())
+        .collect();
+    assert_eq!(three, [STEP_1, "transformers 2 2009", "rotf 2009"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_llm_phrase_set_never_stops_the_climb_and_is_never_a_clear_winner() -> TestResult {
+    let facts = demo_facts();
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            (
+                "rotf 2009",
+                vec![row(
+                    "ROTF.2009.480p.DVDRip.XviD-GRP",
+                    "rotf-junk",
+                    1.4,
+                    Some(RUNTIME_SECS),
+                    640,
+                )],
+            ),
+        ],
+        vec![(
+            "rotf 2009",
+            set_rows("ROTF.2009.1080p.WEB-DL.x264-GRP", 3, 9.0),
+        )],
+    );
+    let llm = FakeLlm::phrases(&["rotf 2009"]);
+    let got = climb_to(&search, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    let set_step = got
+        .steps
+        .iter()
+        .find(|s| s.step == "3" && s.query.as_deref() == Some("rotf 2009"))
+        .ok_or("no step 3 line for the phrase")?;
+    assert_eq!(
+        (set_step.new_rows, set_step.met),
+        (1, 0),
+        "graded, but nothing vouches for it"
+    );
+    let hash = "ROTF.2009.1080p.WEB-DL.x264-GRP-0".to_owned();
+    assert!(got.unchecked.contains(&hash), "{:?}", got.unchecked);
+    assert_eq!(set_names_of(&got), ["ROTF.2009.1080p.WEB-DL.x264-GRP"]);
+    assert_eq!(
+        got.ranking
+            .candidates
+            .first()
+            .map(|s| s.candidate.row.hash.clone()),
+        Some(hash),
+        "it is the best of what was found"
+    );
+    assert!(
+        !got.ranking.clear_winner,
+        "an unchecked #1 is never a clear winner"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_inputs_give_the_same_steps_and_ranking() -> TestResult {
+    let facts = demo_facts();
+    let once = || async {
+        let search = TypedSearch::new(
+            vec![
+                (STEP_1, vec![junk()]),
+                ("transformers 2 2009", vec![weak_two()]),
+            ],
+            vec![
+                (
+                    STEP_1,
+                    set_rows(
+                        "Transformers.Revenge.of.the.Fallen.2009.720p.WEB-DL.x264-A",
+                        4,
+                        5.0,
+                    ),
+                ),
+                ("transformers 2 2009", set_rows(GOOD_SET, 3, 9.0)),
+            ],
+        );
+        let got = climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+        let shape: Vec<(String, i32)> = got
+            .ranking
+            .candidates
+            .iter()
+            .map(|s| (s.candidate.row.hash.clone(), s.score))
+            .collect();
+        Ok::<_, Box<dyn Error>>((
+            got.steps.clone(),
+            shape,
+            got.ranking.clear_winner,
+            search.calls(),
+        ))
+    };
+    let (a, b) = (once().await?, once().await?);
+    assert_eq!(a, b);
+    assert!(a.1.len() >= 3, "{:?}", a.1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_set_found_by_transformers_2_2009_survives_the_title_check_and_found_by_the_titles_own_words_does_not()
+-> TestResult {
+    let facts = demo_facts();
+    let by_alias = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![weak_two()]),
+        ],
+        vec![("transformers 2 2009", set_rows("bdr-transformers2", 3, 9.0))],
+    );
+    let got = climb_to(&by_alias, None, Some(&facts), Step::Archives, None).await?;
+    assert_eq!(set_names_of(&got), ["bdr-transformers2"]);
+
+    let by_title = TypedSearch::new(
+        vec![(STEP_1, vec![junk()])],
+        vec![(STEP_1, set_rows("bdr-transformers2", 3, 9.0))],
+    );
+    let got = climb_to(&by_title, None, Some(&facts), Step::Archives, None).await?;
+    assert!(set_names_of(&got).is_empty(), "{:?}", set_names_of(&got));
+    let dropped = got
+        .ranking
+        .dropped
+        .iter()
+        .find(|d| d.candidate.archive.is_some())
+        .ok_or("the set is dropped")?;
+    assert_eq!(dropped.reasons, ["title mismatch"]);
+
+    // Found by both, it passes: the alias is the set's own, from the query that found it.
+    let both = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![weak_two()]),
+        ],
+        vec![
+            (STEP_1, set_rows("bdr-transformers2", 3, 9.0)),
+            ("transformers 2 2009", set_rows("bdr-transformers2", 3, 9.0)),
+        ],
+    );
+    let got = climb_to(&both, None, Some(&facts), Step::Archives, None).await?;
+    assert_eq!(set_names_of(&got), ["bdr-transformers2"]);
+    assert_eq!(
+        got.provenance.get("bdr-transformers2-0"),
+        Some(&Provenance::Archive {
+            queries: vec![
+                (STEP_1.to_owned(), false),
+                ("transformers 2 2009".to_owned(), false)
+            ]
+        }),
+        "every query that found it, in step order"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_set_found_only_by_phrase_queries_is_unchecked_and_one_also_found_by_the_title_is_not()
+-> TestResult {
+    let facts = demo_facts();
+    let name = "ROTF.2009.1080p.WEB-DL.x264-GRP";
+    let phrase_videos = || {
+        vec![
+            (STEP_1, vec![junk()]),
+            (
+                "rotf 2009",
+                vec![row(
+                    "ROTF.2009.480p.DVDRip.XviD-GRP",
+                    "rotf-junk",
+                    1.4,
+                    Some(RUNTIME_SECS),
+                    640,
+                )],
+            ),
+        ]
+    };
+    let llm = FakeLlm::phrases(&["rotf 2009"]);
+    let only = TypedSearch::new(phrase_videos(), vec![("rotf 2009", set_rows(name, 3, 9.0))]);
+    let got = climb_to(&only, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    let hash = format!("{name}-0");
+    assert!(got.unchecked.contains(&hash), "{:?}", got.unchecked);
+    assert_eq!(
+        got.provenance.get(&hash),
+        Some(&Provenance::Archive {
+            queries: vec![("rotf 2009".to_owned(), true)]
+        })
+    );
+
+    let llm = FakeLlm::phrases(&["rotf 2009"]);
+    let also = TypedSearch::new(
+        phrase_videos(),
+        vec![
+            (STEP_1, set_rows(name, 3, 9.0)),
+            ("rotf 2009", set_rows(name, 3, 9.0)),
+        ],
+    );
+    let got = climb_to(&also, Some(&llm), Some(&facts), Step::Archives, None).await?;
+    assert!(!got.unchecked.contains(&hash), "{:?}", got.unchecked);
+    assert_eq!(set_names_of(&got), [name]);
+    assert_eq!(
+        got.provenance.get(&hash),
+        Some(&Provenance::Archive {
+            queries: vec![(STEP_1.to_owned(), false), ("rotf 2009".to_owned(), true)]
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_row_and_set_carries_the_search_it_came_from() -> TestResult {
+    let facts = demo_facts();
+    let search = TypedSearch::new(
+        vec![
+            (STEP_1, vec![junk()]),
+            ("transformers 2 2009", vec![weak_two()]),
+        ],
+        vec![("transformers 2 2009", set_rows("bdr-transformers2", 3, 9.0))],
+    );
+    let got = climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+    let source = |hash: &str| {
+        got.sources
+            .get(hash)
+            .ok_or_else(|| format!("no source for {hash}"))
+    };
+    let step1 = source("junk")?;
+    assert_eq!(
+        (step1.query.as_str(), step1.file_type),
+        (STEP_1, FileType::Video)
+    );
+    assert_eq!(step1.page.down_url, page_url(STEP_1, FileType::Video));
+    let two_a = source("weak-two")?;
+    assert_eq!(
+        (two_a.query.as_str(), two_a.file_type),
+        ("transformers 2 2009", FileType::Video)
+    );
+    assert_eq!(
+        two_a.page.down_url,
+        page_url("transformers 2 2009", FileType::Video),
+        "a row of 2a is downloaded from 2a's page, not step 1's"
+    );
+    let set = source("bdr-transformers2-0")?;
+    assert_eq!(
+        (set.query.as_str(), set.file_type),
+        ("transformers 2 2009", FileType::Archive)
+    );
+    assert_eq!(
+        set.page.down_url,
+        page_url("transformers 2 2009", FileType::Archive)
+    );
+    assert_eq!(got.page, (1, 1), "Climb::page stays step 1's");
+    Ok(())
+}
+
+#[tokio::test]
+async fn step_3_counts_sets_not_volumes() -> TestResult {
+    let facts = demo_facts();
+    let film = "Transformers.Revenge.of.the.Fallen.2009";
+    let mut rows = set_rows(&format!("{film}.720p.WEB-DL.x264-A"), 3, 5.0);
+    rows.extend(set_rows(&format!("{film}.720p.BluRay.x264-B"), 4, 6.0));
+    rows.extend(set_rows(&format!("{film}.1080p.WEB-DL.x264-C"), 5, 9.0));
+    let search = TypedSearch::new(vec![(STEP_1, vec![junk()])], vec![(STEP_1, rows)]);
+    let got = climb_to(&search, None, Some(&facts), Step::Archives, None).await?;
+    let three = got
+        .steps
+        .iter()
+        .find(|s| s.step == "3")
+        .ok_or("no step 3")?;
+    assert_eq!(three.new_rows, 3, "12 volumes, 3 sets: {three:?}");
+    assert_eq!(three.met, 1, "only the 1080p set meets 1080p");
+    assert!(
+        three
+            .line(Bar::P1080)
+            .starts_with("step 3 \"transformers revenge of the fallen\": 3 new, 1 meets 1080p")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_step_stops_the_climb_where_it_says() -> TestResult {
+    let facts = demo_facts();
+    let build = || {
+        TypedSearch::new(
+            vec![
+                (STEP_1, vec![junk()]),
+                ("transformers 2 2009", vec![weak_two()]),
+            ],
+            vec![("transformers 2 2009", set_rows(GOOD_SET, 3, 9.0))],
+        )
+    };
+    for (max, last, steps) in [
+        (Step::Title, "1", 1),
+        (Step::Variants, "2a", 5),
+        (Step::Phrases, "2b", 6),
+        (Step::Archives, "3", 8),
+    ] {
+        let search = build();
+        let llm = FakeLlm::phrases(&["rotf 2009"]);
+        let got = climb_to(&search, Some(&llm), Some(&facts), max, None).await?;
+        assert_eq!(
+            got.steps.last().map(|s| s.step.as_str()),
+            Some(last),
+            "{max:?}: {:?}",
+            got.steps
+        );
+        assert_eq!(got.steps.len(), steps, "{max:?}: {:?}", got.steps);
+        if max < Step::Phrases {
+            assert!(llm.calls().is_empty(), "{max:?}");
+        }
+        if max < Step::Archives {
+            assert!(search.archive_queries().is_empty(), "{max:?}");
+        }
+    }
+    assert!(Step::Title < Step::Variants && Step::Phrases < Step::Archives);
+    Ok(())
+}
+
+#[tokio::test]
+async fn step_1_searches_the_text_it_is_given_and_the_variants_are_deduped_against_it() -> TestResult
+{
+    let facts = demo_facts();
+    let search = TypedSearch::new(vec![("transformers 2 2009", vec![good_two()])], vec![]);
+    let got = climb_to(
+        &search,
+        None,
+        Some(&facts),
+        Step::Variants,
+        Some("transformers 2 2009"),
+    )
+    .await?;
+    let video: Vec<String> = search.calls().into_iter().map(|(q, _)| q).collect();
+    assert_eq!(
+        video,
+        [
+            "transformers 2 2009",
+            "transformers 2 revenge of the fallen 2009",
+            "transformers ii revenge of the fallen 2009",
+            "transformers 2009"
+        ],
+        "the text step 1 searched is not a variant"
+    );
+    assert_eq!(steps_of(&got), ["1", "2a", "2a", "2a"]);
+    assert_eq!(got.steps[0].query.as_deref(), Some("transformers 2 2009"));
+    Ok(())
+}
+
+// ---- merge_rankings ---------------------------------------------------------------------------
+
+fn scored(hash: &str, score: i32) -> std::result::Result<Scored, Box<dyn Error>> {
+    let row: usenaut_core::easynews::Row = serde_json::from_value(row(
+        &format!("Transformers.2009.{hash}"),
+        hash,
+        9.0,
+        Some(RUNTIME_SECS),
+        1920,
+    ))?;
+    Ok(Scored {
+        candidate: Candidate::from_row(&row),
+        score,
+        parts: Vec::new(),
+    })
+}
+
+fn ranking_of(scores: &[(&str, i32)]) -> std::result::Result<Ranking, Box<dyn Error>> {
+    Ok(Ranking {
+        candidates: scores
+            .iter()
+            .map(|(h, s)| scored(h, *s))
+            .collect::<std::result::Result<_, _>>()?,
+        dropped: Vec::new(),
+        clear_winner: false,
+    })
+}
+
+fn order(r: &Ranking) -> Vec<&str> {
+    r.candidates
+        .iter()
+        .map(|s| s.candidate.row.hash.as_str())
+        .collect()
+}
+
+#[test]
+fn merged_rankings_are_one_score_order_with_video_first_on_a_tie() -> TestResult {
+    let behaviour = BehaviourConfig::default();
+    let got = merge_rankings(
+        ranking_of(&[("a", 50), ("tie-v", 30), ("b", 20)])?,
+        ranking_of(&[("s", 45), ("tie-s", 30)])?,
+        &[],
+        &behaviour,
+    );
+    assert_eq!(order(&got), ["a", "s", "tie-v", "tie-s", "b"]);
+    let mut video = ranking_of(&[("v", 1)])?;
+    video.dropped = ranking_of(&[("d1", 0)])?
+        .candidates
+        .into_iter()
+        .map(|s| usenaut_core::rank::Dropped {
+            candidate: s.candidate,
+            reasons: vec!["sample".to_owned()],
+        })
+        .collect();
+    let mut sets = ranking_of(&[])?;
+    sets.dropped = ranking_of(&[("d2", 0)])?
+        .candidates
+        .into_iter()
+        .map(|s| usenaut_core::rank::Dropped {
+            candidate: s.candidate,
+            reasons: vec!["passworded".to_owned()],
+        })
+        .collect();
+    let got = merge_rankings(video, sets, &[], &behaviour);
+    let dropped: Vec<&str> = got
+        .dropped
+        .iter()
+        .map(|d| d.candidate.row.hash.as_str())
+        .collect();
+    assert_eq!(dropped, ["d1", "d2"], "video's first, then the sets'");
+    Ok(())
+}
+
+#[test]
+fn the_merged_clear_winner_is_the_margin_to_the_next_row_across_both_kinds() -> TestResult {
+    let behaviour = BehaviourConfig::default();
+    assert!((behaviour.clear_winner_margin - 10.0).abs() < f64::EPSILON);
+    let merge = |v: &[(&str, i32)], s: &[(&str, i32)], unchecked: &[String]| {
+        Ok::<_, Box<dyn Error>>(
+            merge_rankings(ranking_of(v)?, ranking_of(s)?, unchecked, &behaviour).clear_winner,
+        )
+    };
+    // The next row is a set, 5 behind: no clear winner. 35 behind: one.
+    assert!(!merge(&[("a", 50)], &[("s", 45)], &[])?);
+    assert!(merge(&[("a", 80)], &[("s", 45)], &[])?);
+    // Exactly the margin is a clear winner, as in `rank`.
+    assert!(merge(&[("a", 55)], &[("s", 45)], &[])?);
+    // The best may be a set.
+    assert!(merge(&[("a", 10)], &[("s", 45)], &[])?);
+    // One candidate is a clear winner; none is not.
+    assert!(merge(&[], &[("s", 1)], &[])?);
+    assert!(!merge(&[], &[], &[])?);
+    Ok(())
+}
+
+#[test]
+fn an_unchecked_best_is_never_a_clear_winner_and_an_unchecked_runner_up_still_counts() -> TestResult
+{
+    let behaviour = BehaviourConfig::default();
+    let unchecked = ["s".to_owned()];
+    let top = merge_rankings(
+        ranking_of(&[("a", 10)])?,
+        ranking_of(&[("s", 90)])?,
+        &unchecked,
+        &behaviour,
+    );
+    assert_eq!(order(&top), ["s", "a"]);
+    assert!(!top.clear_winner, "80 ahead, but nothing vouches for it");
+    let second = merge_rankings(
+        ranking_of(&[("a", 90)])?,
+        ranking_of(&[("s", 10)])?,
+        &unchecked,
+        &behaviour,
+    );
+    assert!(second.clear_winner);
+    Ok(())
+}
+
+// ---- HTF-07 fix round: how many archive pages ------------------------------------------------
+
+/// Answers every archive search with a full page of a five-page result, each page one row of its
+/// own, and every video search with nothing; records the `(file type, page)` of every search.
+struct DeepArchives {
+    asked: Mutex<Vec<(FileType, u32)>>,
+}
+
+#[async_trait]
+impl SearchBackend for DeepArchives {
+    async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.push((q.file_type, q.page));
+        }
+        if q.file_type != FileType::Archive {
+            return Ok(page_of(Vec::new()));
+        }
+        let rows = set_rows(&format!("Deep.Set.Page{}", q.page), 1, 1.0);
+        let n = rows.len();
+        serde_json::from_value(json!({
+            "sid": "s", "results": n * 5, "numPages": 5, "page": q.page, "perPage": 1,
+            "returned": n, "downURL": "http://127.0.0.1:1/dl", "dlFarm": "auto",
+            "dlPort": 443, "data": rows,
+        }))
+        .map_err(|e| CoreError::EasynewsRequest {
+            message: e.to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_archive_search_asks_pages_one_to_three_while_the_pages_are_full() -> TestResult {
+    let search = DeepArchives {
+        asked: Mutex::new(Vec::new()),
+    };
+    let (request, prefs, behaviour) = (request(), prefs()?, BehaviourConfig::default());
+    let case = Case {
+        request: &request,
+        facts: None,
+        prefs: &prefs,
+        behaviour: &behaviour,
+        bar: Bar::P1080,
+        max_step: Step::Archives,
+    };
+    climb_with(&search, None, &case, 1, None, &mut |_| {}).await?;
+    let asked = search.asked.lock().map(|a| a.clone()).unwrap_or_default();
+    let archive_pages: Vec<u32> = asked
+        .iter()
+        .filter(|(t, _)| *t == FileType::Archive)
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(archive_pages, [1, 2, 3], "{asked:?}");
+    let video_pages: Vec<u32> = asked
+        .iter()
+        .filter(|(t, _)| *t != FileType::Archive)
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(
+        video_pages,
+        [1],
+        "the video steps keep the caller's one page"
+    );
     Ok(())
 }

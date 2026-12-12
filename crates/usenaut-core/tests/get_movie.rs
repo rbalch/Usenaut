@@ -2193,7 +2193,9 @@ async fn nothing_on_tmdb_and_a_down_llm_keeps_the_request_names_and_says_both() 
     assert!(s.banners.contains(&NOT_FOUND.to_owned()), "{:?}", s.banners);
     assert!(s.banners.contains(&OFFLINE.to_owned()), "{:?}", s.banners);
     assert!(!s.title_swapped());
-    assert_eq!(r.search.queries(), ["dune prat two"]);
+    // Nothing the search found matches the typed title, so step 3 searches archives for the same
+    // words: every search is for the request's own words.
+    assert_eq!(r.search.queries(), ["dune prat two", "dune prat two"]);
     Ok(())
 }
 
@@ -2203,7 +2205,7 @@ async fn nothing_on_tmdb_with_the_llm_disabled_says_only_that() -> TestResult {
     let r = tmdb_rig("", dune_page()?, None, &meta)?;
     let s = start(&r, "dune prat two", Authorisation::Asked).await?;
     assert_eq!(s.banners, [NOT_FOUND]);
-    assert_eq!(r.search.queries(), ["dune prat two"]);
+    assert_eq!(r.search.queries(), ["dune prat two", "dune prat two"]);
     assert_eq!(meta.queries(), [("dune prat two".to_owned(), None)]);
     Ok(())
 }
@@ -2519,4 +2521,967 @@ async fn history_finds_a_film_whose_typed_year_tmdb_later_fixed() -> TestResult 
         assert_eq!(r.transport.fetches(), 0, "nothing downloads");
     }
     Ok(())
+}
+
+// ---- HTF-07: the full ladder in get ----------------------------------------------------------
+
+mod full_ladder {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use usenaut_core::download::{FetchRequest, FetchedFile, Transport};
+    use usenaut_core::easynews::{FileType, SearchBackend, SearchQuery};
+    use usenaut_core::error::Result as CoreResult;
+    use usenaut_core::ladder::{Provenance, Step};
+    use usenaut_core::metadata::{AltTitle, Episode, FilmFacts, ShowMatch};
+    use usenaut_core::prefs::Bar;
+
+    use super::*;
+
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const STEP_1: &str = "transformers revenge of the fallen";
+    const RUNTIME_SECS: u64 = 9000;
+    const TRYIT: [&str; 3] = [
+        "tryit.rar.movie.part1.rar",
+        "tryit.rar.movie.part2.rar",
+        "tryit.rar.movie.part3.rar",
+    ];
+
+    // ---- fakes -------------------------------------------------------------------------------
+
+    /// Answers each `(query, kind)` with its rows and any other search with an empty page;
+    /// records every search. A page's `downURL` names the search that made it.
+    struct LadderSearch {
+        routes: Vec<(String, FileType, Vec<Value>)>,
+        calls: Mutex<Vec<(String, FileType)>>,
+    }
+
+    impl LadderSearch {
+        fn new(video: Vec<(&str, Vec<Value>)>, archive: Vec<(&str, Vec<Value>)>) -> Self {
+            let mut routes = Vec::new();
+            for (q, rows) in video {
+                routes.push((q.to_lowercase(), FileType::Video, rows));
+            }
+            for (q, rows) in archive {
+                routes.push((q.to_lowercase(), FileType::Archive, rows));
+            }
+            Self {
+                routes,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, FileType)> {
+            self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        }
+    }
+
+    fn farm(text: &str, file_type: FileType) -> String {
+        let kind = if file_type == FileType::Archive {
+            "archive"
+        } else {
+            "video"
+        };
+        format!(
+            "https://farm.invalid/{kind}/{}",
+            text.to_lowercase().replace(' ', "-")
+        )
+    }
+
+    #[async_trait]
+    impl SearchBackend for LadderSearch {
+        async fn search(&self, q: &SearchQuery) -> CoreResult<SearchPage> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push((q.text.clone(), q.file_type));
+            }
+            let wanted = q.text.to_lowercase();
+            let rows = self
+                .routes
+                .iter()
+                .find(|(query, t, _)| *query == wanted && *t == q.file_type)
+                .map(|(_, _, rows)| rows.clone())
+                .unwrap_or_default();
+            let n = rows.len();
+            serde_json::from_value(json!({
+                "sid": "s", "results": n, "numPages": 1, "page": 1, "perPage": 250,
+                "returned": n, "downURL": farm(&q.text, q.file_type), "dlFarm": "auto",
+                "dlPort": 443, "data": rows,
+            }))
+            .map_err(|e| CoreError::EasynewsRequest {
+                message: e.to_string(),
+            })
+        }
+    }
+
+    /// Records every fetch; serves a committed RAR volume's bytes when the file name is one,
+    /// else four bytes. The first fetch of `stale_once` fails with a stale signature.
+    struct LadderTransport {
+        seen: Mutex<Vec<(String, String)>>,
+        stale_once: Mutex<Option<String>>,
+    }
+
+    impl LadderTransport {
+        fn urls(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .map(|s| s.iter().map(|(u, _)| u.clone()).collect())
+                .unwrap_or_default()
+        }
+
+        fn files(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .map(|s| s.iter().map(|(_, f)| f.clone()).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for LadderTransport {
+        async fn fetch(
+            &self,
+            req: FetchRequest,
+            _progress: ProgressSink,
+        ) -> CoreResult<FetchedFile> {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push((req.url.expose().to_owned(), req.file_name.clone()));
+            }
+            let stale = self
+                .stale_once
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take_if(|f| *f == req.file_name));
+            if stale.is_some() {
+                return Err(CoreError::AuthOrStaleSig);
+            }
+            let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rar")
+                .join(&req.file_name);
+            let bytes = std::fs::read(from).unwrap_or_else(|_| b"fake".to_vec());
+            let io = |path: &Path| {
+                let path = path.to_path_buf();
+                move |source| CoreError::Io { path, source }
+            };
+            std::fs::create_dir_all(&req.dest_dir).map_err(io(&req.dest_dir))?;
+            let path = req.dest_dir.join(&req.file_name);
+            std::fs::write(&path, &bytes).map_err(io(&path))?;
+            Ok(FetchedFile {
+                path,
+                bytes: bytes.len() as u64,
+            })
+        }
+    }
+
+    /// A TMDB that knows one film, with its facts, and counts the questions it is asked.
+    struct LadderMeta {
+        movie: MovieMatch,
+        facts: FilmFacts,
+        finds: AtomicUsize,
+        facts_asked: AtomicUsize,
+        /// Set to make `film_facts` fail, as TMDB does when its details are down.
+        facts_fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl MetadataProvider for LadderMeta {
+        async fn find_show(&self, _: &str, _: Option<u16>) -> CoreResult<Vec<ShowMatch>> {
+            Ok(Vec::new())
+        }
+        async fn episodes(&self, _: u32, _: u32) -> CoreResult<Vec<Episode>> {
+            Ok(Vec::new())
+        }
+        async fn seasons(&self, _: u32) -> CoreResult<Vec<u32>> {
+            Ok(Vec::new())
+        }
+        async fn latest_aired_season(&self, _: u32) -> CoreResult<Option<u32>> {
+            Ok(None)
+        }
+        async fn find_movie(&self, _: &str, _: Option<u16>) -> CoreResult<Option<Vec<MovieMatch>>> {
+            self.finds.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(vec![self.movie.clone()]))
+        }
+        async fn film_facts(&self, _: u32) -> CoreResult<Option<FilmFacts>> {
+            self.facts_asked.fetch_add(1, Ordering::SeqCst);
+            if self.facts_fail.load(Ordering::SeqCst) {
+                return Err(CoreError::Unsupported {
+                    what: "tmdb details are down".to_owned(),
+                });
+            }
+            Ok(Some(self.facts.clone()))
+        }
+    }
+
+    fn film(
+        title: &str,
+        year: u16,
+        runtime: Option<u32>,
+        alternatives: &[&str],
+    ) -> Arc<LadderMeta> {
+        Arc::new(LadderMeta {
+            movie: MovieMatch {
+                tmdb_id: 8373,
+                title: title.to_owned(),
+                year: Some(year),
+                popularity: 1.0,
+                runtime_mins: runtime,
+            },
+            facts: FilmFacts {
+                tmdb_id: 8373,
+                title: title.to_owned(),
+                year: Some(year),
+                runtime_mins: runtime,
+                imdb_id: None,
+                original_title: title.to_owned(),
+                original_language: "en".to_owned(),
+                alternative_titles: alternatives
+                    .iter()
+                    .map(|t| AltTitle {
+                        country: "US".to_owned(),
+                        title: (*t).to_owned(),
+                    })
+                    .collect(),
+                collection: Vec::new(),
+            },
+            finds: AtomicUsize::new(0),
+            facts_asked: AtomicUsize::new(0),
+            facts_fail: AtomicBool::new(false),
+        })
+    }
+
+    fn rotf() -> Arc<LadderMeta> {
+        film(
+            "Transformers: Revenge of the Fallen",
+            2009,
+            Some(150),
+            &["Transformers 2"],
+        )
+    }
+
+    // ---- rows --------------------------------------------------------------------------------
+
+    fn video(name: &str, hash: &str, gib: f64, runtime: Option<u64>, width: u32) -> Value {
+        let mut row = json!({
+            "hash": hash, "fn": name, "extension": ".mkv",
+            "rawSize": (gib * GIB) as u64,
+            "xres": width, "yres": width * 9 / 16, "alangs": ["eng"], "sig": "s",
+            "passwd": false, "virus": false, "type": "VIDEO",
+        });
+        if let Some(secs) = runtime {
+            row["runtime"] = json!(secs);
+        }
+        row
+    }
+
+    fn junk() -> Value {
+        video(
+            "Transformers.Revenge.of.the.Fallen.2009.480p.DVDRip.XviD-GRP",
+            "junk",
+            1.4,
+            Some(RUNTIME_SECS),
+            640,
+        )
+    }
+
+    fn weak_two() -> Value {
+        video(
+            "Transformers.2.2009.480p.DVDRip.XviD-GRP",
+            "weak-two",
+            1.4,
+            Some(RUNTIME_SECS),
+            640,
+        )
+    }
+
+    fn good_row() -> Value {
+        video(
+            "Transformers.Revenge.of.the.Fallen.2009.1080p.WEB-DL.x264-GRP",
+            "good",
+            9.0,
+            Some(RUNTIME_SECS),
+            1920,
+        )
+    }
+
+    /// The volumes of one RAR set, `total_gib` in all; the first volume's hash is `<name>-0`.
+    fn set_rows(name: &str, volumes: usize, total_gib: f64) -> Vec<Value> {
+        (0..volumes)
+            .map(|i| {
+                let ext = if i == 0 {
+                    ".rar".to_owned()
+                } else {
+                    format!(".r{:02}", i - 1)
+                };
+                archive_row(
+                    name,
+                    &ext,
+                    &format!("{name}-{i}"),
+                    (total_gib * GIB / volumes as f64) as u64,
+                )
+            })
+            .collect()
+    }
+
+    fn archive_row(name: &str, ext: &str, hash: &str, size: u64) -> Value {
+        json!({
+            "hash": hash, "fn": name, "extension": ext, "rawSize": size,
+            "runtime": 0, "xres": 0, "yres": 0, "vcodec": "NONE", "alangs": null,
+            "passwd": false, "virus": false, "poster": "poster@example.com",
+            "subject": format!("\"{name}{ext}\" yEnc (1/1)"), "ts": 1_700_000_000,
+            "type": "ARCHIVE", "sig": "s",
+        })
+    }
+
+    /// The three volumes of the committed RAR5 set `tryit.rar.movie`, as the real sizes.
+    fn tryit_volumes() -> Result<Vec<Value>, Box<dyn Error>> {
+        TRYIT
+            .iter()
+            .map(|file| {
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/rar")
+                    .join(file);
+                let size = std::fs::metadata(p)?.len();
+                let (name, ext) = file.rsplit_once('.').ok_or("no extension")?;
+                Ok(archive_row(
+                    name,
+                    &format!(".{ext}"),
+                    &format!("hash-{file}"),
+                    size,
+                ))
+            })
+            .collect()
+    }
+
+    // ---- the rig -----------------------------------------------------------------------------
+
+    struct LRig {
+        app: Usenaut,
+        search: Arc<LadderSearch>,
+        transport: Arc<LadderTransport>,
+        meta: Arc<LadderMeta>,
+        tmp: tempfile::TempDir,
+    }
+
+    fn lrig(
+        extra: &str,
+        search: LadderSearch,
+        meta: Arc<LadderMeta>,
+        llm: Option<Arc<dyn LlmClient>>,
+        stale_once: Option<&str>,
+    ) -> Result<LRig, Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let config = Config::from_toml_str(&format!(
+            "[downloads]\nmovies = \"{}/movies\"\n{extra}",
+            tmp.path().display()
+        ))?;
+        let secrets = Secrets {
+            easynews: EasynewsCredentials {
+                username: "tester".to_owned(),
+                password: Secret::new("pw-SENTINEL"),
+            },
+            tmdb_api_key: None,
+            indexer_api_key: None,
+        };
+        let search = Arc::new(search);
+        let transport = Arc::new(LadderTransport {
+            seen: Mutex::new(Vec::new()),
+            stale_once: Mutex::new(stale_once.map(str::to_owned)),
+        });
+        let app = Usenaut::new(
+            config,
+            secrets,
+            VideoPrefs::defaults()?,
+            Deps {
+                search: search.clone(),
+                transport: transport.clone(),
+                clock: Arc::new(FakeClock::new(1)),
+                home: tmp.path().join("home"),
+                llm,
+                metadata: meta.clone(),
+            },
+        )
+        .with_bar(Some(Bar::P1080));
+        Ok(LRig {
+            app,
+            search,
+            transport,
+            meta,
+            tmp,
+        })
+    }
+
+    async fn begin(r: &LRig, text: &str, auth: Authorisation) -> Result<Session, Box<dyn Error>> {
+        Ok(r.app.start_get(text, auth, noop()).await?.into_session()?)
+    }
+
+    fn steps_of(s: &Session) -> Vec<&str> {
+        s.steps().iter().map(|r| r.step.as_str()).collect()
+    }
+
+    fn index_of(s: &Session, hash: &str) -> Result<usize, Box<dyn Error>> {
+        s.shortlist
+            .iter()
+            .position(|c| c.candidate.row.hash == hash)
+            .ok_or_else(|| format!("no {hash} in {:?}", names(s)).into())
+    }
+
+    fn phrases(list: &[&str]) -> Arc<dyn LlmClient> {
+        let answer = json!({ "phrases": list });
+        Arc::new(FakeLlm::new(move |call| {
+            if call.schema_name == "title_phrases" {
+                Ok(answer.clone())
+            } else {
+                Err(fake_llm::unreachable_error())
+            }
+        }))
+    }
+
+    // ---- the tests ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_shortlist_mixes_video_rows_and_sets_and_nothing_meeting_the_bar_still_shows_it()
+    -> TestResult {
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![(STEP_1, vec![junk()])],
+                vec![(
+                    STEP_1,
+                    set_rows(
+                        "Transformers.Revenge.of.the.Fallen.2009.WEB-DL.x264-GRP",
+                        3,
+                        5.0,
+                    ),
+                )],
+            ),
+            rotf(),
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        assert_eq!(s.state, State::Choosing);
+        let sets = s
+            .shortlist
+            .iter()
+            .filter(|c| c.candidate.archive.is_some())
+            .count();
+        assert_eq!((sets, s.shortlist.len() - sets), (1, 1), "{:?}", names(&s));
+        assert_eq!(steps_of(&s), ["1", "2a", "2a", "3"]);
+        assert_eq!(
+            s.bar_report().lines()[0],
+            "nothing meets your 1080p bar",
+            "the shortlist is still shown, with the bar's verdict"
+        );
+        let at = s
+            .shortlist
+            .iter()
+            .position(|c| c.candidate.archive.is_some())
+            .ok_or("no set")?;
+        assert_eq!(
+            s.provenance(at).map(Provenance::kind),
+            Some("archive"),
+            "a set says it came from an archive search"
+        );
+        assert!(!s.unchecked(at));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn picking_a_set_unpacks_it_from_the_page_and_query_that_found_it() -> TestResult {
+        // The film's short title plus its year (`tryit rar movie 2009`) finds a video row, and
+        // the archive search for that query finds the set: its own name is no title of the film.
+        let meta = film("Tryit Rar Movie: The Sequel", 2009, None, &[]);
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![(
+                    "tryit rar movie 2009",
+                    vec![video(
+                        "Tryit.Rar.Movie.2009.480p.DVDRip.XviD-GRP",
+                        "tryit-video",
+                        1.4,
+                        None,
+                        640,
+                    )],
+                )],
+                vec![("tryit rar movie 2009", tryit_volumes()?)],
+            ),
+            meta,
+            None,
+            None,
+        )?;
+        let mut s = begin(&r, "tryit rar movie the sequel", Authorisation::Asked).await?;
+        let at = index_of(&s, "hash-tryit.rar.movie.part1.rar")?;
+        assert!(s.shortlist[at].candidate.archive.is_some());
+        let before = r.search.calls().len();
+        r.app.act(&mut s, Action::Pick(at), noop()).await?;
+        let State::Done(path) = &s.state else {
+            return Err(format!("expected Done, got {:?}", s.state).into());
+        };
+        assert_eq!(
+            std::fs::read(path)?,
+            (0..262_144_u64)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>()
+        );
+        assert_eq!(r.transport.files(), TRYIT.map(str::to_owned).to_vec());
+        assert!(
+            r.transport
+                .urls()
+                .iter()
+                .all(|u| u.starts_with("https://farm.invalid/archive/tryit-rar-movie-2009/")),
+            "{:?}",
+            r.transport.urls()
+        );
+        assert_eq!(
+            r.search.calls().len(),
+            before,
+            "no stale sig, no new search"
+        );
+        assert!(!r.tmp.path().join("movies/.usenaut-partial").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stale_sig_on_a_set_searches_its_archive_query_again_not_step_1s() -> TestResult {
+        let meta = film("Tryit Rar Movie: The Sequel", 2009, None, &[]);
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![(
+                    "tryit rar movie 2009",
+                    vec![video(
+                        "Tryit.Rar.Movie.2009.480p.DVDRip.XviD-GRP",
+                        "tryit-video",
+                        1.4,
+                        None,
+                        640,
+                    )],
+                )],
+                vec![("tryit rar movie 2009", tryit_volumes()?)],
+            ),
+            meta,
+            None,
+            Some(TRYIT[0]),
+        )?;
+        let mut s = begin(&r, "tryit rar movie the sequel", Authorisation::Asked).await?;
+        let at = index_of(&s, "hash-tryit.rar.movie.part1.rar")?;
+        let before = r.search.calls().len();
+        r.app.act(&mut s, Action::Pick(at), noop()).await?;
+        assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+        assert_eq!(
+            r.search.calls()[before..],
+            [("tryit rar movie 2009".to_owned(), FileType::Archive)],
+            "the set's own query, for archives"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_row_found_by_2a_downloads_from_2as_page_and_one_found_by_step_1_from_step_1s()
+    -> TestResult {
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![
+                    (STEP_1, vec![junk()]),
+                    ("transformers 2 2009", vec![weak_two()]),
+                ],
+                vec![],
+            ),
+            rotf(),
+            None,
+            None,
+        )?;
+        let mut s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        let two = index_of(&s, "weak-two")?;
+        r.app.act(&mut s, Action::Pick(two), noop()).await?;
+        let urls = r.transport.urls();
+        assert_eq!(urls.len(), 1);
+        assert!(
+            urls[0].starts_with("https://farm.invalid/video/transformers-2-2009/"),
+            "{}",
+            urls[0]
+        );
+
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![
+                    (STEP_1, vec![junk()]),
+                    ("transformers 2 2009", vec![weak_two()]),
+                ],
+                vec![],
+            ),
+            rotf(),
+            None,
+            None,
+        )?;
+        let mut s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        let one = index_of(&s, "junk")?;
+        r.app.act(&mut s, Action::Pick(one), noop()).await?;
+        assert!(
+            r.transport.urls()[0]
+                .starts_with("https://farm.invalid/video/transformers-revenge-of-the-fallen/"),
+            "{:?}",
+            r.transport.urls()
+        );
+        Ok(())
+    }
+
+    const AUTO: &str = "[behaviour]\non_clear_winner = \"auto\"\n";
+    const BELOW: &str = "--yes ignored: the best pick is below your 1080p bar";
+
+    #[tokio::test]
+    async fn yes_takes_a_clear_winner_only_when_it_meets_the_bar() -> TestResult {
+        // One row, 480p: a clear winner, but not at the 1080p bar.
+        let r = lrig(
+            AUTO,
+            LadderSearch::new(vec![(STEP_1, vec![junk()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::PreAuthorised,
+        )
+        .await?;
+        assert_eq!(s.state, State::Choosing);
+        assert_eq!(r.transport.urls().len(), 0, "nothing downloads");
+        assert!(s.banners.contains(&BELOW.to_owned()), "{:?}", s.banners);
+        assert_eq!(s.shortlist.len(), 1, "it is asked, with the shortlist");
+        assert!(s.yes_explained());
+
+        // The same at the bar downloads, and says nothing of --yes.
+        let r = lrig(
+            AUTO,
+            LadderSearch::new(vec![(STEP_1, vec![good_row()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::PreAuthorised,
+        )
+        .await?;
+        assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+        assert_eq!(r.transport.urls().len(), 1);
+        assert!(!s.banners.iter().any(|b| b.starts_with("--yes ignored")));
+        assert!(!s.yes_explained());
+
+        // Nobody said yes: no note, and no download.
+        let r = lrig(
+            AUTO,
+            LadderSearch::new(vec![(STEP_1, vec![junk()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        assert!(!s.banners.contains(&BELOW.to_owned()));
+        assert_eq!(r.transport.urls().len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_llm_phrase_row_with_no_runtime_is_never_preselected_nor_the_clear_winner()
+    -> TestResult {
+        let unchecked = video("ROTF.2009.1080p.WEB-DL.x264-GRP", "rotf", 9.0, None, 1920);
+        let r = lrig(
+            AUTO,
+            LadderSearch::new(
+                vec![(STEP_1, vec![junk()]), ("rotf 2009", vec![unchecked])],
+                vec![],
+            ),
+            rotf(),
+            Some(phrases(&["rotf 2009"])),
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::PreAuthorised,
+        )
+        .await?;
+        assert_eq!(steps_of(&s).iter().filter(|x| **x == "2b").count(), 1);
+        let top = &s.shortlist[0];
+        assert_eq!(top.candidate.row.hash, "rotf", "it outscores the 480p row");
+        assert!(s.unchecked(0));
+        assert!(!s.unchecked(index_of(&s, "junk")?));
+        assert_eq!(s.preselected, None);
+        assert_eq!(
+            s.state,
+            State::Choosing,
+            "not even --yes with auto takes it"
+        );
+        assert_eq!(r.transport.urls().len(), 0);
+        assert!(matches!(
+            s.provenance(0),
+            Some(Provenance::LlmPhrase(q)) if q == "rotf 2009"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_film_is_resolved_once_and_its_facts_fetched_once_however_far_the_ladder_climbs()
+    -> TestResult {
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![(STEP_1, vec![junk()]), ("rotf 2009", vec![weak_two()])],
+                vec![],
+            ),
+            rotf(),
+            Some(phrases(&["rotf 2009"])),
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        assert!(steps_of(&s).contains(&"2b") && steps_of(&s).contains(&"3"));
+        assert_eq!(r.meta.finds.load(Ordering::SeqCst), 1);
+        assert_eq!(r.meta.facts_asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.search.calls()[0],
+            (STEP_1.to_owned(), FileType::Video),
+            "step 1 searches TMDB's canonical title"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_step_title_is_todays_single_search() -> TestResult {
+        let r = lrig(
+            "",
+            LadderSearch::new(vec![(STEP_1, vec![junk()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let app = r.app.with_max_step(Step::Title);
+        let s = app
+            .start_get(
+                "transformers revenge of the fallen",
+                Authorisation::Asked,
+                noop(),
+            )
+            .await?
+            .into_session()?;
+        assert_eq!(steps_of(&s), ["1"]);
+        assert_eq!(
+            r.search.calls(),
+            [(STEP_1.to_owned(), FileType::Video)],
+            "one search"
+        );
+        Ok(())
+    }
+
+    // ---- HTF-07 fix round ----------------------------------------------------------------------
+
+    fn seed_rotf(db: &Path) -> TestResult {
+        History::open(db)?.record_download(&DownloadRecord {
+            at: "2026-11-01 20:15".to_owned(),
+            choice: None,
+            kind: MediaKind::Movie,
+            title: "Transformers: Revenge of the Fallen".to_owned(),
+            year: Some(2009),
+            season: None,
+            episode: None,
+            path: PathBuf::from("/old/Transformers Revenge of the Fallen (2009).mkv"),
+            size: 1,
+            release: "Transformers.old.mkv".to_owned(),
+            group: None,
+            score: 1,
+            breakdown: Vec::new(),
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_below_bar_pick_says_so_even_when_an_earlier_download_asks_first() -> TestResult {
+        let mut r = lrig(
+            AUTO,
+            LadderSearch::new(vec![(STEP_1, vec![junk()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let db = r.tmp.path().join("history.sqlite");
+        seed_rotf(&db)?;
+        r.app = r.app.with_history(History::open(&db)?);
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::PreAuthorised,
+        )
+        .await?;
+        assert!(s.previous.is_some(), "the earlier download is found");
+        assert!(s.banners.contains(&BELOW.to_owned()), "{:?}", s.banners);
+        assert!(s.yes_explained());
+        assert!(
+            !r.app.would_fetch_at_once(&s),
+            "a pick below the bar is not made for an adapter either"
+        );
+        assert_eq!(r.transport.urls().len(), 0);
+
+        // At the bar the same session would fetch at once, were it not for the earlier download.
+        let mut r = lrig(
+            AUTO,
+            LadderSearch::new(vec![(STEP_1, vec![good_row()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let db = r.tmp.path().join("history.sqlite");
+        seed_rotf(&db)?;
+        r.app = r.app.with_history(History::open(&db)?);
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::PreAuthorised,
+        )
+        .await?;
+        assert!(s.previous.is_some());
+        assert!(!s.banners.contains(&BELOW.to_owned()), "{:?}", s.banners);
+        assert!(r.app.would_fetch_at_once(&s));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_film_whose_details_cannot_be_read_says_what_the_climb_lost() -> TestResult {
+        let meta = rotf();
+        meta.facts_fail.store(true, Ordering::SeqCst);
+        let r = lrig(
+            "",
+            LadderSearch::new(vec![(STEP_1, vec![good_row()])], vec![]),
+            meta,
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the fallen",
+            Authorisation::Asked,
+        )
+        .await?;
+        let said = "metadata unavailable: TMDB's alternative titles could not be read, \
+                    variants use the film's title only";
+        assert_eq!(
+            s.banners.iter().filter(|b| b.as_str() == said).count(),
+            1,
+            "{:?}",
+            s.banners
+        );
+        assert!(
+            !s.banners
+                .iter()
+                .any(|b| b == "metadata unavailable: names from the request"),
+            "the names come from TMDB here: {:?}",
+            s.banners
+        );
+        assert_eq!(steps_of(&s), ["1"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn step_1_searches_the_title_tmdb_gave_not_the_typo_typed() -> TestResult {
+        let r = lrig(
+            "",
+            LadderSearch::new(vec![(STEP_1, vec![good_row()])], vec![]),
+            rotf(),
+            None,
+            None,
+        )?;
+        let s = begin(
+            &r,
+            "transformers revenge of the falen",
+            Authorisation::Asked,
+        )
+        .await?;
+        assert_eq!(
+            r.search.calls().first(),
+            Some(&(STEP_1.to_owned(), FileType::Video)),
+            "{:?}",
+            r.search.calls()
+        );
+        assert_eq!(steps_of(&s), ["1"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_volume_of_a_set_is_fetched_and_retried_from_the_search_that_returned_it()
+    -> TestResult {
+        // Parts 1 and 2 come back for the step-1 text, and all three for the variant; part 3 is
+        // returned only by the variant's archive search.
+        let volumes = tryit_volumes()?;
+        let meta = film("Tryit Rar Movie: The Sequel", 2009, None, &[]);
+        let r = lrig(
+            "",
+            LadderSearch::new(
+                vec![(
+                    "tryit rar movie 2009",
+                    vec![video(
+                        "Tryit.Rar.Movie.2009.480p.DVDRip.XviD-GRP",
+                        "tryit-video",
+                        1.4,
+                        None,
+                        640,
+                    )],
+                )],
+                vec![
+                    ("tryit rar movie the sequel", volumes[..2].to_vec()),
+                    ("tryit rar movie 2009", volumes.clone()),
+                ],
+            ),
+            meta,
+            None,
+            Some(TRYIT[2]),
+        )?;
+        let mut s = begin(&r, "tryit rar movie the sequel", Authorisation::Asked).await?;
+        let at = index_of(&s, "hash-tryit.rar.movie.part1.rar")?;
+        let before = r.search.calls().len();
+        r.app.act(&mut s, Action::Pick(at), noop()).await?;
+        assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+        assert_eq!(
+            r.search.calls()[before..],
+            [("tryit rar movie 2009".to_owned(), FileType::Archive)],
+            "part 3's own query, for archives, not the first volume's"
+        );
+        let urls = r.transport.urls();
+        assert!(
+            urls[0].starts_with("https://farm.invalid/archive/tryit-rar-movie-the-sequel/"),
+            "{urls:?}"
+        );
+        assert!(
+            urls[2].starts_with("https://farm.invalid/archive/tryit-rar-movie-2009/"),
+            "{urls:?}"
+        );
+        Ok(())
+    }
 }

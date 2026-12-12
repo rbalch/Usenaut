@@ -1,6 +1,7 @@
 //! Acceptance tests for HTF-03: RAR sets. `group_sets` and `rank_sets` over the captured
 //! archive fixtures and over synthetic rows. Nothing here reaches Easynews.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -79,6 +80,7 @@ fn rank(sets: &[ArchiveSet], video: &[Row], text: &str) -> Result<Ranking, Box<d
         &parse_request(text),
         &VideoPrefs::defaults()?,
         &BehaviourConfig::default(),
+        &HashMap::new(),
     ))
 }
 
@@ -658,6 +660,97 @@ fn a_multi_tag_in_the_posters_prefix_keeps_a_dub_from_being_dropped() -> TestRes
     assert!(
         reasons_of(&ranking, "Movie 720p")
             .is_some_and(|r| r.contains(&"no English audio".to_owned()))
+    );
+    Ok(())
+}
+
+// ---- HTF-07: a set may be named by the query that found it ----
+
+/// The first-volume hash of the set named `name`.
+fn first_hash(sets: &[ArchiveSet], name: &str) -> Result<String, Box<dyn Error>> {
+    Ok(set_named(sets, name)?
+        .volumes
+        .first()
+        .ok_or("a set with no volume")?
+        .hash
+        .clone())
+}
+
+#[test]
+fn a_set_passes_the_title_check_by_an_alias_of_its_own_and_only_then() -> TestResult {
+    let rows = vec![
+        vol("bdr-transformers2", ".rar", "p@x", 3.0, false)?,
+        vol("bdr-transformers2", ".r00", "p@x", 3.0, false)?,
+        vol("bdr-other-film", ".rar", "p@x", 3.0, false)?,
+    ];
+    let sets = group_sets(&rows).sets;
+    let text = "transformers revenge of the fallen";
+    let hash = first_hash(&sets, "bdr-transformers2")?;
+    let other = first_hash(&sets, "bdr-other-film")?;
+
+    // No alias: the film's own title is not in the name.
+    let plain = rank(&sets, &[], text)?;
+    assert_eq!(
+        reasons_of(&plain, "bdr-transformers2"),
+        Some(vec!["title mismatch".to_owned()])
+    );
+
+    // The query `transformers 2 2009` found it: `transformers 2` is in `bdrtransformers2`.
+    let mut aliases = HashMap::new();
+    aliases.insert(hash.clone(), vec!["transformers 2".to_owned()]);
+    let got = rank_sets(
+        &sets,
+        &[],
+        &parse_request(text),
+        &VideoPrefs::defaults()?,
+        &BehaviourConfig::default(),
+        &aliases,
+    );
+    let kept: Vec<&str> = got
+        .candidates
+        .iter()
+        .filter_map(|s| s.candidate.archive.as_ref().map(|a| a.name.as_str()))
+        .collect();
+    assert_eq!(kept, ["bdr-transformers2"]);
+    assert!(
+        reasons_of(&got, "bdr-other-film").is_some_and(|r| r == ["title mismatch"]),
+        "an alias is one set's own"
+    );
+
+    // An alias that is not in the name changes nothing; neither does one keyed to another set.
+    aliases.insert(hash, vec!["revenge fallen".to_owned()]);
+    aliases.insert(other, vec!["transformers 2".to_owned()]);
+    let got = rank_sets(
+        &sets,
+        &[],
+        &parse_request(text),
+        &VideoPrefs::defaults()?,
+        &BehaviourConfig::default(),
+        &aliases,
+    );
+    assert!(got.candidates.is_empty(), "{:?}", got.candidates.len());
+    Ok(())
+}
+
+#[test]
+fn an_alias_only_loosens_the_title_check_every_other_rule_still_applies() -> TestResult {
+    let rows = vec![vol("bdr-transformers2", ".rar", "p@x", 3.0, true)?];
+    let sets = group_sets(&rows).sets;
+    let hash = first_hash(&sets, "bdr-transformers2")?;
+    let aliases = HashMap::from([(hash, vec!["transformers 2".to_owned()])]);
+    let got = rank_sets(
+        &sets,
+        &[],
+        &parse_request("transformers revenge of the fallen"),
+        &VideoPrefs::defaults()?,
+        &BehaviourConfig::default(),
+        &aliases,
+    );
+    assert!(got.candidates.is_empty());
+    assert_eq!(
+        reasons_of(&got, "bdr-transformers2"),
+        Some(vec!["passworded".to_owned()]),
+        "the alias removed the title reason and only that"
     );
     Ok(())
 }

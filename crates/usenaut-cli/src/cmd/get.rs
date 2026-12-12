@@ -22,6 +22,7 @@ use usenaut_core::get::{
     State, Usenaut,
 };
 use usenaut_core::history::{History, PickedBy, PreviousDownload};
+use usenaut_core::ladder::{Provenance, Step};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::{Bar, VideoPrefs};
 use usenaut_core::secrets::Secrets;
@@ -74,6 +75,10 @@ pub struct Args {
     /// downloaded and unpacked; movies only.
     #[arg(long = "type", value_enum, default_value_t = Kind::Video)]
     kind: Kind,
+    /// Search the film's own title only: do not try its other titles, the LLM's phrases or RAR
+    /// sets when it is not found.
+    #[arg(long)]
+    no_dig: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -90,6 +95,8 @@ struct Ctx {
     cancel: CancelHandle,
     /// The stages of a RAR set (`volume 2 of 5`, `unpacking`), as the core reports them.
     notes: Mutex<UnboundedReceiver<String>>,
+    /// The lines of the title ladder's steps, as the core reports them while it climbs.
+    steps: Mutex<UnboundedReceiver<String>>,
 }
 
 impl Ctx {
@@ -235,6 +242,7 @@ fn execute(
     )
     .map_err(Stop::failed)?;
     let (notes_tx, notes_rx) = unbounded_channel::<String>();
+    let (steps_tx, steps_rx) = unbounded_channel::<String>();
     let file_type = match args.kind {
         Kind::Video => FileType::Video,
         Kind::Archive => FileType::Archive,
@@ -242,9 +250,18 @@ fn execute(
     let app = Usenaut::new(config, secrets, prefs, deps)
         .with_bar(args.bar)
         .with_file_type(file_type)
+        .with_max_step(if args.no_dig {
+            Step::Title
+        } else {
+            Step::Archives
+        })
         .with_notes(Arc::new(move |line| {
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = notes_tx.send(line);
+        }))
+        .with_step_notes(Arc::new(move |line| {
+            // Ignored on purpose: the receiver only goes away when the command is over.
+            let _ = steps_tx.send(printable(&line));
         }));
     let ctx = Ctx {
         on_clear_winner,
@@ -255,6 +272,7 @@ fn execute(
         input_is_tty: terminals.input,
         cancel,
         notes: Mutex::new(notes_rx),
+        steps: Mutex::new(steps_rx),
     };
     // History is a convenience: without it `get` carries on, saying so once.
     let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
@@ -290,8 +308,9 @@ async fn drive(
     };
     let started = ctx
         .ask
-        .during(
+        .during_with(
             err,
+            Some(&ctx.steps),
             with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
                 app.start_get(&text, auth, sink)
             }),
@@ -314,6 +333,7 @@ async fn drive(
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
         write_banners(&session, out);
+        write_steps(&session, out);
         return finish(&session, out);
     }
     // What history says was fetched before. It always needs a "yes" of its own: `--yes`
@@ -336,6 +356,7 @@ async fn drive(
         if earlier.is_some() && args.redownload && app.would_fetch_at_once(&session) {
             // `start_get` never fetches at once on a hit, so this is the pick it would have made.
             write_banners(&session, out);
+            write_steps(&session, out);
             pick(app, &mut session, 0, PickedBy::Auto, ctx, out).await?;
             ctx.note_session(&session, err);
             return finish(&session, out);
@@ -348,12 +369,15 @@ async fn drive(
                 OnClearWinner::Auto => "there is no clear winner",
             }
         };
-        // A swapped title says its own reason, as a banner, and that is the only one.
-        if !session.title_swapped() {
+        // A swapped title or a pick below the bar says its own reason, as a banner, and that is
+        // the only generic one; an earlier download is still said, since `--redownload` is
+        // what the user must then pass.
+        if !session.yes_explained() || (earlier.is_some() && !args.redownload) {
             let _ = writeln!(err, "usenaut: --yes ignored: {why}");
         }
     }
     write_banners(&session, out);
+    write_steps(&session, out);
     write_shortlist(&session, out);
 
     if let Some(n) = args.pick {
@@ -712,6 +736,14 @@ fn write_banners(session: &Session, out: &mut dyn Write) {
     }
 }
 
+/// What each step of the title ladder found, once more, above the shortlist.
+fn write_steps(session: &Session, out: &mut dyn Write) {
+    let bar = session.bar_report().bar;
+    for step in session.steps() {
+        let _ = writeln!(out, "{}", printable(&step.line(bar)));
+    }
+}
+
 /// The page on show as `search` prints its rows, each ending in its grade, with `▶` on the
 /// preselected one, then what the whole ranking says about the quality bar.
 fn write_shortlist(session: &Session, out: &mut dyn Write) {
@@ -728,6 +760,12 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
         // Model output: shown as data, with control and format (Cf) characters replaced.
         if let Some(reason) = session.reason(i) {
             let _ = writeln!(out, "      LLM: {}", printable(reason));
+        }
+        // A row an LLM phrase found says so: with no runtime of its own, nothing vouches for it.
+        if session.unchecked(i) {
+            let _ = writeln!(out, "      LLM phrase, runtime unchecked");
+        } else if matches!(session.provenance(i), Some(Provenance::LlmPhrase(_))) {
+            let _ = writeln!(out, "      found by an LLM phrase");
         }
     }
     for line in session.bar_report().lines() {

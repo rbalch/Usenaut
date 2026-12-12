@@ -64,6 +64,23 @@ pub fn title_variants(
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
 ) -> Vec<(String, Provenance)> {
+    title_variants_after(
+        facts,
+        request,
+        prefs,
+        behaviour,
+        &query_text(&search_text(request)),
+    )
+}
+
+/// As [`title_variants`] when the first search is `first`, which is never a variant.
+pub(super) fn title_variants_after(
+    facts: Option<&FilmFacts>,
+    request: &Request,
+    prefs: &VideoPrefs,
+    behaviour: &BehaviourConfig,
+    first: &str,
+) -> Vec<(String, Provenance)> {
     let (canonical, year) = match facts {
         Some(f) => (f.title.as_str(), f.year),
         None => (request.title.as_str(), request.year),
@@ -85,7 +102,7 @@ pub fn title_variants(
             wanted.push((format!("{short} {year}"), true));
         }
     }
-    let mut seen: HashSet<String> = HashSet::from([query_text(&search_text(request))]);
+    let mut seen: HashSet<String> = HashSet::from([first.to_owned()]);
     wanted
         .into_iter()
         .filter(|(text, _)| !text.is_empty() && seen.insert(text.clone()))
