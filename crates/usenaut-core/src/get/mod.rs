@@ -39,7 +39,7 @@ use crate::metadata::{
     normalise_title,
 };
 use crate::paths::expand_tilde;
-use crate::prefs::{Bar, VideoPrefs};
+use crate::prefs::{Bar, VideoPrefs, Weights};
 use crate::rank::{
     BarReport, Grade, Ranking, Scored, apply_advice, bar_report, effective_bar, grade, near_ties,
     rank_archive_rows,
@@ -331,6 +331,12 @@ impl Session {
         self.advice.as_ref()?.reason_for(rank)
     }
 
+    /// The LLM's reason for suspecting row `index` of the page on show, when it did.
+    pub fn suspicious(&self, index: usize) -> Option<&str> {
+        let rank = self.search.offset.checked_add(index)?;
+        self.advice.as_ref()?.suspicious_for(rank)
+    }
+
     /// Say once that the LLM failed, worded by that first failure, ahead of the other
     /// banners. `Disabled` is the user's choice and says nothing.
     fn note_llm_failure(&mut self, reason: RulesOnlyReason, ignored: Option<&str>) {
@@ -395,6 +401,7 @@ pub async fn advised(
     llm: Option<&dyn LlmClient>,
     ranking: Ranking,
     behaviour: &BehaviourConfig,
+    weights: &Weights,
 ) -> (Ranking, Option<Advice>) {
     let near = near_ties(
         &ranking,
@@ -405,7 +412,8 @@ pub async fn advised(
         return (ranking, None);
     }
     let advice = advise(llm, &near).await;
-    (apply_advice(ranking, &advice), Some(advice))
+    let (ranking, advice) = apply_advice(ranking, &advice, weights.suspicious);
+    (ranking, Some(advice))
 }
 
 impl Usenaut {
@@ -868,7 +876,7 @@ impl Usenaut {
         llm: Option<&dyn LlmClient>,
         ranking: Ranking,
     ) -> (Ranking, Option<Advice>) {
-        advised(llm, ranking, &self.config.behaviour).await
+        advised(llm, ranking, &self.config.behaviour, &self.prefs.weights).await
     }
 
     /// Re-rank the rows already found with `text`'s limits added, then re-advise.

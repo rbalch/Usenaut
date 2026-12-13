@@ -1733,6 +1733,7 @@ async fn near_ties_are_sent_in_one_call_and_a_valid_reorder_is_shown_with_its_re
             source: AdviceSource::Llm,
             order: vec![1, 0],
             reasons: vec!["B reason".to_owned(), "A reason".to_owned()],
+            suspicious: vec![None, None],
         })
     );
     assert_eq!(s.reason(0), Some("B reason"));
@@ -1751,6 +1752,33 @@ async fn near_ties_are_sent_in_one_call_and_a_valid_reorder_is_shown_with_its_re
         .await?
         .into_session()?;
     assert_eq!(prompt_ids(&fake.calls()[0].user)?, ["c1", "c2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_flagged_near_tie_sinks_and_the_session_keeps_its_reason_and_flag_with_the_row()
+-> TestResult {
+    let answer = json!({"picks": [
+        {"id": "c2", "reason": "B reason", "suspicious": "fake: .exe inside"},
+        {"id": "c1", "reason": "A reason", "suspicious": null}]});
+    let fake = Arc::new(FakeLlm::by_schema(None, Some(answer)));
+    let r = llm_rig(&margin(20), &fake)?;
+    let s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    // c2 is ildragonero2: it is flagged, so it sinks below Kebab even though advised first.
+    assert_eq!(names(&s), [KEBAB, ILD, "Dune - Part two"]);
+    assert_eq!(
+        s.shortlist[1].score, 22,
+        "37 less the default penalty of 15"
+    );
+    assert_eq!(s.reason(0), Some("A reason"));
+    assert_eq!(s.reason(1), Some("B reason"));
+    assert_eq!(s.suspicious(0), None);
+    assert_eq!(s.suspicious(1), Some("fake: .exe inside"));
+    assert_eq!(s.suspicious(2), None);
     Ok(())
 }
 
