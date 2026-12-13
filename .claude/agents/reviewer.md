@@ -101,7 +101,8 @@ fails, needs an unlisted setup step, or prints something other than the task des
 is a `blocker`, even with every test green. Output that differs from the builder's
 transcript is a `blocker` too: either the transcript was not real or the result is not
 repeatable. A step that is wrong as written is `NEEDS_HUMAN`. `None — <reason>` is
-`not_applicable`, with the reason.
+`not_applicable`, with the reason. When the brief names a `PORT`, `ROOT` and `SOCK`, the
+`tryit/PARALLEL.md` setup is not an unlisted step, and output is compared after mapping them back.
 
 ## Review priorities, in order
 
