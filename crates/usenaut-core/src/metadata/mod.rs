@@ -174,6 +174,31 @@ pub struct MovieMatch {
     pub runtime_mins: Option<u32>,
 }
 
+/// A title a film is known by in one country.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AltTitle {
+    /// ISO 3166-1 country code, as TMDB writes it.
+    pub country: String,
+    pub title: String,
+}
+
+/// What TMDB knows about one film beyond its name: the facts the title ladder builds queries
+/// from. Untrusted text, like everything a provider says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilmFacts {
+    pub tmdb_id: u32,
+    pub title: String,
+    pub year: Option<u16>,
+    pub runtime_mins: Option<u32>,
+    /// `tt1055369`, when TMDB says.
+    pub imdb_id: Option<String>,
+    pub original_title: String,
+    pub original_language: String,
+    pub alternative_titles: Vec<AltTitle>,
+    /// The films of the collection this one belongs to, title and year, in release order.
+    pub collection: Vec<(String, Option<u16>)>,
+}
+
 /// One episode of a show.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Episode {
@@ -202,6 +227,10 @@ pub trait MetadataProvider: Send + Sync {
         _title: &str,
         _year: Option<u16>,
     ) -> Result<Option<Vec<MovieMatch>>> {
+        Ok(None)
+    }
+    /// What is known about film `tmdb_id`. `Ok(None)`: this provider does not look up movies.
+    async fn film_facts(&self, _tmdb_id: u32) -> Result<Option<FilmFacts>> {
         Ok(None)
     }
 }
@@ -254,10 +283,21 @@ impl MetadataProvider for Providers {
     async fn find_movie(&self, title: &str, year: Option<u16>) -> Result<Option<Vec<MovieMatch>>> {
         match &self.tmdb {
             Some(tmdb) => tmdb.find_movie(title, year).await,
-            None => Err(Error::Metadata {
-                message: "no TMDB API key is configured".to_owned(),
-            }),
+            None => Err(no_tmdb_key()),
         }
+    }
+
+    async fn film_facts(&self, tmdb_id: u32) -> Result<Option<FilmFacts>> {
+        match &self.tmdb {
+            Some(tmdb) => tmdb.film_facts(tmdb_id).await,
+            None => Err(no_tmdb_key()),
+        }
+    }
+}
+
+fn no_tmdb_key() -> Error {
+    Error::Metadata {
+        message: "no TMDB API key is configured".to_owned(),
     }
 }
 

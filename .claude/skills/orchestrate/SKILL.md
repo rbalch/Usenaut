@@ -258,6 +258,10 @@ untracked, so it is not in any worktree; every agent reads it from the root), pl
   test run through a script is fine; that never covers a command the sandbox refused.
 - **Secret hygiene**: never print a token; run a `grep -rE 'token|secret|key'` sweep over
   changed files as a named verification, not a promise.
+- **Every human hold in force**, by name (`make mutants` while held, say), with the preference
+  that records it. The agents do not read `docs/preferences/`, so a hold left out of a brief is
+  a held run restarted. This goes in every brief that can start a run: builder, both
+  reviewers, a check-in reviewer, a fix round.
 - **Verification list**: the task's acceptance commands with expected results,
   `make check` exit 0 with cargo's `test result:` lines quoted, and every Try it step producing what the task says.
 - **Commit instructions**: small conventional commits, clean tree at the end. The
@@ -327,8 +331,8 @@ experiments stay out of the other's tree.
   red-then-green proof, correctness, tests, contracts, failure directions, code shape. It
   owns `review.md` / `review.json` there; both are gitignored.
 
-Both briefs carry: that reviewer's own path, the task file's absolute root path, the
-acceptance-test commit SHA, and the range to review (`<base>..HEAD`, where `<base>` is
+Both briefs carry: that reviewer's own path, the task file's absolute root path, every human
+hold in force (section 1), the acceptance-test commit SHA, and the range to review (`<base>..HEAD`, where `<base>` is
 `origin/epic-<slug>` or the stacked dependency's branch). The code
 reviewer's brief also carries the builder's Try it transcript. Try it is a required
 check for the reviewer, run from a clean state, like the red proof.
@@ -521,7 +525,8 @@ On approval, in the worktree, by you or by the builder under your instruction:
      `-3`, to both.
    - **Review:** a check-in that edits a skill or a preference file gets one
      `reviewer` pass before the push. Its brief: trace every step, in both skills, that
-     reads or writes what the new rule touches. Skipping the build loop for a doc edit
+     reads or writes what the new rule touches, and every human hold in force (section 1).
+     Skipping the build loop for a doc edit
      does not skip this pass. A ledger-only check-in needs none.
    - **Bundle:** when check-ins outside any epic stall waiting on approval, the
      human may have them bundled into one PR to `develop`, one squashed commit with each

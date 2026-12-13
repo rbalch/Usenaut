@@ -26,22 +26,53 @@ impl Ask {
 
     /// Run `work`, which may call the LLM, showing a line on `err` as each call starts.
     pub(super) async fn during<T>(&self, err: &mut dyn Write, work: impl Future<Output = T>) -> T {
-        let Some(calls) = &self.calls else {
-            return work.await;
+        self.during_with(err, None, work).await
+    }
+
+    /// As [`Ask::during`], and every line `lines` yields while `work` runs is written to `err`
+    /// as it comes, among the lines for the LLM's calls.
+    pub(super) async fn during_with<T>(
+        &self,
+        err: &mut dyn Write,
+        lines: Option<&Mutex<UnboundedReceiver<String>>>,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut calls = match &self.calls {
+            Some(calls) => Some(calls.lock().await),
+            None => None,
         };
-        let mut calls = calls.lock().await;
+        let mut lines = match lines {
+            Some(lines) => Some(lines.lock().await),
+            None => None,
+        };
         let mut work = std::pin::pin!(work);
         loop {
             tokio::select! {
                 done = &mut work => {
-                    while calls.try_recv().is_ok() {
+                    while let Some(true) = calls.as_mut().map(|c| c.try_recv().is_ok()) {
                         say(err);
+                    }
+                    while let Some(Ok(line)) = lines.as_mut().map(|l| l.try_recv()) {
+                        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+                        let _ = writeln!(err, "{line}");
                     }
                     return done;
                 }
-                Some(()) = calls.recv() => say(err),
+                Some(()) = next(calls.as_deref_mut()) => say(err),
+                Some(line) = next(lines.as_deref_mut()) => {
+                    // Ignored on purpose: a broken stderr leaves nowhere to say so.
+                    let _ = writeln!(err, "{line}");
+                }
             }
         }
+    }
+}
+
+/// The next message of `rx`, or never when there is no receiver.
+async fn next<T>(rx: Option<&mut UnboundedReceiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 

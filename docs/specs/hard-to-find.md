@@ -161,9 +161,10 @@ request ─▶ the bar: prefs default per kind, raised by "in 4k", set by --bar
 | HTF-03 | RAR sets in `search` | HTF-01 | `usenaut search --type archive "transformers 2 2009"` lists each set once with size, volume count and bar label; `--dropped` shows passworded sets |
 | HTF-04 | RAR download and unpack | HTF-03 | `usenaut get` on a store-mode set leaves one named video file and no volumes |
 | HTF-05 | NZBGeek client and `usenaut indexer search` | — | `usenaut indexer search "transformers revenge of the fallen"` lists NZBGeek's releases with size and the file names in each NZB; `doctor` checks the key; a `secrets.toml` with `[indexer]` loads again |
-| HTF-06 | The hash bridge | HTF-05, HTF-02 | NZBGeek's file names become Easynews candidates, runtime-checked, with NZBGeek in `--why`. **Held** behind HTF-05's checkpoint |
+| HTF-06 | The hash bridge | HTF-05, HTF-02 | NZBGeek's file names become Easynews candidates, runtime-checked, with NZBGeek in `--why`. **Dropped** at HTF-05's checkpoint, 2026-12-12 (below) |
 | HTF-07 | The full ladder in `get` | HTF-02, HTF-04, HTF-05 (HTF-06 if built) | `usenaut get "transformers revenge of the fallen in 4k"` climbs, reports each step and the 4K line, and offers the best |
 | HTF-08 | README brought up to date | HTF-07 | `README.md` matches the branch: every Usage command runs offline as shown; the bar, the ladder, RAR sets and NZBGeek are explained; nothing merged is still "planned" |
+| HTF-09 | `--on-easynews` counts exact name matches | HTF-05 | `usenaut indexer search --files 5 --on-easynews …` says `yes (1 exact of 3 rows)` only when a row's file name equals the posted one. Added mid-run so the checkpoint could be settled |
 
 Order: HTF-01 first. Then HTF-02, HTF-03 and HTF-05 can run side by side (HTF-05 does not
 need HTF-01 at all and may start at once). HTF-04 after HTF-03, HTF-06 after HTF-05 and HTF-02, HTF-07 after those, HTF-08 (the
@@ -175,6 +176,25 @@ searches Easynews for the file names it prints. If Easynews serves none of them 
 2026-12-11 probe found neither of two), HTF-06 is dropped, HTF-07 runs the ladder
 without step 4, and this spec records the result. HTF-06 carries a hold line until then.
 
+**Result (2026-12-12): HTF-06 is dropped; HTF-07 runs the ladder without step 4.** The human
+ran `usenaut indexer search --files 5 --on-easynews "transformers revenge of the fallen"` (0
+of 5), then the orchestrator, with the human's config and at their request, ran `--files 39`
+after HTF-09 made the check count exact `fn` matches only. Of NZBGeek's first 39 releases of
+the film:
+- 18 have a random 20- to 30-character main file name (`HBNvLQJagDTSiGjmYZzE66Emwyxjiy…`),
+  and two more a random 12-character one (`ArqZujx3JG1w.mkv`, an ISO `pd6uAySIsDwT.iso`):
+  none on Easynews. This is the case the bridge exists for.
+- 15 are named after the release: none on Easynews (and a title search would find them anyway).
+- Release 13 is a Blu-ray folder whose main file is `00003.m2ts`; its one exact row is an
+  unrelated 52 MiB `00003.mp4`.
+- Releases 29, 38 and 39 have 4-character names (`MwRV.mkv`, `p1Fi.mkv`, `nUzA.mkv`): 29 has
+  0 exact of 228 rows; 38 and 39 have 0 exact in the first 250 of 14677 and 2478 rows, which
+  HTF-06 as planned (page 1 only) could not have searched past either.
+
+The human set the bar: a file listed in Easynews' search index counts, no download needed,
+and if none is, axe HTF-06. NZBGeek knows these posts but Easynews' search does not list
+them, so a name-for-name bridge finds nothing for the film it was planned around.
+
 ## Open questions
 
 - Why Easynews unpacked some RAR sets but not others (`Transformer2_1080_2009` and
@@ -184,8 +204,22 @@ without step 4, and this spec records the result. HTF-06 carries a hold line unt
   rows have no `alangs`; HTF-03 reads the language from the set's name and subject only,
   and a set with none is treated as unknown audio, as video rows without `alangs` are.
   Reading the first volume's header for the inner file's tracks is not planned.
-- Whether NZBGeek's file names are on Easynews often enough to be worth HTF-06. Owner:
-  the human, at HTF-05's checkpoint.
+- ~~Whether NZBGeek's file names are on Easynews often enough to be worth HTF-06.~~ Settled
+  2026-12-12: no (the checkpoint result above).
+- Whether an NZB's posts can be fetched over NNTP from the Easynews account when its web
+  search does not list them. That reaches the files HTF-06 could not, but NNTP is out of
+  scope (`AGENTS.md`, *Transport*); a new plan, owner: the human.
+- Follow-ups the live checks turned up, not yet tasks (owner: the human): a release with no
+  audio language (a German dub, "Transformers 2 - Die Rache") ranked first for a user who
+  wants English; `search` printed `page 0 of 0`; `--on-easynews` looks up `.rar` and `.iso`
+  main files as video; NZBGeek's `password=-1` is shown as is; an unknown field in
+  `secrets.toml` is reported by line only, withholding its (non-secret) name.
+- More follow-ups from HTF-07's review (owner: the human): HTF-03 keeps single-volume
+  `.rar` files with no video in them (game cracks, keygens, soundtracks) as sets, and step 3
+  now lists them under every movie `get` (69 for `transformers 2 2009`); a filter on size
+  against the film's band, or on the inner file, would drop them. Whether
+  `P-1211-yes-never-takes-a-pick-below-the-bar` covers TV and `get --type archive` too:
+  HTF-07 applies it to the movie ladder only.
 - Whether `follow` (watch list plus timer) joins `tui-and-mcp` or a later epic. Owner: the
   human (carried from `docs/specs/tui-and-mcp.md`).
 

@@ -5,7 +5,8 @@
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
-//! (lower-cased, trimmed) and `pno` in the routes file; an unknown query or page answers
+//! (lower-cased, trimmed), `pno` and `fty[]` (a route's `type`, `video` unless it says
+//! `archive` or `audio`) in the routes file; an unknown query or page answers
 //! `search-empty.json`. A request without an `Authorization` header gets 401. `downURL` in
 //! every response is rewritten to this server's own address. Fixture paths in the routes
 //! file are relative to the repo root.
@@ -16,6 +17,10 @@
 //! `rawSize`, honouring `Range`. `--scale N` divides every `rawSize` by N in the search
 //! responses and in what the farm serves, so a download fits in memory and on disk; scaled
 //! sizes fall outside the size bands, so the ranking can differ from the unscaled one.
+//!
+//! A `[[serve]]` table of the routes file (`hash` and `file`) makes the farm serve that committed
+//! file's bytes, instead of the fixed pattern, for the row with that hash; `--scale` leaves such a
+//! row's `rawSize` alone. Any other hash gets the pattern as before.
 //!
 //! `--rate R` (such as `4MB/s`) paces the farm: each response is held back until its bytes
 //! would have gone out at `R`, with the rate shared across every response in flight, and
@@ -28,17 +33,27 @@
 //! to `-`); a missing file is a 404.
 //!
 //! TMDB: `GET /3/search/movie?query=<text>` answers the captured `search-dune-part-two.json` when
-//! the query, lower-cased with every non-alphanumeric run one space, is `dune part two`, and an
-//! empty result list for any other; `GET /3/movie/<id>` answers `movie-<id>.json`, a missing
-//! file being a 404. Both read `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the
-//! `api_key` value.
+//! the query, lower-cased with every non-alphanumeric run one space, is `dune part two`,
+//! `search-transformers-revenge-of-the-fallen.json` when it is `transformers revenge of the
+//! fallen`, and an empty result list for any other; `GET /3/movie/<id>` answers `movie-<id>.json`
+//! (whatever `append_to_response` asks for: the capture holds the appended keys) and
+//! `GET /3/collection/<id>` answers `collection-<id>.json`, a missing file being a 404. All read
+//! `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key` value.
+//!
+//! NZBGeek: `GET /api` stands in for the indexer. An `apikey` of `bad` answers
+//! `error-bad-key.xml`; `t=movie` with `imdbid=1055369` answers `movie-tt1055369.xml` and with a
+//! `q` that, lower-cased with every non-alphanumeric run one space, is
+//! `transformers revenge of the fallen` answers the captured `movie-q-...` search (any other
+//! search is an empty result); `t=get` answers the PRoDJi NZB for guid
+//! `407f2e5e967424ddeb6491525b68a049` and the PCOK NZB for every other guid. Fixtures are read
+//! from `crates/usenaut-core/tests/fixtures/nzbgeek/` and the `apikey` value is otherwise ignored.
 //!
 //! `GET /v1/models` answers a minimal model list, so `usenaut doctor --live` can probe an LLM
 //! endpoint offline.
 //!
 //! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
-//! `[llm.advice]`, `[llm.did_you_mean]` or `[llm.poster_names]` table of the routes file as
-//! the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of
+//! the routes file as the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
 //! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
@@ -60,6 +75,15 @@ struct Routes {
     routes: Vec<Route>,
     #[serde(default)]
     llm: LlmRoutes,
+    #[serde(default, rename = "serve")]
+    serves: Vec<Serve>,
+}
+
+/// `[[serve]]`: the farm serves `file` (relative to the repo root) for the row with `hash`.
+#[derive(Deserialize)]
+struct Serve {
+    hash: String,
+    file: String,
 }
 
 /// The canned answers of the LLM stand-in, by the name of the schema asked for.
@@ -69,6 +93,7 @@ struct LlmRoutes {
     advice: Option<toml::Value>,
     did_you_mean: Option<toml::Value>,
     poster_names: Option<toml::Value>,
+    title_phrases: Option<toml::Value>,
 }
 
 /// `POST /v1/chat/completions`: the canned content for the schema named in the request.
@@ -89,6 +114,7 @@ impl Respond for Chat {
             Some("advice") => self.routes.advice.as_ref(),
             Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
             Some("poster_names") => self.routes.poster_names.as_ref(),
+            Some("title_phrases") => self.routes.title_phrases.as_ref(),
             _ => None,
         };
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
@@ -106,7 +132,14 @@ struct Route {
     query: String,
     #[serde(default = "first_page")]
     page: u32,
+    /// `video` (the default), `archive` or `audio`, matched against `fty[]`.
+    #[serde(default = "video", rename = "type")]
+    kind: String,
     file: String,
+}
+
+fn video() -> String {
+    "video".to_owned()
 }
 
 fn default_empty() -> String {
@@ -118,7 +151,7 @@ fn first_page() -> u32 {
 }
 
 struct Fixtures {
-    by_route: HashMap<(String, u32), String>,
+    by_route: HashMap<(String, u32, String), String>,
     empty: String,
 }
 
@@ -136,7 +169,11 @@ impl Respond for Fixtures {
         };
         let query = param("gps").unwrap_or_default().trim().to_lowercase();
         let page = param("pno").and_then(|p| p.parse().ok()).unwrap_or(1);
-        let body = self.by_route.get(&(query, page)).unwrap_or(&self.empty);
+        let kind = param("fty[]").unwrap_or_else(video).to_lowercase();
+        let body = self
+            .by_route
+            .get(&(query, page, kind))
+            .unwrap_or(&self.empty);
         // The real endpoint labels its JSON text/html.
         ResponseTemplate::new(200).set_body_raw(body.clone(), "text/html")
     }
@@ -212,7 +249,8 @@ fn normalised(text: &str) -> String {
         .join(" ")
 }
 
-/// `GET /3/search/movie`: the captured search for `dune part two`, no results for any other.
+/// `GET /3/search/movie`: the captured search for `dune part two` or `transformers revenge of the
+/// fallen`, no results for any other.
 struct TmdbSearch;
 
 impl Respond for TmdbSearch {
@@ -223,11 +261,13 @@ impl Respond for TmdbSearch {
             .find(|(k, _)| k == "query")
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
-        if normalised(&q) == "dune part two" {
-            tmdb_file("search-dune-part-two.json")
-        } else {
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"page": 1, "results": [], "total_results": 0}))
+        match normalised(&q).as_str() {
+            "dune part two" => tmdb_file("search-dune-part-two.json"),
+            "transformers revenge of the fallen" => {
+                tmdb_file("search-transformers-revenge-of-the-fallen.json")
+            }
+            _ => ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"page": 1, "results": [], "total_results": 0})),
         }
     }
 }
@@ -242,8 +282,70 @@ impl Respond for TmdbMovie {
     }
 }
 
+/// The recorded NZBGeek responses.
+fn nzbgeek_dir() -> PathBuf {
+    repo_root().join("crates/usenaut-core/tests/fixtures/nzbgeek")
+}
+
+fn nzbgeek_file(name: &str) -> ResponseTemplate {
+    match std::fs::read_to_string(nzbgeek_dir().join(name)) {
+        Ok(body) => ResponseTemplate::new(200).set_body_raw(body, "application/xml"),
+        Err(_) => ResponseTemplate::new(404),
+    }
+}
+
+/// A search with no releases.
+const NZBGEEK_EMPTY: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><newznab:response offset="0" total="0" /></channel></rss>"#;
+
+/// `GET /api`: the NZBGeek stand-in.
+struct NzbgeekApi;
+
+impl Respond for NzbgeekApi {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let param = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        if param("apikey") == "bad" {
+            return nzbgeek_file("error-bad-key.xml");
+        }
+        match param("t").as_str() {
+            "movie" if param("imdbid") == "1055369" => nzbgeek_file("movie-tt1055369.xml"),
+            "movie" if normalised(&param("q")) == "transformers revenge of the fallen" => {
+                nzbgeek_file("movie-q-transformers-revenge-of-the-fallen.xml")
+            }
+            "movie" => ResponseTemplate::new(200).set_body_raw(NZBGEEK_EMPTY, "application/xml"),
+            "get" if param("id") == "407f2e5e967424ddeb6491525b68a049" => {
+                nzbgeek_file("nzb-407f2e-prodji-1080p.nzb")
+            }
+            "get" => nzbgeek_file("nzb-a59d15-pcok-1080p.nzb"),
+            _ => ResponseTemplate::new(200).set_body_raw(
+                r#"<error code="202" description="No such function"/>"#,
+                "application/xml",
+            ),
+        }
+    }
+}
+
+/// `GET /3/collection/<id>`: `collection-<id>.json`.
+struct TmdbCollection;
+
+impl Respond for TmdbCollection {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().rsplit('/').next().unwrap_or_default();
+        tmdb_file(&format!("collection-{id}.json"))
+    }
+}
+
 /// What a download serves, by the row's hash: its `rawSize` divided by `--scale`.
 type Sizes = HashMap<String, u64>;
+
+/// The files the farm serves instead of the pattern, by row hash.
+type Served = HashMap<String, Vec<u8>>;
 
 /// A body is built in memory, so it is capped; scale bigger files down.
 const MAX_BODY: u64 = 512 * 1024 * 1024;
@@ -255,6 +357,7 @@ fn load(
     own_url: &str,
     scale: u64,
     sizes: &mut Sizes,
+    served: &Served,
 ) -> Result<String, Box<dyn Error>> {
     let text = std::fs::read_to_string(repo_root().join(file))
         .map_err(|e| format!("cannot read fixture {file}: {e}"))?;
@@ -271,8 +374,13 @@ fn load(
             let hash = row.get("hash").and_then(|h| h.as_str()).map(str::to_owned);
             let size = row.get("rawSize").and_then(|s| s.as_u64());
             if let (Some(hash), Some(size)) = (hash, size) {
-                row["rawSize"] = (size / scale).into();
-                sizes.insert(hash, size / scale);
+                // A served file is as long as it is, whatever `--scale` says.
+                let size = match served.get(&hash) {
+                    Some(bytes) => bytes.len() as u64,
+                    None => size / scale,
+                };
+                row["rawSize"] = size.into();
+                sizes.insert(hash, size);
             }
         }
     }
@@ -319,6 +427,7 @@ impl Respond for FirstHop {
 /// first hop's credentials) answers 401. Serves the row's bytes, honouring `Range`.
 struct Farm {
     sizes: Sizes,
+    served: Served,
     /// `--rate`: bytes a second across every response together.
     pacer: Option<Pacer>,
 }
@@ -375,6 +484,10 @@ impl Respond for Farm {
             return ResponseTemplate::new(500)
                 .set_body_string("file too large to serve from memory: use --scale");
         }
+        let body = |range: std::ops::Range<u64>| match hash.and_then(|h| self.served.get(h)) {
+            Some(bytes) => bytes[range.start as usize..range.end as usize].to_vec(),
+            None => pattern(range),
+        };
         let range = request
             .headers
             .get("range")
@@ -387,12 +500,12 @@ impl Respond for Farm {
                         "Content-Range",
                         format!("bytes {from}-{to}/{total}").as_str(),
                     )
-                    .set_body_bytes(pattern(from..to + 1)),
+                    .set_body_bytes(body(from..to + 1)),
                 from,
                 to,
             ),
             None => self.serve(
-                ResponseTemplate::new(200).set_body_bytes(pattern(0..total)),
+                ResponseTemplate::new(200).set_body_bytes(body(0..total)),
                 0,
                 total.saturating_sub(1),
             ),
@@ -445,15 +558,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let own_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let mut by_route = HashMap::new();
     let mut sizes = Sizes::new();
+    let mut served = Served::new();
+    for s in &routes.serves {
+        let bytes = std::fs::read(repo_root().join(&s.file))
+            .map_err(|e| format!("cannot read served file {}: {e}", s.file))?;
+        served.insert(s.hash.clone(), bytes);
+    }
     for r in &routes.routes {
         by_route.insert(
-            (r.query.trim().to_lowercase(), r.page),
-            load(&r.file, &own_url, scale, &mut sizes)?,
+            (r.query.trim().to_lowercase(), r.page, r.kind.to_lowercase()),
+            load(&r.file, &own_url, scale, &mut sizes, &served)?,
         );
     }
     let fixtures = Fixtures {
         by_route,
-        empty: load(&routes.empty, &own_url, scale, &mut sizes)?,
+        empty: load(&routes.empty, &own_url, scale, &mut sizes, &served)?,
     };
 
     let server = MockServer::builder().listener(listener).start().await;
@@ -474,6 +593,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .and(path_regex("^/farm/"))
         .respond_with(Farm {
             sizes,
+            served,
             pacer: rate.map(|bytes_per_sec| Pacer {
                 bytes_per_sec,
                 free_at: Mutex::new(Instant::now()),
@@ -519,6 +639,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Mock::given(method("GET"))
         .and(path_regex(r"^/3/movie/[0-9]+$"))
         .respond_with(TmdbMovie)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(NzbgeekApi)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/3/collection/[0-9]+$"))
+        .respond_with(TmdbCollection)
         .mount(&server)
         .await;
 

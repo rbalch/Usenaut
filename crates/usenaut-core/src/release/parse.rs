@@ -341,7 +341,7 @@ fn language_of(t: &str) -> Option<&'static str> {
         "italian" => "italian",
         "german" => "german",
         "polish" | "pldub" => "polish",
-        "spanish" => "spanish",
+        "spanish" | "esp" => "spanish",
         "rus" => "rus",
         "nordic" => "nordic",
         "english" | "eng" => "english",

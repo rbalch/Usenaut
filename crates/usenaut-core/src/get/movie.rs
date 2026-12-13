@@ -5,6 +5,7 @@
 //! Whatever comes back is untrusted text: it names files (after sanitising) and is shown by
 //! the adapter through `printable`, and it is never put into a prompt.
 
+use crate::error::Error;
 use crate::llm::jobs::did_you_mean;
 use crate::llm::{LlmClient, RulesOnlyReason};
 use crate::metadata::{METADATA_UNAVAILABLE_BANNER, MetadataProvider, MovieMatch, normalise_title};
@@ -15,7 +16,8 @@ const NOT_FOUND_BANNER: &str = "not found on TMDB: names from the request";
 
 /// The film a movie request resolved to.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct MovieFound {
+pub(crate) struct MovieFound {
+    pub tmdb_id: u32,
     /// As TMDB spells it, which rows are matched against and files are named from.
     pub title: String,
     pub year: Option<u16>,
@@ -25,7 +27,7 @@ pub(super) struct MovieFound {
 
 /// What resolving a movie request found.
 #[derive(Debug, Default)]
-pub(super) struct Resolution {
+pub(crate) struct Resolution {
     /// `None`: no lookup, or no film: the request's own words stand.
     pub found: Option<MovieFound>,
     /// Lines for the session's banner list.
@@ -34,18 +36,21 @@ pub(super) struct Resolution {
     pub llm_failure: Option<RulesOnlyReason>,
     /// The film is not the one the user named: an LLM suggestion stands in for the title.
     pub swapped: bool,
+    /// What TMDB said when it could not be asked (a fixed, key-free message).
+    pub metadata_error: Option<Error>,
 }
 
 /// Look `request`'s film up. `text` is what the user typed, which is all the LLM is told.
-pub(super) async fn resolve(
+pub(crate) async fn resolve(
     metadata: &dyn MetadataProvider,
     llm: Option<&dyn LlmClient>,
     request: &Request,
     text: &str,
 ) -> Resolution {
     let mut out = Resolution::default();
-    let unavailable = |mut out: Resolution| {
+    let unavailable = |mut out: Resolution, error: Error| {
         out.found = None;
+        out.metadata_error = Some(error);
         out.swapped = false;
         out.banners = vec![METADATA_UNAVAILABLE_BANNER.to_owned()];
         out
@@ -53,7 +58,7 @@ pub(super) async fn resolve(
     let matches = match metadata.find_movie(&request.title, request.year).await {
         // This provider looks up no movies: nothing to say.
         Ok(None) => return out,
-        Err(_) => return unavailable(out),
+        Err(e) => return unavailable(out, e),
         Ok(Some(matches)) => matches,
     };
     if let Some(first) = matches.into_iter().next() {
@@ -84,7 +89,7 @@ pub(super) async fn resolve(
     let mut found: Vec<MovieMatch> = Vec::new();
     for title in suggestions {
         match metadata.find_movie(&title, request.year).await {
-            Err(_) => return unavailable(out),
+            Err(e) => return unavailable(out, e),
             Ok(Some(matches)) => {
                 // Two suggestions can be the same film.
                 if let Some(m) = matches.into_iter().next()
@@ -141,6 +146,7 @@ fn adopt(out: &mut Resolution, request: &Request, chosen: MovieMatch) {
         ));
     }
     out.found = Some(MovieFound {
+        tmdb_id: chosen.tmdb_id,
         title: chosen.title,
         year: chosen.year,
         runtime_mins: chosen.runtime_mins,

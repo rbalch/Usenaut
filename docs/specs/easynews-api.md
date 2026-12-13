@@ -118,8 +118,9 @@ Scrubbed captures are in
    `transformers revenge of the fallen` (55 results) has nothing better than a 1.6 GB
    576p MPEG2. The rest are 700 MB XviD and iPod rips.
 9. **The good copies are in RAR sets, and a shorter title finds them.** The archive
-   search for `transformers 2 2009` turns up `Transformer2_1080_2009` (95 volumes,
-   9.96 GB, posted as `HD_esp`, so probably Spanish audio) and `bdr-transformers2`
+   search for `transformers 2 2009` turns up `Transformer2_1080_2009` (174 volumes,
+   16.99 GiB, posted as `HD_esp`, so probably Spanish audio; an earlier count of 95
+   volumes and 9.96 GB took `.rar` and `.rNN` only and missed the 79 `.sNN` volumes) and `bdr-transformers2`
    (94 volumes, 24.6 GB, a BDREX Blu-ray copy). The full title does not find them; most
    of their volumes are on pages 2 and 3. Neither set is passworded.
 10. **Easynews unpacks some RAR sets itself.** A row whose `subject` ends in
@@ -128,6 +129,18 @@ Scrubbed captures are in
     and the set's volumes are still listed under `ARCHIVE`. Not every set gets this:
     neither set from finding 9 has an AutoUnRAR row. Why some do and others don't is
     *unverified*.
+
+    What the fixtures show (HTF-03): they cannot settle it. The three archive pages
+    (`archive-transformers-2-2009-p{1,2,3}.json`) hold 718 volume rows in 86 sets, plus 32 `.zip` and `.cbr` rows (a set is a name
+    and poster); an archive search returns no video rows, so no set there can show an
+    AutoUnRAR row. The video search `movie-transformers-rotf.json` has 45 AutoUnRAR rows
+    among its 55, and none of them names a volume of any of those 86 sets. Only
+    `hash-111481f1-*` pairs a set with its AutoUnRAR row (36 volumes, 1 video row), found
+    by searching its hash name. So a set can be unpacked without our archive search
+    showing it, and nothing here says which sets are. `rank_sets` takes the video rows to
+    match against (a subject naming a volume before `AutoUnRAR)`, same set name and poster)
+    and drops a matching set as `unpacked by Easynews`; `search --type archive` passes
+    none, so it cannot tell, and HTF-07 is where the two searches meet.
 11. **Hash names can be searched.** Searching `gps` for an obfuscated 40-hex name
     returns its AutoUnRAR video row (1 result) and its 36 RAR volumes. Hash-named rows
     also turn up in title searches through other fields: `111481f1…932882.mp4` matched

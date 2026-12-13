@@ -81,6 +81,9 @@ pub struct Row {
     pub poster: String,
     #[serde(default)]
     pub groups: String,
+    /// The post's subject line (untrusted text; show it only through `printable`).
+    #[serde(default)]
+    pub subject: String,
     /// Post time, unix seconds (`ts`).
     #[serde(rename = "ts", default)]
     pub posted_at: Option<i64>,

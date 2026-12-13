@@ -425,3 +425,192 @@ fn production_reports_a_bad_tmdb_base_url() -> TestResult {
     assert!(made.is_ok());
     Ok(())
 }
+
+// ---- HTF-02: film facts ----------------------------------------------------------------------
+
+/// Serves the captured `movie/8373` (with its appended keys) and `collection/8650`.
+async fn serve_transformers(server: &MockServer) -> TestResult {
+    Mock::given(method("GET"))
+        .and(path("/3/movie/8373"))
+        .respond_with(json_body(fixture("movie-8373.json")?))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/collection/8650"))
+        .respond_with(json_body(fixture("collection-8650.json")?))
+        .mount(server)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn film_facts_for_the_captured_film_read_every_fact() -> TestResult {
+    let server = MockServer::start().await;
+    serve_transformers(&server).await?;
+    let facts = tmdb(&server, "k")?
+        .film_facts(8373)
+        .await?
+        .ok_or("the provider looks up no films")?;
+    assert_eq!(facts.tmdb_id, 8373);
+    assert_eq!(facts.title, "Transformers: Revenge of the Fallen");
+    assert_eq!(facts.year, Some(2009));
+    assert_eq!(facts.runtime_mins, Some(150));
+    assert_eq!(facts.imdb_id.as_deref(), Some("tt1055369"));
+    assert_eq!(facts.original_title, "Transformers: Revenge of the Fallen");
+    assert_eq!(facts.original_language, "en");
+    assert_eq!(facts.alternative_titles.len(), 27);
+    assert!(
+        facts
+            .alternative_titles
+            .iter()
+            .any(|t| t.country == "US" && t.title == "Transformers 2"),
+        "{:?}",
+        facts.alternative_titles
+    );
+    let collection: Vec<_> = facts
+        .collection
+        .iter()
+        .map(|(title, year)| (title.as_str(), *year))
+        .collect();
+    assert_eq!(collection.len(), 5, "{collection:?}");
+    assert_eq!(
+        collection[1],
+        ("Transformers: Revenge of the Fallen", Some(2009))
+    );
+    assert_eq!(collection[0], ("Transformers", Some(2007)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn film_facts_ask_for_the_alternative_titles_and_external_ids_in_one_call() -> TestResult {
+    let server = MockServer::start().await;
+    serve_transformers(&server).await?;
+    tmdb(&server, "k")?.film_facts(8373).await?;
+    let requests = server
+        .received_requests()
+        .await
+        .ok_or("requests are not recorded")?;
+    let movie: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/3/movie/8373")
+        .collect();
+    assert_eq!(movie.len(), 1, "one movie call");
+    let appended = movie[0]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "append_to_response")
+        .map(|(_, v)| v.into_owned())
+        .ok_or("no append_to_response")?;
+    assert_eq!(appended, "alternative_titles,external_ids");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/3/collection/8650")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_film_with_no_alternative_titles_key_and_a_missing_collection_is_not_an_error()
+-> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/movie/693134"))
+        .respond_with(json_body(fixture("movie-693134.json")?))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/collection/726871"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let facts = tmdb(&server, "k")?
+        .film_facts(693134)
+        .await?
+        .ok_or("the provider looks up no films")?;
+    assert!(facts.alternative_titles.is_empty(), "{facts:?}");
+    assert!(facts.collection.is_empty(), "{facts:?}");
+    assert_eq!(facts.imdb_id, None, "no external_ids key");
+    assert_eq!(facts.title, "Dune: Part Two");
+    assert_eq!(facts.runtime_mins, Some(167));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_key_never_shows_in_a_facts_error_or_debug() -> TestResult {
+    let server = MockServer::start().await;
+    serve_transformers(&server).await?;
+    let provider = tmdb(&server, SENTINEL)?;
+    let facts = provider.film_facts(8373).await?;
+    let shown = format!("{facts:?} {provider:?}");
+    assert!(!shown.contains(SENTINEL), "{shown}");
+    let broken = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&broken)
+        .await;
+    let err = tmdb(&broken, SENTINEL)?
+        .film_facts(8373)
+        .await
+        .err()
+        .ok_or("an error was wanted")?;
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(SENTINEL), "{shown}");
+    assert!(shown.contains("500"), "{shown}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_collection_is_in_release_order_and_an_unknown_runtime_is_none() -> TestResult {
+    let server = MockServer::start().await;
+    let movie = json!({"id": 5, "title": "Second", "original_title": "Second",
+        "original_language": "en", "release_date": "2009-01-01", "runtime": 0,
+        "belongs_to_collection": {"id": 9},
+        "external_ids": {"imdb_id": ""}, "alternative_titles": {"titles": [
+            {"iso_3166_1": "US", "title": "  "}, {"iso_3166_1": "US", "title": "Two"}]}});
+    Mock::given(method("GET"))
+        .and(path("/3/movie/5"))
+        .respond_with(json_body(movie.to_string()))
+        .mount(&server)
+        .await;
+    let collection = json!({"parts": [
+        {"title": "Third", "release_date": "2011-01-01"},
+        {"title": "Undated", "release_date": ""},
+        {"title": "First", "release_date": "2007-01-01"},
+        {"title": " ", "release_date": "2008-01-01"},
+        {"title": "Second", "release_date": "2009-01-01"}]});
+    Mock::given(method("GET"))
+        .and(path("/3/collection/9"))
+        .respond_with(json_body(collection.to_string()))
+        .mount(&server)
+        .await;
+    let facts = tmdb(&server, "k")?.film_facts(5).await?.ok_or("no facts")?;
+    let titles: Vec<_> = facts
+        .collection
+        .iter()
+        .map(|(t, y)| (t.as_str(), *y))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            ("First", Some(2007)),
+            ("Second", Some(2009)),
+            ("Third", Some(2011)),
+            ("Undated", None)
+        ]
+    );
+    assert_eq!(
+        facts.runtime_mins, None,
+        "TMDB writes 0 for an unknown runtime"
+    );
+    assert_eq!(facts.imdb_id, None, "an empty id is none");
+    let alts: Vec<_> = facts
+        .alternative_titles
+        .iter()
+        .map(|a| a.title.as_str())
+        .collect();
+    assert_eq!(alts, ["Two"], "a blank title is no title");
+    Ok(())
+}
