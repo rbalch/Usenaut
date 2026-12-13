@@ -738,7 +738,7 @@ or reviews on it; a child still building squashes against `origin/epic-<slug>` (
 
 **Check the epic's tip after every merge, and merge nothing else until it is green.**
 Siblings each green against an older epic can still be red together. CI does not run on a
-push to an epic branch (`ci.yml` pushes are `main` and `develop` only), so run the gate locally
+push to an epic branch (`ci.yml` pushes are `develop` only), so run the gate locally
 (`git fetch --prune` first, since `gh pr merge` does not move the local `origin/epic-<slug>`):
 `git -C <wt> fetch && git -C <wt> merge --ff-only origin/epic-<slug> && nix develop <wt> --command make -C <wt> check`
 (section 0). The next PR into the epic and its landing PR then run CI on the merged state.
