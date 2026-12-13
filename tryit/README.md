@@ -97,3 +97,18 @@ scores 16 and sits below ildragonero2. `--no-llm` asks nothing and shows no flag
 `--routes` may be given more than once; the files are merged (the later one's routes and
 `[llm.<name>]` tables are added, and a table of the same name replaces), so a task can keep its
 canned answers in a file of its own. Any `[llm.<name>]` table answers the schema called `<name>`.
+
+## Driving the full-screen UI (tmux)
+
+`usenaut get` on a terminal opens a full-screen table, so a Try it for it needs a terminal. `tmux` is in the devShell:
+start the command in a detached session, send keys, and read the screen with `capture-pane -p`.
+
+    tmux -L tp new-session -d -s tp -x 160 -y 24 "./target/debug/usenaut get --no-llm 'dune part two'"
+    sleep 3; tmux -L tp capture-pane -p -t tp
+    tmux -L tp send-keys -t tp j          # a key; `Enter` and `Escape` are named keys
+    tmux -L tp kill-server 2>/dev/null    # when done
+
+Always use the private server (`-L tp`), started from the shell that has the setup exports above. A session
+started on an already-running tmux server takes that server's environment, not this shell's `XDG_*` and
+`USENAUT_*`, and would run against your real config. A fresh `-L tp` server inherits the shell that starts it, and
+`kill-server` ends it. Add `--plain` to `get` for the numbered prompt on a terminal.

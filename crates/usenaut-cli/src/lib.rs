@@ -4,6 +4,7 @@
 //! module under `cmd/`.
 
 pub mod cmd;
+pub mod tui;
 
 use std::io::{BufRead, Write};
 
@@ -93,6 +94,7 @@ pub fn run_with_terminals(
         terminals: Terminals {
             input: input_is_tty,
             output: output_is_tty,
+            screen: false,
         },
         out,
         err,
