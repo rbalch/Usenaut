@@ -25,6 +25,7 @@ use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::ladder::{Provenance, Step};
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::{Bar, VideoPrefs};
+use usenaut_core::release::parse;
 use usenaut_core::secrets::Secrets;
 
 use super::llm::{self, Ask};
@@ -79,6 +80,10 @@ pub struct Args {
     /// sets when it is not found.
     #[arg(long)]
     no_dig: bool,
+    /// Always ask with the numbered prompt, even on a terminal that could show the full-screen
+    /// table.
+    #[arg(long)]
+    plain: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -91,6 +96,8 @@ struct Ctx {
     history_noted: Cell<bool>,
     /// Input is a terminal: a prompt can be answered.
     input_is_tty: bool,
+    /// Usenaut may take over the terminal for a full-screen choice.
+    screen: bool,
     /// Ctrl-C asks a season not to start more episodes.
     cancel: CancelHandle,
     /// The stages of a RAR set (`volume 2 of 5`, `unpacking`), as the core reports them.
@@ -123,6 +130,8 @@ pub struct Terminals {
     pub input: bool,
     /// Output is a terminal: the progress line can be redrawn in place.
     pub output: bool,
+    /// Usenaut may take over this terminal: only `main` sets it, when both are terminals.
+    pub screen: bool,
 }
 
 /// What ends the command early: the exit code, and the line for stderr.
@@ -270,6 +279,7 @@ fn execute(
         ask,
         history_noted: Cell::new(false),
         input_is_tty: terminals.input,
+        screen: terminals.screen,
         cancel,
         notes: Mutex::new(notes_rx),
         steps: Mutex::new(steps_rx),
@@ -376,9 +386,12 @@ async fn drive(
             let _ = writeln!(err, "usenaut: --yes ignored: {why}");
         }
     }
+    let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     write_banners(&session, out);
     write_steps(&session, out);
-    write_shortlist(&session, out);
+    if !on_screen {
+        write_shortlist(&session, out);
+    }
 
     if let Some(n) = args.pick {
         let shown = session.shortlist.len();
@@ -402,7 +415,11 @@ async fn drive(
     if asks_again && !confirmed_again(app, &mut session, input, out).await? {
         return finish(&session, out);
     }
-    prompt_loop(app, &mut session, input, ctx, out, err).await?;
+    if on_screen {
+        screen_loop(app, &mut session, ctx, out, err).await?;
+    } else {
+        prompt_loop(app, &mut session, input, ctx, out, err).await?;
+    }
     finish(&session, out)
 }
 
@@ -644,47 +661,115 @@ async fn prompt_loop(
             continue;
         };
 
-        match action {
-            Action::Pick(i) => pick(app, session, i, PickedBy::Typed, ctx, out).await?,
-            Action::PickVia(i, by) => pick(app, session, i, by, ctx, out).await?,
-            Action::More => {
-                let before = session
-                    .shortlist
-                    .first()
-                    .map(|s| s.candidate.row.hash.clone());
-                act(app, session, Action::More).await?;
-                if session
-                    .shortlist
-                    .first()
-                    .map(|s| s.candidate.row.hash.clone())
-                    == before
-                {
-                    let _ = writeln!(out, "no more candidates");
-                } else {
-                    write_shortlist(session, out);
-                }
-            }
-            Action::Explain(i) => {
-                act(app, session, Action::Explain(i)).await?;
-                for line in session.explanation.iter().flatten() {
-                    let _ = writeln!(out, "  {}", printable(line));
-                }
-            }
-            Action::Skip => act(app, session, Action::Skip).await?,
-            Action::ConfirmRedownload => act(app, session, Action::ConfirmRedownload).await?,
-            Action::Refine(text) => {
-                ctx.ask
-                    .during(err, act(app, session, Action::Refine(text)))
-                    .await?;
-                if session.state == State::Choosing {
-                    write_banners(session, out);
-                    write_shortlist(session, out);
-                }
-            }
-        }
-        ctx.note_session(session, err);
+        apply(app, session, action, ctx, out, err).await?;
     }
     Ok(())
+}
+
+/// Run what the user chose, through the same code whether a prompt or the screen asked.
+async fn apply(
+    app: &Usenaut,
+    session: &mut Session,
+    action: Action,
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    match action {
+        Action::Pick(i) => pick(app, session, i, PickedBy::Typed, ctx, out).await?,
+        Action::PickVia(i, by) => pick(app, session, i, by, ctx, out).await?,
+        Action::More => {
+            let before = session
+                .shortlist
+                .first()
+                .map(|s| s.candidate.row.hash.clone());
+            act(app, session, Action::More).await?;
+            if session
+                .shortlist
+                .first()
+                .map(|s| s.candidate.row.hash.clone())
+                == before
+            {
+                let _ = writeln!(out, "no more candidates");
+            } else {
+                write_shortlist(session, out);
+            }
+        }
+        Action::Explain(i) => {
+            act(app, session, Action::Explain(i)).await?;
+            for line in session.explanation.iter().flatten() {
+                let _ = writeln!(out, "  {}", printable(line));
+            }
+        }
+        Action::Skip => act(app, session, Action::Skip).await?,
+        Action::ConfirmRedownload => act(app, session, Action::ConfirmRedownload).await?,
+        Action::Refine(text) => {
+            ctx.ask
+                .during(err, act(app, session, Action::Refine(text)))
+                .await?;
+            if session.state == State::Choosing {
+                write_banners(session, out);
+                write_shortlist(session, out);
+            }
+        }
+    }
+    ctx.note_session(session, err);
+    Ok(())
+}
+
+/// Choose on the full-screen table until the user picks or skips. The screen is left before
+/// the action runs, so a download draws its progress line on the normal terminal.
+async fn screen_loop(
+    app: &Usenaut,
+    session: &mut Session,
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    while session.state == State::Choosing {
+        let model = shortlist_model(session);
+        let action = choose_on_screen(&model)
+            .map_err(|e| Stop::failed(format!("cannot use the terminal: {e}")))?;
+        apply(app, session, action, ctx, out, err).await?;
+    }
+    Ok(())
+}
+
+/// Puts the terminal back on every way out of the screen, a panic included.
+struct Screen;
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+/// Show `model` full-screen and return what the user chose. The panic hook ratatui installs
+/// restores the terminal on a panic; the guard does on every other exit.
+fn choose_on_screen(model: &crate::tui::ShortlistModel) -> std::io::Result<Action> {
+    use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+    let mut terminal = ratatui::try_init().inspect_err(|_| {
+        // Raw mode may be on already: undo whatever got done.
+        let _ = ratatui::try_restore();
+    })?;
+    let _screen = Screen;
+    let mut selected = start(model);
+    loop {
+        terminal.draw(|frame| render(frame, model, selected))?;
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match on_key(model, selected, key) {
+            KeyOutcome::Move(row) => selected = row,
+            KeyOutcome::Act(action) => return Ok(action),
+            KeyOutcome::Ignored => {}
+        }
+    }
 }
 
 /// An action with no progress to show.
@@ -898,6 +983,63 @@ fn human(bytes: f64) -> String {
         format!("{value:.0} {}", UNITS[unit])
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// The shortlist as the full-screen view shows it: each cell is the token the plain row
+/// prints for the same field, through `printable`.
+pub fn shortlist_model(session: &Session) -> crate::tui::ShortlistModel {
+    let grades = session.grades();
+    let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+    let rows = session
+        .shortlist
+        .iter()
+        .enumerate()
+        .map(|(i, scored)| {
+            let c = &scored.candidate;
+            // A RAR set shows its set name and no extension, as `candidate_row` prints it.
+            let (name, extension) = match &c.archive {
+                Some(set) => (set.name.as_str(), ""),
+                None => (c.row.name.as_str(), c.row.extension.as_str()),
+            };
+            let parsed = parse(name);
+            let tag = |s: String| printable(&or_dash(s));
+            crate::tui::RowView {
+                number: i + 1,
+                score: scored.score,
+                name: format!("{}{}", printable(name), printable(extension)),
+                resolution: tag(c
+                    .resolution
+                    .or(parsed.resolution)
+                    .map(|r| format!("{r}p"))
+                    .unwrap_or_default()),
+                codec: tag(parsed
+                    .codec
+                    .map(|c| c.as_str().to_owned())
+                    .unwrap_or_default()),
+                source: tag(parsed
+                    .source
+                    .map(|s| s.as_str().to_owned())
+                    .unwrap_or_default()),
+                group: tag(parsed.group.clone().unwrap_or_default()),
+                size: format!(
+                    "{:.1} GiB",
+                    c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                grade: grades.get(i).map_or(String::new(), ToString::to_string),
+            }
+        })
+        .collect();
+    crate::tui::ShortlistModel {
+        rows,
+        preselected: session.preselected,
+        banners: session.banners.iter().map(|b| printable(b)).collect(),
+        report: session
+            .bar_report()
+            .lines()
+            .iter()
+            .map(|l| printable(l))
+            .collect(),
     }
 }
 

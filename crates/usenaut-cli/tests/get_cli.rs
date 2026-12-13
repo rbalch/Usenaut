@@ -358,14 +358,23 @@ fn run_setup(
     }
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut input = Cursor::new(input.as_bytes().to_vec());
-    let code = usenaut_cli::run_with_terminals(
+    // A test has no terminal to take over, so `screen` is set only for the runs that prove
+    // `--plain` and `--pick` beat it.
+    let screen = args.iter().any(|a| a == "--plain" || a == "--pick");
+    let code = usenaut_cli::run_with_cancel(
         &args,
         &env,
-        &mut input,
-        tty,
-        setup.output_is_tty,
-        &mut out,
-        &mut err,
+        usenaut_cli::Console {
+            input: &mut input,
+            terminals: usenaut_cli::Terminals {
+                input: tty,
+                output: setup.output_is_tty,
+                screen,
+            },
+            out: &mut out,
+            err: &mut err,
+        },
+        usenaut_core::download::CancelHandle::new(),
     );
     let received = rt.block_on(server.received_requests()).unwrap_or_default();
     let dl_requests = received
@@ -1175,6 +1184,7 @@ mod interrupt {
                 terminals: Terminals {
                     input: false,
                     output: false,
+                    screen: false,
                 },
                 out: &mut out,
                 err: &mut err,
@@ -3110,4 +3120,202 @@ fn yes_with_auto_and_a_below_bar_set_downloads_nothing_and_gives_one_reason() ->
         o.err
     );
     Ok(())
+}
+
+mod shortlist_view {
+    //! `--plain` beats `screen`, and the view model matches the plain prompt's rows.
+
+    use std::sync::Arc;
+
+    use usenaut_core::config::Config;
+    use usenaut_core::download::CancelHandle;
+    use usenaut_core::get::{Authorisation, Deps, DownloadOverrides, Started, Usenaut};
+    use usenaut_core::prefs::VideoPrefs;
+    use usenaut_core::secrets::Secrets;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{
+        CLEAR, Farm, Llm, PASS, Seed, Setup, TestResult, USER, fixture_with, go, printed_rows,
+        run_setup,
+    };
+
+    #[test]
+    fn plain_beats_screen_and_the_numbered_prompt_downloads_row_2() -> TestResult {
+        // `go` sets `screen: true` for a run that passes `--plain`.
+        let o = go(
+            CLEAR,
+            Farm::Serves,
+            &["get", "dune part two", "--plain"],
+            "2\n",
+            true,
+        )?;
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(
+            o.out.contains("Pick 1-"),
+            "the numbered prompt ran: {}",
+            o.out
+        );
+        let rows = printed_rows(&o.out)?;
+        assert_eq!(rows.len(), 3, "{}", o.out);
+        let (_, _, name, size) = &rows[1];
+        let ext = &name[name.rfind('.').ok_or("no extension")?..];
+        let line = o.saved_line().ok_or("no saved line")?;
+        assert!(
+            line.contains(&format!("Dune Part Two (2024){ext} ({size} bytes)")),
+            "row 2 ({name}) should be fetched: {line}"
+        );
+        Ok(())
+    }
+
+    /// A single-movie session on the unscaled fixture, with `kebab_as` as the first row's group.
+    fn session(kebab_as: &str) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let (page, _) = fixture_with(&server.uri(), 1, Some(kebab_as))?;
+        rt.block_on(
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+                .mount(&server),
+        );
+        let cfg = tempfile::tempdir()?;
+        let dir = cfg.path().join("usenaut");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{}\"\n[downloads]\ntv = \"{}/tv\"\nmovies = \"{}/m\"\n{CLEAR}",
+                server.uri(),
+                cfg.path().display(),
+                cfg.path().display()
+            ),
+        )?;
+        let env = |k: &str| match k {
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let config = Config::load(&dir)?;
+        let secrets = Secrets::load(&dir, &env)?;
+        let deps = Deps::production(
+            &config,
+            &secrets.easynews,
+            None,
+            std::path::PathBuf::new(),
+            DownloadOverrides {
+                bytes_per_sec: None,
+                cancel: CancelHandle::new(),
+            },
+            None,
+        )?;
+        let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
+        let started =
+            rt.block_on(app.start_get("dune part two", Authorisation::Asked, Arc::new(|_| {})))?;
+        let Started::Single(session) = started else {
+            return Err("expected a single session".into());
+        };
+        Ok(*session)
+    }
+
+    #[test]
+    fn at_a_terminal_pick_skips_the_screen_and_downloads_that_row_in_process() -> TestResult {
+        // `go` sets `screen: true` for a run that passes `--pick`, as for `--plain`.
+        let o = go(
+            CLEAR,
+            Farm::Serves,
+            &["get", "dune part two", "--pick", "2"],
+            "",
+            true,
+        )?;
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(!o.err.contains("cannot use the terminal"), "{}", o.err);
+        let rows = printed_rows(&o.out)?;
+        assert_eq!(rows.len(), 3, "{}", o.out);
+        let (_, _, name, size) = &rows[1];
+        let ext = &name[name.rfind('.').ok_or("no extension")?..];
+        let line = o.saved_line().ok_or("no saved line")?;
+        assert!(
+            line.contains(&format!("Dune Part Two (2024){ext} ({size} bytes)")),
+            "row 2 ({name}) should be fetched: {line}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_names_and_banners_reach_the_model_as_question_marks() -> TestResult {
+        // U+202E (a bidi override) and ESC in the name; JSON escapes keep the fixture valid.
+        let mut session = session("-Ke\\u202ebab\\u001bX")?;
+        session.banners.push("ban\u{202e}ner".to_owned());
+        let model = usenaut_cli::cmd::get::shortlist_model(&session);
+        let names: Vec<&str> = model.rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.contains("Ke?bab?X")),
+            "name cells: {names:?}"
+        );
+        for r in &model.rows {
+            assert!(!r.name.contains(['\u{202e}', '\u{1b}']), "{}", r.name);
+            assert!(!r.group.contains(['\u{202e}', '\u{1b}']), "{}", r.group);
+        }
+        assert!(
+            model.banners.iter().any(|b| b == "ban?ner"),
+            "{:?}",
+            model.banners
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_model_cell_appears_in_order_in_the_plain_line_of_the_same_row() -> TestResult {
+        // Unscaled, so every size is a real number of GiB, not `0.0`.
+        let plain = run_setup(
+            &Setup {
+                extra: CLEAR,
+                farm: Farm::Serves,
+                home: Some("/nonexistent-home"),
+                base_host: "127.0.0.1",
+                output_is_tty: false,
+                seed: Seed::None,
+                llm: Llm::Off,
+                tmdb: false,
+                kebab_as: Some("-Kebab"),
+                prefs: None,
+            },
+            &["get", "dune part two"],
+            "s\n",
+            true,
+        )?;
+        let plain_rows: Vec<&str> = plain.out.lines().filter(|l| l.contains(" GiB")).collect();
+        assert_eq!(plain_rows.len(), 3, "{}", plain.out);
+
+        let session = session("-Kebab")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session);
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.preselected, session.preselected);
+        for (i, (row, line)) in model.rows.iter().zip(&plain_rows).enumerate() {
+            assert_eq!(row.number, i + 1);
+            let mut from = 0;
+            for cell in [
+                row.name.as_str(),
+                row.resolution.as_str(),
+                row.codec.as_str(),
+                row.source.as_str(),
+                row.group.as_str(),
+                row.size.as_str(),
+            ] {
+                let at = line[from..]
+                    .find(cell)
+                    .ok_or_else(|| format!("row {}: {cell:?} not in order in {line:?}", i + 1))?;
+                from += at + cell.len();
+            }
+            assert!(
+                line.trim_end().ends_with(&format!("[{}]", row.grade)),
+                "grade {:?} in {line:?}",
+                row.grade
+            );
+            assert!(line.contains(&row.score.to_string()));
+        }
+        assert!(model.report.iter().any(|l| l.contains("meets your")));
+        Ok(())
+    }
 }
