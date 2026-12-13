@@ -107,7 +107,7 @@ exclude_resolutions = ["2160p"]
 
 [llm.advice]
 picks = [
-  { id = "c2", reason = "canned: 2160p WEB-DL beats 1080p" },
+  { id = "c2", reason = "canned: 2160p WEB-DL beats 1080p", suspicious = "canned: DV-only release with no HDR10 fallback" },
   { id = "c1", reason = "canned: 1080p x264" },
 ]
 

@@ -234,21 +234,58 @@ pub fn near_ties(ranking: &Ranking, margin: f64, max_choices: usize) -> Vec<Scor
 }
 
 /// The advised candidates first, in `advice.order`, then the rest in rule order; `ranking`
-/// unchanged when `advice.source` is `RulesOnly`. Scores are not changed.
-pub fn apply_advice(ranking: Ranking, advice: &Advice) -> Ranking {
+/// unchanged when `advice.source` is `RulesOnly`.
+///
+/// A row the advice flags as suspicious is marked down by `penalty` (a `suspicious` score part
+/// carrying the reason) and moved to the end of the advised block, behind the unflagged rows
+/// and in advised order among the flagged. With a `penalty` of 0 the flag changes nothing but
+/// is kept. Rows outside the advised block never move and none is dropped.
+///
+/// Also returns the advice with `order`, `reasons` and `suspicious` permuted to match the
+/// rows, so that `reason_for(rank)` and `suspicious_for(rank)` describe the row at `rank`.
+pub fn apply_advice(ranking: Ranking, advice: &Advice, penalty: i32) -> (Ranking, Advice) {
     if advice.source != AdviceSource::Llm {
-        return ranking;
+        return (ranking, advice.clone());
     }
     // The advised rows are the leading rows of the ranking: `order` indexes into them.
     let mut taken = vec![false; ranking.candidates.len()];
-    let mut advised = Vec::new();
-    for &i in &advice.order {
+    // (row, index into the advice entries it came from)
+    let mut advised: Vec<(Scored, usize)> = Vec::new();
+    for (entry, &i) in advice.order.iter().enumerate() {
         if let Some(flag) = taken.get_mut(i)
             && !*flag
         {
             *flag = true;
-            advised.push(ranking.candidates[i].clone());
+            advised.push((ranking.candidates[i].clone(), entry));
         }
+    }
+    let flag_of = |entry: usize| advice.suspicious.get(entry).and_then(Option::as_deref);
+    let (clean, flagged): (Vec<_>, Vec<_>) = advised
+        .into_iter()
+        .partition(|(_, entry)| penalty == 0 || flag_of(*entry).is_none());
+    let mut kept = Advice {
+        source: advice.source,
+        order: Vec::new(),
+        reasons: Vec::new(),
+        suspicious: Vec::new(),
+    };
+    let mut candidates = Vec::with_capacity(ranking.candidates.len());
+    for (mut row, entry) in clean.into_iter().chain(flagged) {
+        if penalty != 0
+            && let Some(why) = flag_of(entry)
+        {
+            row.score -= penalty;
+            row.parts.push(ScorePart {
+                component: "suspicious".to_owned(),
+                points: -penalty,
+                detail: why.to_owned(),
+            });
+        }
+        kept.order.push(advice.order[entry]);
+        kept.reasons.extend(advice.reasons.get(entry).cloned());
+        kept.suspicious
+            .push(advice.suspicious.get(entry).cloned().flatten());
+        candidates.push(row);
     }
     let rest = ranking
         .candidates
@@ -256,9 +293,12 @@ pub fn apply_advice(ranking: Ranking, advice: &Advice) -> Ranking {
         .zip(&taken)
         .filter(|(_, taken)| !**taken)
         .map(|(s, _)| s.clone());
-    let candidates = advised.into_iter().chain(rest).collect();
-    Ranking {
-        candidates,
-        ..ranking
-    }
+    candidates.extend(rest);
+    (
+        Ranking {
+            candidates,
+            ..ranking
+        },
+        kept,
+    )
 }

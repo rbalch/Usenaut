@@ -29,5 +29,9 @@ url = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 
+[[example]]
+name = "fixture_server"
+test = true
+
 [lints]
 workspace = true

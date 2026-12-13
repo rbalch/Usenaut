@@ -211,6 +211,8 @@ pub struct Weights {
     pub size: i32,
     pub hdr: i32,
     pub audio: i32,
+    /// Points taken off a release the LLM flags as fake or spam.
+    pub suspicious: i32,
 }
 
 /// `[releases]`: points for a corrected release (a PROPER or REPACK fixes a bad original).

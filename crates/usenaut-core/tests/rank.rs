@@ -8,9 +8,11 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use usenaut_core::config::BehaviourConfig;
 use usenaut_core::easynews::{Row, SearchPage};
+use usenaut_core::llm::{Advice, AdviceSource};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::rank::{
-    Candidate, Ranking, ScorePart, candidates, rank, rank_for_movie, reasons, score,
+    Candidate, Ranking, ScorePart, Scored, apply_advice, candidates, rank, rank_for_movie, reasons,
+    score,
 };
 use usenaut_core::release::{Codec, title_matches};
 use usenaut_core::request::{Request, parse_request};
@@ -1278,5 +1280,145 @@ fn a_movie_row_more_than_a_quarter_off_the_runtime_is_a_runtime_mismatch() -> Te
     assert!(!survives_runtime(2159, Some(48))?, "just under -25% goes");
     assert!(survives_runtime(2880, Some(48))?);
     assert!(survives_runtime(3600, None)?, "no film runtime, no check");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// TP-02: the spam flag on the near-tie call
+
+/// Three near-ties (scores 50, 48, 46: rows A, B, C) and one row outside them (20: D).
+fn three_ties_and_one_outside() -> Result<Ranking, Box<dyn Error>> {
+    let mut candidates = Vec::new();
+    for (name, score) in [("A", 50), ("B", 48), ("C", 46), ("D", 20)] {
+        candidates.push(Scored {
+            candidate: candidate(&row(&format!("Dune.Part.Two.2160p.WEB-DL.x265-{name}"))?),
+            score,
+            parts: vec![ScorePart {
+                component: "resolution".to_owned(),
+                points: score,
+                detail: "stub".to_owned(),
+            }],
+        });
+    }
+    Ok(Ranking {
+        candidates,
+        dropped: Vec::new(),
+        clear_winner: false,
+    })
+}
+
+fn advice(order: &[usize], flagged: &[usize]) -> Advice {
+    Advice {
+        source: AdviceSource::Llm,
+        order: order.to_vec(),
+        reasons: order.iter().map(|i| format!("reason {i}")).collect(),
+        suspicious: order
+            .iter()
+            .map(|i| flagged.contains(i).then(|| format!("flag {i}")))
+            .collect(),
+    }
+}
+
+fn tail(name: &str) -> String {
+    name.rsplit('-').next().unwrap_or_default().to_owned()
+}
+
+fn order_of(r: &Ranking) -> Vec<String> {
+    r.candidates
+        .iter()
+        .map(|s| tail(&s.candidate.row.name))
+        .collect()
+}
+
+fn scores_of(r: &Ranking) -> Vec<i32> {
+    r.candidates.iter().map(|s| s.score).collect()
+}
+
+#[test]
+fn a_flagged_near_tie_loses_the_penalty_and_moves_below_the_unflagged_ones() -> TestResult {
+    let (got, kept) = apply_advice(three_ties_and_one_outside()?, &advice(&[0, 1, 2], &[0]), 15);
+    assert_eq!(order_of(&got), ["B", "C", "A", "D"]);
+    assert_eq!(scores_of(&got), [48, 46, 35, 20]);
+    let a = &got.candidates[2];
+    let part = a
+        .parts
+        .iter()
+        .find(|p| p.component == "suspicious")
+        .ok_or("no suspicious part")?;
+    assert_eq!(part.points, -15);
+    assert_eq!(part.detail, "flag 0");
+    assert_eq!(a.parts.iter().map(|p| p.points).sum::<i32>(), a.score);
+    assert_eq!(got.candidates.len(), 4, "nothing is dropped");
+    assert!(
+        got.candidates[..2]
+            .iter()
+            .all(|s| s.parts.iter().all(|p| p.component != "suspicious"))
+    );
+    // The reordered advice describes the row now at each rank.
+    assert_eq!(kept.reason_for(0), Some("reason 1"));
+    assert_eq!(kept.reason_for(1), Some("reason 2"));
+    assert_eq!(kept.reason_for(2), Some("reason 0"));
+    assert_eq!(kept.suspicious_for(0), None);
+    assert_eq!(kept.suspicious_for(1), None);
+    assert_eq!(kept.suspicious_for(2), Some("flag 0"));
+    assert_eq!(kept.suspicious_for(3), None);
+    Ok(())
+}
+
+#[test]
+fn flagged_rows_keep_their_advised_order_among_themselves_and_rows_follow_the_advice() -> TestResult
+{
+    // Advised: C, A, B. A and C are flagged: B first, then C and A in advised order.
+    let (got, kept) = apply_advice(
+        three_ties_and_one_outside()?,
+        &advice(&[2, 0, 1], &[0, 2]),
+        15,
+    );
+    assert_eq!(order_of(&got), ["B", "C", "A", "D"]);
+    assert_eq!(scores_of(&got), [48, 31, 35, 20]);
+    assert_eq!(kept.reason_for(0), Some("reason 1"));
+    assert_eq!(kept.reason_for(1), Some("reason 2"));
+    assert_eq!(kept.reason_for(2), Some("reason 0"));
+    assert_eq!(kept.suspicious_for(0), None);
+    assert_eq!(kept.suspicious_for(1), Some("flag 2"));
+    assert_eq!(kept.suspicious_for(2), Some("flag 0"));
+    Ok(())
+}
+
+#[test]
+fn a_zero_penalty_keeps_the_flag_and_changes_neither_scores_nor_order() -> TestResult {
+    let (plain, _) = apply_advice(three_ties_and_one_outside()?, &advice(&[2, 0, 1], &[]), 0);
+    let (zero, kept) = apply_advice(three_ties_and_one_outside()?, &advice(&[2, 0, 1], &[0]), 0);
+    assert_eq!(order_of(&zero), order_of(&plain));
+    assert_eq!(scores_of(&zero), scores_of(&plain));
+    assert_eq!(order_of(&zero), ["C", "A", "B", "D"]);
+    assert_eq!(kept.suspicious_for(1), Some("flag 0"));
+    assert_eq!(kept.reason_for(1), Some("reason 0"));
+    Ok(())
+}
+
+#[test]
+fn rules_only_advice_changes_nothing_and_keeps_no_flags() -> TestResult {
+    let before = three_ties_and_one_outside()?;
+    let (got, kept) = apply_advice(
+        before.clone(),
+        &Advice::rules_only(usenaut_core::llm::RulesOnlyReason::Unreachable),
+        15,
+    );
+    assert_eq!(order_of(&got), order_of(&before));
+    assert_eq!(scores_of(&got), scores_of(&before));
+    assert_eq!(kept.suspicious_for(0), None);
+    Ok(())
+}
+
+#[test]
+fn the_suspicious_penalty_is_a_weight_defaulting_to_15_and_merged_like_the_others() -> TestResult {
+    assert_eq!(default_prefs()?.weights.suspicious, 15);
+    let tuned = prefs("[weights]\nsuspicious = 4\n")?;
+    assert_eq!(tuned.weights.suspicious, 4);
+    assert_eq!(
+        tuned.weights.resolution,
+        default_prefs()?.weights.resolution
+    );
     Ok(())
 }

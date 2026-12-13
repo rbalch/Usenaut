@@ -63,10 +63,10 @@ and external ids) and `GET /3/collection/<id>` answers `collection-<id>.json`. A
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
 `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of `routes.toml` (each is the
 object returned as `message.content`), chosen by the schema name the request asks for (`request`,
-`advice`, `did_you_mean`, `poster_names` or `title_phrases`). The canned title phrases are
+`advice`, `did_you_mean`, `poster_names` or `title_phrases`; any other `[llm.<name>]` table answers the schema `<name>`). The canned title phrases are
 `rotf 2009`. The Try-it config already
 points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
-`dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
+`dune part two` without 2160p; the canned advice names Kebab first but flags it (see "The spam flag" below), written for the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside
 the default margin of 10). Add `--llm off` to make the LLM path fail, so the offline banner shows;
 `--no-llm` on `get` and `search` skips the LLM from the CLI's side.
@@ -85,3 +85,15 @@ file name, `hbnvlqjagdtsigjmyzze66emwyxjiy6i`, with a hand-made page
 `fn` is that name in other case, three that only contain it), and the PRoDJi NZB's largest file stem
 (`transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji`: the search text turns every dot and dash into a space) with the 46 `dune part two`
 rows, none of which match. Every sig and sid in them is scrubbed.
+
+## The spam flag
+
+The canned `[llm.advice]` pick for `c2` carries a `suspicious` reason (TOML has no null, so `c1`
+omits the key, which reads as no flag). Under `--scale 1000` the near-tie is ildragonero2 (`c1`,
+37) and Kebab (`c2`, 31), so the canned flag lands on Kebab: `usenaut search "dune part two"`
+shows `⚠ suspicious: canned: DV-only release with no HDR10 fallback` under Kebab, which then
+scores 16 and sits below ildragonero2. `--no-llm` asks nothing and shows no flag.
+
+`--routes` may be given more than once; the files are merged (the later one's routes and
+`[llm.<name>]` tables are added, and a table of the same name replaces), so a task can keep its
+canned answers in a file of its own. Any `[llm.<name>]` table answers the schema called `<name>`.

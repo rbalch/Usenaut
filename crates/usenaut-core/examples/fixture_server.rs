@@ -52,8 +52,10 @@
 //! endpoint offline.
 //!
 //! `POST /v1/chat/completions` stands in for the LLM: it answers with the `[llm.request]`,
-//! `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of
-//! the routes file as the message content, chosen by the request's `response_format.json_schema.name`. `--llm off` makes that path fail (a 503: the client
+//! `[llm.<name>]` table of the routes file as the message content, chosen by the request's
+//! `response_format.json_schema.name` (`request`, `advice`, `did_you_mean`, `poster_names`,
+//! `title_phrases`, and any table a later task adds). `--routes` may be given more than once: the
+//! files are merged, the later one's routes and tables added to the earlier one's. `--llm off` makes that path fail (a 503: the client
 //! cannot tell it from an LLM that is down), so a Try it can show the offline banner.
 
 use std::collections::HashMap;
@@ -69,14 +71,30 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[derive(Deserialize)]
 struct Routes {
-    #[serde(default = "default_empty")]
-    empty: String,
+    /// The fixture for an unknown query; `DEFAULT_EMPTY` when no file names one.
+    empty: Option<String>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
     #[serde(default)]
     llm: LlmRoutes,
     #[serde(default, rename = "serve")]
     serves: Vec<Serve>,
+}
+
+impl Routes {
+    /// `other` added to these routes: its routes and serves are appended, its LLM tables are
+    /// added (a table of the same name replaces), and its `empty` replaces when it gives one.
+    fn merge(&mut self, other: Routes) {
+        self.empty = other.empty.or(self.empty.take());
+        self.routes.extend(other.routes);
+        self.serves.extend(other.serves);
+        self.llm.0.extend(other.llm.0);
+    }
+}
+
+/// A routes file read.
+fn parse_routes(text: &str) -> Result<Routes, toml::de::Error> {
+    toml::from_str(text)
 }
 
 /// `[[serve]]`: the farm serves `file` (relative to the repo root) for the row with `hash`.
@@ -88,12 +106,14 @@ struct Serve {
 
 /// The canned answers of the LLM stand-in, by the name of the schema asked for.
 #[derive(Deserialize, Default)]
-struct LlmRoutes {
-    request: Option<toml::Value>,
-    advice: Option<toml::Value>,
-    did_you_mean: Option<toml::Value>,
-    poster_names: Option<toml::Value>,
-    title_phrases: Option<toml::Value>,
+#[serde(transparent)]
+struct LlmRoutes(HashMap<String, toml::Value>);
+
+impl LlmRoutes {
+    /// The canned answer for the schema named `schema`, from the `[llm.<schema>]` table.
+    fn answer(&self, schema: &str) -> Option<&toml::Value> {
+        self.0.get(schema)
+    }
 }
 
 /// `POST /v1/chat/completions`: the canned content for the schema named in the request.
@@ -109,14 +129,9 @@ impl Respond for Chat {
             return ResponseTemplate::new(503);
         }
         let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-        let canned = match sent["response_format"]["json_schema"]["name"].as_str() {
-            Some("request") => self.routes.request.as_ref(),
-            Some("advice") => self.routes.advice.as_ref(),
-            Some("did_you_mean") => self.routes.did_you_mean.as_ref(),
-            Some("poster_names") => self.routes.poster_names.as_ref(),
-            Some("title_phrases") => self.routes.title_phrases.as_ref(),
-            _ => None,
-        };
+        let canned = sent["response_format"]["json_schema"]["name"]
+            .as_str()
+            .and_then(|name| self.routes.answer(name));
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
             return ResponseTemplate::new(404);
         };
@@ -142,9 +157,7 @@ fn video() -> String {
     "video".to_owned()
 }
 
-fn default_empty() -> String {
-    "docs/specs/easynews-api/fixtures/search-empty.json".to_owned()
-}
+const DEFAULT_EMPTY: &str = "docs/specs/easynews-api/fixtures/search-empty.json";
 
 fn first_page() -> u32 {
     1
@@ -515,7 +528,7 @@ impl Respond for Farm {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut routes_file = None;
+    let mut routes_files: Vec<String> = Vec::new();
     let mut port: u16 = 8765;
     let mut scale: u64 = 1;
     let mut rate: Option<u64> = None;
@@ -523,7 +536,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--routes" => routes_file = args.next(),
+            "--routes" => routes_files.push(args.next().ok_or("--routes needs a file")?),
             "--port" => port = args.next().ok_or("--port needs a value")?.parse()?,
             "--scale" => {
                 scale = args.next().ok_or("--scale needs a value")?.parse()?;
@@ -548,11 +561,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
-    let routes_file = routes_file.ok_or(
-        "usage: fixture_server --routes <file> [--port N] [--scale N] [--rate R] [--llm on|off]",
-    )?;
-    let routes: Routes = toml::from_str(&std::fs::read_to_string(&routes_file)?)
-        .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
+    if routes_files.is_empty() {
+        return Err(
+            "usage: fixture_server --routes <file>... [--port N] [--scale N] [--rate R] [--llm on|off]"
+                .into(),
+        );
+    }
+    let mut routes: Option<Routes> = None;
+    for routes_file in &routes_files {
+        let one = parse_routes(&std::fs::read_to_string(routes_file)?)
+            .map_err(|e| format!("invalid routes file {routes_file}: {e}"))?;
+        match routes.as_mut() {
+            Some(all) => all.merge(one),
+            None => routes = Some(one),
+        }
+    }
+    let routes = routes.ok_or("no routes file")?;
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
     let own_url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
@@ -572,7 +596,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let fixtures = Fixtures {
         by_route,
-        empty: load(&routes.empty, &own_url, scale, &mut sizes, &served)?,
+        empty: load(
+            routes.empty.as_deref().unwrap_or(DEFAULT_EMPTY),
+            &own_url,
+            scale,
+            &mut sizes,
+            &served,
+        )?,
     };
 
     let server = MockServer::builder().listener(listener).start().await;
@@ -658,4 +688,97 @@ async fn main() -> Result<(), Box<dyn Error>> {
     std::io::Write::flush(&mut std::io::stdout())?;
     std::future::pending::<()>().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: &str = r#"
+empty = "first-empty.json"
+
+[[route]]
+query = "one"
+file = "a.json"
+
+[llm.request]
+title = "one"
+
+[llm.advice]
+picks = [{ id = "c1", reason = "first" }]
+
+[llm.did_you_mean]
+titles = ["x"]
+
+[llm.poster_names]
+throwaway = []
+
+[llm.title_phrases]
+phrases = ["p"]
+"#;
+
+    const SECOND: &str = r#"
+empty = "second-empty.json"
+
+[[route]]
+query = "two"
+file = "b.json"
+
+[[serve]]
+hash = "abc"
+file = "served.bin"
+
+[llm.other]
+fine = true
+
+[llm.advice]
+picks = [{ id = "c2", reason = "second" }]
+"#;
+
+    #[test]
+    fn the_five_existing_schema_names_answer_as_before() -> Result<(), Box<dyn Error>> {
+        let routes = parse_routes(FIRST)?;
+        let title = |name: &str, key: &str| {
+            routes
+                .llm
+                .answer(name)
+                .and_then(|v| v.get(key))
+                .map(ToString::to_string)
+        };
+        assert_eq!(title("request", "title").as_deref(), Some("\"one\""));
+        assert!(title("advice", "picks").is_some_and(|p| p.contains("first")));
+        assert!(title("did_you_mean", "titles").is_some_and(|p| p.contains('x')));
+        assert_eq!(title("poster_names", "throwaway").as_deref(), Some("[]"));
+        assert!(title("title_phrases", "phrases").is_some_and(|p| p.contains('p')));
+        assert!(routes.llm.answer("nothing").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_llm_table_answers_the_schema_of_its_name() -> Result<(), Box<dyn Error>> {
+        let routes = parse_routes(SECOND)?;
+        let other = routes.llm.answer("other").ok_or("no answer for other")?;
+        assert_eq!(other.get("fine").and_then(toml::Value::as_bool), Some(true));
+        assert!(routes.llm.answer("request").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn two_routes_files_merge_the_second_added_to_the_first() -> Result<(), Box<dyn Error>> {
+        let mut routes = parse_routes(FIRST)?;
+        routes.merge(parse_routes(SECOND)?);
+        let queries: Vec<&str> = routes.routes.iter().map(|r| r.query.as_str()).collect();
+        assert_eq!(queries, ["one", "two"]);
+        assert_eq!(routes.serves.len(), 1, "the second's serve is added");
+        assert_eq!(routes.serves[0].hash, "abc");
+        assert_eq!(routes.empty.as_deref(), Some("second-empty.json"));
+        assert!(routes.llm.answer("other").is_some(), "the second's table");
+        assert!(routes.llm.answer("request").is_some(), "the first's table");
+        let advice = routes.llm.answer("advice").ok_or("no advice")?.to_string();
+        assert!(
+            advice.contains("second"),
+            "a table of the same name is replaced: {advice}"
+        );
+        Ok(())
+    }
 }
