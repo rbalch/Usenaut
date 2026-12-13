@@ -130,7 +130,7 @@ A fix routed to an earlier task PR keeps the originating review stage.
 in parallel.** `subagent_type: thread-judge`, no worktree isolation
 (it is read-only and works in the PR's named worktree). Brief: PR number and task id, the
 worktree's absolute path, the task file's absolute root path, the top-of-stack worktree,
-a scratch dir of its own under the session scratchpad, and each thread's id, file, line
+a scratch dir of its own under the session scratchpad (and a Try it of its own, `orchestrate` section 1, if it may run the fixture server), and each thread's id, file, line
 author and comment text verbatim (a human's thread flagged as one). It returns a per-thread recommendation with the reproduction
 command and output.
 
@@ -242,7 +242,7 @@ so this is a fresh one. Its brief:
   Then fix to green. A thread that cannot be tested (a doc comment) says so instead.
 - `make check` exit 0 with its cargo `test result:` lines quoted, and the PR's Try it (from its body) still producing what it says.
 - Scope is the threads. Anything else it notices is reported, not fixed.
-- The same secret hygiene, every human hold in force, and structured return as `orchestrate` section 1.
+- The same secret hygiene, every human hold in force, a Try it of its own, and structured return as `orchestrate` section 1.
 
 **Reviewers:** as `orchestrate` sections 2 and 3, with the originating review stage
 and prior accepted limitations in both briefs. In `pr-feedback`, the shared risk
