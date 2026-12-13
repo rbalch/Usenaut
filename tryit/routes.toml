@@ -124,6 +124,13 @@ throwaway = []
 [llm.title_phrases]
 phrases = ["rotf 2009"]
 
+# What the LLM stand-in reads from bare release names at step `r` of the title ladder. TOML has no
+# null, so the fields and ids left out read as null: only `n1` (the best-ranked bare row) is read.
+[llm.name_rescue]
+names = [
+  { id = "n1", source = "web-dl", codec = "h264" },
+]
+
 # `usenaut indexer search --on-easynews`: the PCOK NZB's largest file name finds a hand-made page
 # with one exact row (in other case) among rows that only contain the name; the PRoDJi NZB's
 # largest file finds the 46 Dune rows, none of which match.

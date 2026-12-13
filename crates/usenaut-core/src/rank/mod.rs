@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use crate::config::BehaviourConfig;
 use crate::easynews::Row;
+use crate::llm::jobs::Rescued;
 use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
 use crate::release::title_matches;
@@ -101,15 +102,21 @@ pub struct TitleAlias {
 /// alias: the title check passes when the name starts with the request's title or with the
 /// alias, and a year right after the alias that differs from `alias.year` fails it. Every
 /// other rule applies to every row alike.
-pub fn rank_for_movie_aliased(
+///
+/// The kept rows named in `rescued` (by row hash) take what the LLM read from their names before
+/// they are scored. The filter has already run, on the rows as they were: a rescue changes a
+/// kept row's score and never whether it is kept. A rescued resolution the request excludes, or
+/// a source the prefs block, is left out: the row keeps that field unknown.
+pub fn rank_for_movie_rescued(
     rows: &[Row],
     request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
     movie_runtime_mins: Option<u32>,
     aliases: &HashMap<String, TitleAlias>,
+    rescued: &HashMap<String, Rescued>,
 ) -> Ranking {
-    rank_with(rows, request, prefs, behaviour, |c| {
+    let why = |c: &Candidate| {
         let mut why = reasons_for_movie(c, request, prefs, movie_runtime_mins);
         let alias = aliases.get(&c.row.hash);
         if let Some(alias) = alias
@@ -118,7 +125,8 @@ pub fn rank_for_movie_aliased(
             why.retain(|r| r != TITLE_MISMATCH);
         }
         why
-    })
+    };
+    rank_candidates(candidates(rows), request, prefs, behaviour, why, rescued)
 }
 
 /// Filter with `why`, score the survivors and sort them.
@@ -129,22 +137,34 @@ fn rank_with(
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
 ) -> Ranking {
-    rank_candidates(candidates(rows), request, prefs, behaviour, why)
+    rank_candidates(
+        candidates(rows),
+        request,
+        prefs,
+        behaviour,
+        why,
+        &HashMap::new(),
+    )
 }
 
-/// Filter `all` with `why`, score the survivors and sort them.
+/// Filter `all` with `why`, apply `rescued` to the survivors, score them and sort them. A dropped
+/// candidate is kept as it was.
 fn rank_candidates(
     all: Vec<Candidate>,
     request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
+    rescued: &HashMap<String, Rescued>,
 ) -> Ranking {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for candidate in all {
+    for mut candidate in all {
         let why = why(&candidate);
         if why.is_empty() {
+            if let Some(rescued) = rescued.get(&candidate.row.hash) {
+                candidate.apply_rescue(&filter::allowed(rescued, request, prefs));
+            }
             let mut parts = score(&candidate, prefs);
             parts.extend(year_part(&candidate, request));
             kept.push(Scored {

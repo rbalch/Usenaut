@@ -229,6 +229,8 @@ fn run_setup(
                         Some("request") => request.clone(),
                         Some("advice") => advice.clone(),
                         Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
+                        // A bare name in the results (the avi) makes the ladder ask to read it.
+                        Some("name_rescue") => Some(serde_json::json!({"names": []})),
                         _ => None,
                     };
                     match canned {
@@ -1802,7 +1804,15 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
         "no reason without advice: {}",
         o.out
     );
-    assert_eq!(o.out.matches("LLM offline").count(), 1);
+    // The banner says it once; the name rescue, which meets the dead LLM first, says it as a step.
+    assert_eq!(
+        o.out
+            .lines()
+            .filter(|l| l.starts_with("LLM offline"))
+            .count(),
+        1
+    );
+    assert!(o.out.contains("step r skipped: LLM offline"), "{}", o.out);
     assert!(o.saved_line().is_some(), "{}", o.out);
     assert_eq!(o.files().len(), 1);
     Ok(())
@@ -1824,7 +1834,7 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     };
     let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
-    assert_eq!(o.llm_requests, 1);
+    assert_eq!(o.llm_requests, 2, "the name rescue, then the advice");
     assert!(o.err.contains(ASKING), "{}", o.err);
     let lines: Vec<&str> = o.out.lines().collect();
     let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
@@ -1943,7 +1953,10 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
         "{}",
         o.out
     );
-    assert_eq!(o.llm_requests, 3, "advice, the Refine parse, advice again");
+    assert_eq!(
+        o.llm_requests, 4,
+        "the name rescue, advice, the Refine parse, advice again"
+    );
     assert_eq!(o.out.matches("      LLM: B reason").count(), 2, "{}", o.out);
     assert!(o.out.ends_with("skipped\n"), "{}", o.out);
     Ok(())
@@ -2825,6 +2838,10 @@ mod ladder {
                                     } else {
                                         "{\"phrases\": [\"rotf 2009\"]}"
                                     }}}]}),
+                            ),
+                            Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "{\"names\": []}"}}]}),
                             ),
                             _ => ResponseTemplate::new(500),
                         }

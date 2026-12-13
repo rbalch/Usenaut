@@ -1273,6 +1273,11 @@ fn run_ladder(
                                 "message": {"role": "assistant",
                                     "content": "{\"titles\": [\"transformers revenge of the fallen\"]}"}}]}),
                         ),
+                        // The bare names of the results are read, and nothing is found in them.
+                        Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "{\"names\": []}"}}]}),
+                        ),
                         // Near-ties are advised on: both rows, as given.
                         Some("advice") => ResponseTemplate::new(200).set_body_json(
                             serde_json::json!({"choices": [{"finish_reason": "stop",
@@ -1532,7 +1537,8 @@ fn a_dune_search_that_meets_the_bar_in_step_one_prints_one_step_line() -> TestRe
 }
 
 #[test]
-fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm() -> TestResult {
+fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm_for_phrases()
+-> TestResult {
     let got = run_ladder(
         &[(ROTF, hard_fixture("movie-transformers-rotf.json")?)],
         Tmdb::NoKey,
@@ -1545,6 +1551,7 @@ fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm() ->
         step_lines(&o.out),
         [
             "step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p",
+            "step r rescue: read 2 names, 0 changed rank, none meets 1080p",
             "step 2b skipped: no film facts",
             "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p"
         ],

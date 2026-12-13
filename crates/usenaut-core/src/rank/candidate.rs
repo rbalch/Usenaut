@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use super::ArchiveSet;
 use super::archive::{quoted_file, subject_prefix};
 use crate::easynews::Row;
+use crate::llm::jobs::Rescued;
 use crate::release::{Codec, ParsedName, parse};
 
 const MIB: u64 = 1024 * 1024;
@@ -82,6 +83,42 @@ impl Candidate {
             archive: Some(set.clone()),
             row,
         })
+    }
+
+    /// Fill what the name left empty from what the LLM read: the codec, the source, the HDR tags,
+    /// and the resolution only when there is none (a row's width has already given one).
+    /// Nothing a filter reads changes. `true` when anything was filled.
+    pub fn apply_rescue(&mut self, rescued: &Rescued) -> bool {
+        let mut filled = false;
+        if self.resolution.is_none()
+            && let Some(resolution) = rescued.resolution
+        {
+            self.resolution = Some(resolution);
+            filled = true;
+        }
+        if self.parsed.codec.is_none()
+            && let Some(codec) = rescued.codec
+        {
+            self.parsed.codec = Some(codec);
+            filled = true;
+        }
+        if self.codec.is_none()
+            && let Some(codec) = rescued.codec
+        {
+            self.codec = Some(codec);
+            filled = true;
+        }
+        if self.parsed.source.is_none()
+            && let Some(source) = rescued.source
+        {
+            self.parsed.source = Some(source);
+            filled = true;
+        }
+        if self.parsed.hdr.is_empty() && !rescued.hdr.is_empty() {
+            self.parsed.hdr.clone_from(&rescued.hdr);
+            filled = true;
+        }
+        filled
     }
 
     pub fn from_row(row: &Row) -> Self {
@@ -246,5 +283,76 @@ pub(super) fn language_name(code: &str) -> &str {
         "rus" => "Russian",
         "pol" => "Polish",
         _ => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::Source;
+
+    fn bare_row(name: &str, xres: Option<u32>) -> Candidate {
+        let row: Row = serde_json::from_value(serde_json::json!({
+            "hash": "h", "fn": name, "extension": ".mkv", "rawSize": 1_000_000_000_u64,
+            "xres": xres, "sig": "s", "passwd": false, "virus": false,
+        }))
+        .unwrap_or_else(|e| panic!("a row: {e}"));
+        Candidate::from_row(&row)
+    }
+
+    #[test]
+    fn rescue_fills_only_what_is_empty_and_says_whether_it_filled_anything() {
+        let all = Rescued {
+            resolution: Some(2160),
+            codec: Some(Codec::Av1),
+            source: Some(Source::Bluray),
+            hdr: vec!["hdr10".to_owned()],
+        };
+        let mut c = bare_row("Some Film", None);
+        assert!(c.apply_rescue(&all));
+        assert_eq!(c.resolution, Some(2160));
+        assert_eq!(c.codec, Some(Codec::Av1));
+        assert_eq!(c.parsed.codec, Some(Codec::Av1));
+        assert_eq!(c.parsed.source, Some(Source::Bluray));
+        assert_eq!(c.parsed.hdr, ["hdr10"]);
+        // A second rescue changes nothing: every field is full.
+        let other = Rescued {
+            resolution: Some(480),
+            codec: Some(Codec::Xvid),
+            source: Some(Source::Cam),
+            hdr: vec!["dv".to_owned()],
+        };
+        assert!(!c.apply_rescue(&other));
+        assert_eq!(c.resolution, Some(2160));
+        assert_eq!(c.parsed.source, Some(Source::Bluray));
+        assert_eq!(c.parsed.hdr, ["hdr10"]);
+        assert!(!c.apply_rescue(&Rescued::default()));
+    }
+
+    #[test]
+    fn a_width_resolution_is_never_replaced_and_nothing_a_filter_reads_changes() {
+        let mut c = bare_row("Some Film 2009", Some(1920));
+        let (title, year, langs, size, runtime) = (
+            c.parsed.title.clone(),
+            c.parsed.year,
+            c.parsed.languages.clone(),
+            c.size_gib,
+            c.runtime_secs,
+        );
+        let rescued = Rescued {
+            resolution: Some(2160),
+            ..Rescued::default()
+        };
+        assert!(!c.apply_rescue(&rescued));
+        assert_eq!(c.resolution, Some(1080));
+        assert_eq!(
+            (
+                c.parsed.title.clone(),
+                c.parsed.year,
+                c.parsed.languages.clone()
+            ),
+            (title, year, langs)
+        );
+        assert_eq!((c.size_gib, c.runtime_secs), (size, runtime));
     }
 }
