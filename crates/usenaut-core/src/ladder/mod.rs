@@ -21,13 +21,13 @@ use crate::config::BehaviourConfig;
 use crate::easynews::{FileType, Row, SearchBackend, SearchPage, SearchQuery, search_all};
 use crate::error::Result;
 use crate::get::movie;
-use crate::llm::jobs::title_phrases;
+use crate::llm::jobs::{Rescued, rescue_names, title_phrases};
 use crate::llm::{LlmClient, RulesOnlyReason};
 use crate::metadata::{FilmFacts, MetadataProvider};
 use crate::prefs::{Bar, VideoPrefs};
 use crate::rank::{
-    ArchiveSet, Ranking, TitleAlias, grade, group_sets, merge_rankings, rank_for_movie_aliased,
-    rank_sets, repost_key,
+    ArchiveSet, Candidate, Ranking, TitleAlias, grade, group_sets, merge_rankings,
+    rank_for_movie_rescued, rank_sets, repost_key,
 };
 use crate::request::{Request, search_text};
 
@@ -37,7 +37,7 @@ use variants::{is_year, kept_alternatives, query_text, title_variants_after};
 /// Result pages an archive search reads at most.
 const ARCHIVE_PAGES: u32 = 3;
 
-/// Why step 2b did not run when the LLM could not be reached.
+/// Why step 2b or the name rescue did not run when the LLM could not be reached.
 pub const LLM_OFFLINE: &str = "LLM offline";
 /// Why step 2b did not run for want of a film to ask about.
 pub const NO_FILM_FACTS: &str = "no film facts";
@@ -95,6 +95,15 @@ pub struct StepReport {
     pub met: usize,
     /// Why the step did not run.
     pub skipped: Option<String>,
+    /// What the name-rescue step read; `Some` only for step `"r"`.
+    pub rescue: Option<RescueCounts>,
+}
+
+/// What the name-rescue step did: names sent to the LLM, and rows whose rank changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RescueCounts {
+    pub read: usize,
+    pub changed: usize,
 }
 
 impl StepReport {
@@ -103,6 +112,17 @@ impl StepReport {
     pub fn line(&self, bar: Bar) -> String {
         if let Some(reason) = &self.skipped {
             return format!("step {} skipped: {reason}", self.step);
+        }
+        if let Some(rescue) = self.rescue {
+            let met = if self.met == 0 {
+                format!("none meets {bar}")
+            } else {
+                format!("{} meet {bar}", self.met)
+            };
+            return format!(
+                "step {} rescue: read {} names, {} changed rank, {met}",
+                self.step, rescue.read, rescue.changed
+            );
         }
         let what = if self.step == "1" {
             "candidates"
@@ -127,6 +147,7 @@ impl StepReport {
 pub enum Step {
     Title,
     Variants,
+    Rescue,
     Phrases,
     Archives,
 }
@@ -189,6 +210,9 @@ pub(crate) struct Pool {
     aliases: HashMap<String, TitleAlias>,
     /// What found each video row, by hash.
     provenance: HashMap<String, Provenance>,
+    /// What the LLM read from the names of bare rows, by hash; applied to the kept rows after the
+    /// filters, so it never changes which rows are kept.
+    rescued: HashMap<String, Rescued>,
     archive_rows: Vec<Row>,
     /// Every archive query run, in order, with whether an LLM phrase made it.
     archive_queries: Vec<(String, bool)>,
@@ -215,13 +239,14 @@ impl Pool {
         prefs: &VideoPrefs,
         behaviour: &BehaviourConfig,
     ) -> Ranked {
-        let video = rank_for_movie_aliased(
+        let video = rank_for_movie_rescued(
             &self.rows,
             request,
             prefs,
             behaviour,
             runtime_mins,
             &self.aliases,
+            &self.rescued,
         );
         let grouped = group_sets(&self.archive_rows);
         let mut sets_found = HashMap::new();
@@ -419,7 +444,15 @@ pub async fn climb_with(
     let variants =
         title_variants_after(case.facts, case.request, case.prefs, case.behaviour, &first);
     earlier.extend(variants.iter().map(|(q, _)| q.clone()));
-    if climber.step("2a", variants).await? || case.max_step < Step::Phrases {
+    if climber.step("2a", variants).await? || case.max_step < Step::Rescue {
+        return Ok(climber.finish());
+    }
+    if let Some(llm) = llm
+        && climber.rescue(llm).await
+    {
+        return Ok(climber.finish());
+    }
+    if case.max_step < Step::Phrases {
         return Ok(climber.finish());
     }
     if let Some(llm) = llm {
@@ -475,6 +508,7 @@ impl Climber<'_> {
             new_rows: 0,
             met: 0,
             skipped: Some(reason.to_owned()),
+            rescue: None,
         });
     }
 
@@ -574,8 +608,78 @@ impl Climber<'_> {
             new_rows,
             met,
             skipped: None,
+            rescue: None,
         });
         Ok(met)
+    }
+
+    /// Step `r`, run when nothing found so far meets the bar: ask the LLM to read the names of
+    /// the best-ranked bare rows, apply what it read to those rows' scoring, and report. Skipped
+    /// silently when no ranked row is bare; reported as skipped when the LLM cannot answer.
+    /// Returns whether a row now meets the bar. The rows kept and dropped are the filters' as
+    /// before: the answer only changes the kept rows' fields.
+    async fn rescue(&mut self, llm: &dyn LlmClient) -> bool {
+        let before = self.rank();
+        let cap = self.case.behaviour.max_choices.saturating_mul(2);
+        let bare: Vec<&Candidate> = before
+            .ranking
+            .candidates
+            .iter()
+            .map(|s| &s.candidate)
+            .filter(|c| c.archive.is_none() && c.parsed.bare)
+            .take(cap)
+            .collect();
+        if bare.is_empty() {
+            return false;
+        }
+        let answers = match rescue_names(Some(llm), &bare).await {
+            Ok(answers) => answers,
+            Err(_) => {
+                self.skip("r", LLM_OFFLINE);
+                return false;
+            }
+        };
+        let read = bare.len();
+        let hashes: Vec<String> = bare.iter().map(|c| c.row.hash.clone()).collect();
+        let order = |ranked: &Ranked| -> Vec<String> {
+            ranked
+                .ranking
+                .candidates
+                .iter()
+                .map(|s| s.candidate.row.hash.clone())
+                .collect()
+        };
+        let was = order(&before);
+        for (hash, answer) in hashes.into_iter().zip(answers) {
+            if let Some(answer) = answer {
+                self.pool.rescued.insert(hash, answer);
+            }
+        }
+        let after = self.rank();
+        let changed = order(&after)
+            .iter()
+            .zip(&was)
+            .filter(|(now, then)| now != then)
+            .count();
+        let runtime = self.runtime();
+        let met = after
+            .ranking
+            .candidates
+            .iter()
+            .filter(|s| {
+                !after.unchecked.contains(&s.candidate.row.hash)
+                    && grade(&s.candidate, self.case.prefs, runtime).meets(self.case.bar)
+            })
+            .count();
+        self.report(StepReport {
+            step: "r".to_owned(),
+            query: None,
+            new_rows: 0,
+            met,
+            skipped: None,
+            rescue: Some(RescueCounts { read, changed }),
+        });
+        met > 0
     }
 
     /// Step 3: search for RAR sets with the step-1 text and with each query of steps 2a and 2b
@@ -662,6 +766,7 @@ impl Climber<'_> {
             new_rows,
             met,
             skipped: None,
+            rescue: None,
         });
         Ok(())
     }

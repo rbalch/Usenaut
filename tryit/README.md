@@ -112,3 +112,18 @@ Always use the private server (`-L tp`), started from the shell that has the set
 started on an already-running tmux server takes that server's environment, not this shell's `XDG_*` and
 `USENAUT_*`, and would run against your real config. A fresh `-L tp` server inherits the shell that starts it, and
 `kill-server` ends it. Add `--plain` to `get` for the numbered prompt on a terminal.
+
+## Name rescue (step `r`)
+
+When nothing found by steps 1 and 2a meets the bar and a ranked row has a bare name (no resolution, codec or
+source the parser can read, such as `Transformers 2 - Die Rache.mp4`), the title ladder asks the LLM, in one call,
+to read those names, and says so in a `step r rescue: read <n> names, <k> changed rank, ...` line. The canned
+`[llm.name_rescue]` reads `n1` (the best-ranked bare row) as `web-dl` and `h264`; every field and id it leaves out
+reads as null. With `--no-llm`, or when something
+meets the bar, the step is silent; with `--llm off` it prints `step r skipped: LLM offline` and the climb goes on.
+
+    export USENAUT_TMDB_API_KEY=tryit
+    ./target/debug/usenaut get "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep '^step r'
+    # → step r rescue: read 4 names, <k> changed rank, none meets 2160p
+    ./target/debug/usenaut get --no-llm "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep -c '^step r'
+    # → 0
