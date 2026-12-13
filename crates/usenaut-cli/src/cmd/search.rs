@@ -524,7 +524,7 @@ pub(super) fn printable(text: &str) -> String {
 }
 
 /// Matches Unicode 15.1 general category Cf, listed explicitly to avoid a dependency.
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(u32::from(c),
         0x00AD
         | 0x0600..=0x0605

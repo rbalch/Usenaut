@@ -2,6 +2,7 @@
 //! session, a renderer and a key table. Nothing here decides anything: it draws the model and
 //! turns keys into the core's `Action`s.
 
+pub mod detail;
 pub mod shortlist;
 
 pub use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -19,6 +20,14 @@ pub struct RowView {
     pub group: String,
     pub size: String,
     pub grade: String,
+    /// The LLM's reason for this row's place.
+    pub reason: Option<String>,
+    /// Why the LLM flagged this row as suspicious.
+    pub suspicious: Option<String>,
+    /// How the row was found, when an LLM phrase did.
+    pub found_by: Option<String>,
+    /// The explanation lines, when `explain` has run for this row.
+    pub breakdown: Vec<String>,
 }
 
 /// What the shortlist screen shows.
@@ -28,4 +37,8 @@ pub struct ShortlistModel {
     pub preselected: Option<usize>,
     pub banners: Vec<String>,
     pub report: Vec<String>,
+    /// The title ladder's step lines.
+    pub steps: Vec<String>,
+    /// A one-line notice, such as `no more candidates`.
+    pub status: Option<String>,
 }

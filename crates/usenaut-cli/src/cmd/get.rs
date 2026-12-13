@@ -666,6 +666,17 @@ async fn prompt_loop(
     Ok(())
 }
 
+/// What both front-ends say when `More` finds no other page.
+const NO_MORE: &str = "no more candidates";
+
+/// Show the next page. Whether it changed: the first row is a different release.
+async fn more(app: &Usenaut, session: &mut Session) -> Result<bool, Stop> {
+    let first = |s: &Session| s.shortlist.first().map(|c| c.candidate.row.hash.clone());
+    let before = first(session);
+    act(app, session, Action::More).await?;
+    Ok(first(session) != before)
+}
+
 /// Run what the user chose, through the same code whether a prompt or the screen asked.
 async fn apply(
     app: &Usenaut,
@@ -679,20 +690,10 @@ async fn apply(
         Action::Pick(i) => pick(app, session, i, PickedBy::Typed, ctx, out).await?,
         Action::PickVia(i, by) => pick(app, session, i, by, ctx, out).await?,
         Action::More => {
-            let before = session
-                .shortlist
-                .first()
-                .map(|s| s.candidate.row.hash.clone());
-            act(app, session, Action::More).await?;
-            if session
-                .shortlist
-                .first()
-                .map(|s| s.candidate.row.hash.clone())
-                == before
-            {
-                let _ = writeln!(out, "no more candidates");
-            } else {
+            if more(app, session).await? {
                 write_shortlist(session, out);
+            } else {
+                let _ = writeln!(out, "{NO_MORE}");
             }
         }
         Action::Explain(i) => {
@@ -718,7 +719,8 @@ async fn apply(
 }
 
 /// Choose on the full-screen table until the user picks or skips. The screen is left before
-/// the action runs, so a download draws its progress line on the normal terminal.
+/// the action that ends the choice runs, so a download draws its progress line on the normal
+/// terminal.
 async fn screen_loop(
     app: &Usenaut,
     session: &mut Session,
@@ -727,9 +729,7 @@ async fn screen_loop(
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
     while session.state == State::Choosing {
-        let model = shortlist_model(session);
-        let action = choose_on_screen(&model)
-            .map_err(|e| Stop::failed(format!("cannot use the terminal: {e}")))?;
+        let action = choose_on_screen(app, session).await?;
         apply(app, session, action, ctx, out, err).await?;
     }
     Ok(())
@@ -744,28 +744,62 @@ impl Drop for Screen {
     }
 }
 
-/// Show `model` full-screen and return what the user chose. The panic hook ratatui installs
-/// restores the terminal on a panic; the guard does on every other exit.
-fn choose_on_screen(model: &crate::tui::ShortlistModel) -> std::io::Result<Action> {
+/// Show the shortlist full-screen and return the action that ends the choice. Explain and More
+/// run here, on the one screen, because they download nothing: the screen stays up, the cursor
+/// stays put, and only the model is rebuilt. The panic hook ratatui installs restores the
+/// terminal on a panic; the guard does on every other exit.
+async fn choose_on_screen(app: &Usenaut, session: &mut Session) -> Result<Action, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
-    let mut terminal = ratatui::try_init().inspect_err(|_| {
+    let on_terminal = |e: std::io::Error| Stop::failed(format!("cannot use the terminal: {e}"));
+    let mut terminal = ratatui::try_init().map_err(|e| {
         // Raw mode may be on already: undo whatever got done.
         let _ = ratatui::try_restore();
+        on_terminal(e)
     })?;
     let _screen = Screen;
-    let mut selected = start(model);
+    let mut model = shortlist_model(session, None, None);
+    let mut state = start(&model);
     loop {
-        terminal.draw(|frame| render(frame, model, selected))?;
-        let Event::Key(key) = event::read()? else {
+        let height = terminal
+            .draw(|frame| render(frame, &model, &state))
+            .map_err(on_terminal)?
+            .area
+            .height;
+        // What on_key needs to know of the drawing: how tall the detail pane came out.
+        state.pane = crate::tui::shortlist::pane_height(&model, &state, height);
+        let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        match on_key(model, selected, key) {
-            KeyOutcome::Move(row) => selected = row,
+        let outcome = on_key(&model, &state, key);
+        if !matches!(outcome, KeyOutcome::Ignored) {
+            model.status = None;
+        }
+        match outcome {
+            KeyOutcome::Move(row) => {
+                state.selected = row;
+                state.explaining = false;
+                state.scroll = 0;
+            }
+            KeyOutcome::View(next) => state = next,
+            KeyOutcome::Act(Action::Explain(row)) => {
+                act(app, session, Action::Explain(row)).await?;
+                model = shortlist_model(session, Some(row), None);
+                state.selected = row;
+                state.explaining = true;
+                state.scroll = 0;
+            }
+            KeyOutcome::Act(Action::More) => {
+                let status = (!more(app, session).await?).then(|| NO_MORE.to_owned());
+                model = shortlist_model(session, None, status);
+                state.selected = state.selected.min(model.rows.len().saturating_sub(1));
+                state.explaining = false;
+                state.scroll = 0;
+            }
             KeyOutcome::Act(action) => return Ok(action),
             KeyOutcome::Ignored => {}
         }
@@ -846,11 +880,12 @@ fn write_shortlist(session: &Session, out: &mut dyn Write) {
         if let Some(reason) = session.reason(i) {
             let _ = writeln!(out, "      LLM: {}", printable(reason));
         }
+        if let Some(flag) = session.suspicious(i) {
+            let _ = writeln!(out, "      \u{26a0} suspicious: {}", printable(flag));
+        }
         // A row an LLM phrase found says so: with no runtime of its own, nothing vouches for it.
-        if session.unchecked(i) {
-            let _ = writeln!(out, "      LLM phrase, runtime unchecked");
-        } else if matches!(session.provenance(i), Some(Provenance::LlmPhrase(_))) {
-            let _ = writeln!(out, "      found by an LLM phrase");
+        if let Some(found) = found_by(session, i) {
+            let _ = writeln!(out, "      {found}");
         }
     }
     for line in session.bar_report().lines() {
@@ -986,9 +1021,27 @@ fn human(bytes: f64) -> String {
     }
 }
 
+const LLM_UNCHECKED: &str = "LLM phrase, runtime unchecked";
+const LLM_FOUND: &str = "found by an LLM phrase";
+
+/// What found row `index`, in the words the plain prompt prints under it.
+fn found_by(session: &Session, index: usize) -> Option<String> {
+    if session.unchecked(index) {
+        Some(LLM_UNCHECKED.to_owned())
+    } else if matches!(session.provenance(index), Some(Provenance::LlmPhrase(_))) {
+        Some(LLM_FOUND.to_owned())
+    } else {
+        None
+    }
+}
+
 /// The shortlist as the full-screen view shows it: each cell is the token the plain row
 /// prints for the same field, through `printable`.
-pub fn shortlist_model(session: &Session) -> crate::tui::ShortlistModel {
+pub fn shortlist_model(
+    session: &Session,
+    explained: Option<usize>,
+    status: Option<String>,
+) -> crate::tui::ShortlistModel {
     let grades = session.grades();
     let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
     let rows = session
@@ -1027,6 +1080,19 @@ pub fn shortlist_model(session: &Session) -> crate::tui::ShortlistModel {
                     c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
                 ),
                 grade: grades.get(i).map_or(String::new(), ToString::to_string),
+                reason: session.reason(i).map(printable),
+                suspicious: session.suspicious(i).map(printable),
+                found_by: found_by(session, i),
+                breakdown: if explained == Some(i) {
+                    session
+                        .explanation
+                        .iter()
+                        .flatten()
+                        .map(|l| printable(l))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();
@@ -1040,6 +1106,15 @@ pub fn shortlist_model(session: &Session) -> crate::tui::ShortlistModel {
             .iter()
             .map(|l| printable(l))
             .collect(),
+        steps: {
+            let bar = session.bar_report().bar;
+            session
+                .steps()
+                .iter()
+                .map(|step| printable(&step.line(bar)))
+                .collect()
+        },
+        status: status.map(|s| printable(&s)),
     }
 }
 
