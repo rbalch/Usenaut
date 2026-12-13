@@ -1847,6 +1847,30 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
 }
 
 #[test]
+fn the_plain_prompt_prints_a_flagged_rows_suspicion_under_that_row_only() -> TestResult {
+    let advice = serde_json::json!({"picks": [
+        {"id": "c2", "reason": "B reason", "suspicious": "fake: DV-only\u{1b}[2J"},
+        {"id": "c1", "reason": "A reason", "suspicious": null}
+    ]});
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(advice),
+    };
+    let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    assert_eq!(o.out.matches("suspicious:").count(), 1, "{}", o.out);
+    let at = lines
+        .iter()
+        .position(|l| l.contains("suspicious:"))
+        .ok_or("no suspicious line")?;
+    assert_eq!(lines[at], "      \u{26a0} suspicious: fake: DV-only?[2J");
+    assert_eq!(lines[at - 1], "      LLM: B reason", "{lines:?}");
+    assert!(lines[at - 2].contains("MAX.WEB-DL"), "{lines:?}");
+    Ok(())
+}
+
+#[test]
 fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResult {
     let llm = Llm::Serves {
         request: None,
@@ -3136,8 +3160,8 @@ mod shortlist_view {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        CLEAR, Farm, Llm, PASS, Seed, Setup, TestResult, USER, fixture_with, go, printed_rows,
-        run_setup,
+        CLEAR, Farm, Llm, PASS, Seed, Setup, TestResult, UNCLEAR, USER, fixture_with, go,
+        printed_rows, run_setup,
     };
 
     #[test]
@@ -3170,6 +3194,14 @@ mod shortlist_view {
 
     /// A single-movie session on the unscaled fixture, with `kebab_as` as the first row's group.
     fn session(kebab_as: &str) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        session_with(kebab_as, None)
+    }
+
+    /// As [`session`], with an LLM that answers the ranking question with `advice`.
+    fn session_with(
+        kebab_as: &str,
+        advice: Option<serde_json::Value>,
+    ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let (page, _) = fixture_with(&server.uri(), 1, Some(kebab_as))?;
@@ -3179,15 +3211,37 @@ mod shortlist_view {
                 .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
                 .mount(&server),
         );
+        // The LLM is asked only when no row wins clearly.
+        let with_llm = advice.is_some();
+        let margin = if with_llm { UNCLEAR } else { CLEAR };
+        if let Some(advice) = advice {
+            rt.block_on(
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(move |r: &wiremock::Request| {
+                        let sent: serde_json::Value =
+                            serde_json::from_slice(&r.body).unwrap_or_default();
+                        if sent["response_format"]["json_schema"]["name"].as_str() == Some("advice")
+                        {
+                            ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({"choices": [{"finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": advice.to_string()}}]}),
+                            )
+                        } else {
+                            ResponseTemplate::new(500)
+                        }
+                    })
+                    .mount(&server),
+            );
+        }
         let cfg = tempfile::tempdir()?;
         let dir = cfg.path().join("usenaut");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
             dir.join("config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{}\"\n[downloads]\ntv = \"{}/tv\"\nmovies = \"{}/m\"\n{CLEAR}",
+                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
                 server.uri(),
-                cfg.path().display(),
                 cfg.path().display()
             ),
         )?;
@@ -3197,6 +3251,13 @@ mod shortlist_view {
             _ => None,
         };
         let config = Config::load(&dir)?;
+        let llm: Option<Arc<dyn usenaut_core::llm::LlmClient>> = if with_llm {
+            Some(Arc::new(usenaut_core::llm::OpenAiCompatible::new(
+                &config.llm,
+            )?))
+        } else {
+            None
+        };
         let secrets = Secrets::load(&dir, &env)?;
         let deps = Deps::production(
             &config,
@@ -3207,7 +3268,7 @@ mod shortlist_view {
                 bytes_per_sec: None,
                 cancel: CancelHandle::new(),
             },
-            None,
+            llm,
         )?;
         let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
         let started =
@@ -3247,7 +3308,7 @@ mod shortlist_view {
         // U+202E (a bidi override) and ESC in the name; JSON escapes keep the fixture valid.
         let mut session = session("-Ke\\u202ebab\\u001bX")?;
         session.banners.push("ban\u{202e}ner".to_owned());
-        let model = usenaut_cli::cmd::get::shortlist_model(&session);
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
         let names: Vec<&str> = model.rows.iter().map(|r| r.name.as_str()).collect();
         assert!(
             names.iter().any(|n| n.contains("Ke?bab?X")),
@@ -3261,6 +3322,71 @@ mod shortlist_view {
             model.banners.iter().any(|b| b == "ban?ner"),
             "{:?}",
             model.banners
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_carries_the_breakdown_for_the_explained_row_only_the_steps_and_the_status()
+    -> TestResult {
+        let mut session = session("-Kebab")?;
+        session.explanation = Some(vec![
+            "  = 51 total\u{1b}[2J".to_owned(),
+            "nearest dropped:".to_owned(),
+        ]);
+        let plain = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        assert!(plain.rows.iter().all(|r| r.breakdown.is_empty()));
+        assert_eq!(plain.status, None);
+        let model = usenaut_cli::cmd::get::shortlist_model(
+            &session,
+            Some(1),
+            Some("no more candidates".to_owned()),
+        );
+        assert_eq!(
+            model.rows[1].breakdown,
+            ["  = 51 total?[2J", "nearest dropped:"]
+        );
+        assert!(model.rows[0].breakdown.is_empty() && model.rows[2].breakdown.is_empty());
+        assert_eq!(model.status.as_deref(), Some("no more candidates"));
+        assert_eq!(model.steps.len(), session.steps().len());
+        assert!(!model.steps.is_empty(), "the ladder ran");
+        let bar = session.bar_report().bar;
+        for (line, step) in model.steps.iter().zip(session.steps()) {
+            assert_eq!(*line, step.line(bar));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_carries_each_rows_reason_and_flag_as_the_session_has_them() -> TestResult {
+        let advice = serde_json::json!({"picks": [
+            {"id": "c2", "reason": "B reason\u{202e}", "suspicious": "fake: DV-only\u{1b}[2J"},
+            {"id": "c1", "reason": "A reason", "suspicious": null},
+            {"id": "c3", "reason": "C reason", "suspicious": null}
+        ]});
+        let session = session_with("-Kebab", Some(advice))?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let printable = |s: &str| s.replace(['\u{202e}', '\u{1b}'], "?");
+        assert!(
+            (0..3).any(|i| session.suspicious(i).is_some()),
+            "the fixture flags a row"
+        );
+        for (i, row) in model.rows.iter().enumerate() {
+            assert_eq!(row.reason, session.reason(i).map(printable), "reason {i}");
+            assert_eq!(
+                row.suspicious,
+                session.suspicious(i).map(printable),
+                "flag {i}"
+            );
+        }
+        assert_eq!(
+            model.rows.iter().filter(|r| r.reason.is_some()).count(),
+            3,
+            "{model:?}"
+        );
+        assert_eq!(
+            model.rows.iter().filter(|r| r.suspicious.is_some()).count(),
+            1
         );
         Ok(())
     }
@@ -3289,7 +3415,7 @@ mod shortlist_view {
         assert_eq!(plain_rows.len(), 3, "{}", plain.out);
 
         let session = session("-Kebab")?;
-        let model = usenaut_cli::cmd::get::shortlist_model(&session);
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
         assert_eq!(model.rows.len(), 3);
         assert_eq!(model.preselected, session.preselected);
         for (i, (row, line)) in model.rows.iter().zip(&plain_rows).enumerate() {
