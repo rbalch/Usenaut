@@ -1,7 +1,8 @@
 # tui-and-mcp: the TUI, prefs learning and the MCP server
 
-Status: outline. Its task files are written when `epic-hard-to-find` lands, against the choice
-model, download and history code that exist by then (decided in planning, 2026-12-09).
+Status: outline, held. The TUI, prefs editing and learning, and the LLM extras moved to
+`docs/specs/tui-and-prefs.md` (planned 2026-12-13). What remains here is the MCP server, held
+until the human is happy with that epic. Its task files are written then.
 
 ## Goal
 
@@ -32,6 +33,8 @@ management, music, multiple users.
 
 ## Decisions
 
+- The TUI, prefs and LLM extras moved to `docs/specs/tui-and-prefs.md`; MCP is held until that
+  epic is settled (asked, 2026-12-13).
 - RAR sets moved to `docs/specs/hard-to-find.md` (asked, 2026-12-09).
 
 ## Tasks
@@ -44,5 +47,5 @@ Not yet written.
 
 ## Epic branch
 
-`epic-tui-and-mcp`, cut from `develop` once this spec merges and `epic-hard-to-find` has
-landed.
+For the MCP work: `epic-mcp`, cut from `develop` once this outline becomes a plan and
+`epic-tui-and-prefs` has landed.
