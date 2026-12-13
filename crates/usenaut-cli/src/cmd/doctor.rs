@@ -6,13 +6,14 @@ use clap::Args as ClapArgs;
 use usenaut_core::config::{Config, LlmConfig};
 use usenaut_core::doctor::{self, Deps, HttpLlmProbe, LlmProbe, Status};
 use usenaut_core::easynews::{HttpsSearch, SearchBackend};
-use usenaut_core::error::Result as CoreResult;
+use usenaut_core::error::{Error, Result as CoreResult};
+use usenaut_core::indexer::{Indexer, Newznab};
 use usenaut_core::paths::EnvLookup;
 use usenaut_core::secrets::Secrets;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
-    /// Also check the network: one small Easynews search and the LLM endpoint.
+    /// Also check the network: one small Easynews search, one NZBGeek search and the LLM endpoint.
     #[arg(long)]
     live: bool,
 }
@@ -38,11 +39,21 @@ pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn W
             &secrets.easynews,
         )?))
     };
+    let indexer = |config: &Config, secrets: &Secrets| -> CoreResult<Box<dyn Indexer>> {
+        let key = secrets
+            .indexer_api_key
+            .clone()
+            .ok_or_else(|| Error::IndexerRequest {
+                message: "no API key".to_owned(),
+            })?;
+        Ok(Box::new(Newznab::new(&config.indexer.base_url, key)?))
+    };
     let report = runtime.block_on(doctor::run(
         env,
         args.live,
         &Deps {
             search: &factory,
+            indexer: &indexer,
             llm: &probe,
             free_space: &doctor::disk_free,
         },

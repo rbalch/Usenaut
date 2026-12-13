@@ -518,3 +518,120 @@ fn an_empty_tmdb_env_var_is_not_a_key() -> TestResult {
     assert!(secrets.tmdb_api_key.is_none());
     Ok(())
 }
+
+// HTF-05: the `[indexer]` table in secrets.toml and config.toml.
+
+#[test]
+fn a_secrets_file_with_an_indexer_table_loads_and_gives_the_key() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let body = format!(
+        "{}\n[indexer]\napi_key = \"file-indexer\"\n",
+        secrets_body()
+    );
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env_of(&[]))?;
+    assert_eq!(
+        secrets.indexer_api_key.as_ref().map(|k| k.expose()),
+        Some("file-indexer")
+    );
+    assert!(!format!("{secrets:?}").contains("file-indexer"));
+    Ok(())
+}
+
+#[test]
+fn the_indexer_env_var_gives_a_key_and_wins_over_the_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let body = format!(
+        "{}\n[indexer]\napi_key = \"file-indexer\"\n",
+        secrets_body()
+    );
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    let env = env_of(&[("USENAUT_INDEXER_API_KEY", "env-indexer")]);
+    write(&tmp.path().join("secrets.toml"), &secrets_body(), 0o600)?;
+    assert!(
+        Secrets::load(tmp.path(), &env_of(&[]))?
+            .indexer_api_key
+            .is_none(),
+        "no table and no variable: no key"
+    );
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env)?;
+    assert_eq!(
+        secrets.indexer_api_key.as_ref().map(|k| k.expose()),
+        Some("env-indexer")
+    );
+    write(&tmp.path().join("secrets.toml"), &secrets_body(), 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env)?;
+    assert_eq!(
+        secrets.indexer_api_key.as_ref().map(|k| k.expose()),
+        Some("env-indexer"),
+        "the variable gives a key when the file has no indexer table"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_indexer_key_or_env_var_is_not_a_key() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let body = format!("{}\n[indexer]\napi_key = \"\"\n", secrets_body());
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    let secrets = Secrets::load(tmp.path(), &env_of(&[("USENAUT_INDEXER_API_KEY", "")]))?;
+    assert!(secrets.indexer_api_key.is_none());
+    Ok(())
+}
+
+#[test]
+fn an_unknown_key_inside_the_secrets_indexer_table_is_still_an_error() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ok = format!("{}\n[indexer]\napi_key = \"k\"\n", secrets_body());
+    write(&tmp.path().join("secrets.toml"), &ok, 0o600)?;
+    assert!(Secrets::load(tmp.path(), &env_of(&[])).is_ok());
+    let body = format!("{ok}host = \"x\"\n");
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    let err = Secrets::load(tmp.path(), &env_of(&[])).err();
+    assert!(
+        matches!(&err, Some(usenaut_core::error::Error::Parse { .. })),
+        "{err:?}"
+    );
+    // An unknown table is an error too: only `[indexer]` was added.
+    let body = format!("{}\n[indexr]\napi_key = \"k\"\n", secrets_body());
+    write(&tmp.path().join("secrets.toml"), &body, 0o600)?;
+    assert!(Secrets::load(tmp.path(), &env_of(&[])).is_err());
+    Ok(())
+}
+
+#[test]
+fn indexer_base_url_defaults_to_nzbgeek_and_is_read_when_configured() -> TestResult {
+    assert_eq!(
+        Config::default().indexer.base_url,
+        "https://api.nzbgeek.info"
+    );
+    let config = Config::from_toml_str("[indexer]\n")?;
+    assert_eq!(config.indexer.base_url, "https://api.nzbgeek.info");
+    let config = Config::from_toml_str("[indexer]\nbase_url = \"http://127.0.0.1:8765\"\n")?;
+    assert_eq!(config.indexer.base_url, "http://127.0.0.1:8765");
+    Ok(())
+}
+
+#[test]
+fn an_unknown_key_inside_the_config_indexer_table_is_an_error() -> TestResult {
+    Config::from_toml_str("[indexer]\nbase_url = \"https://x.example\"\n")?;
+    let err = Config::from_toml_str("[indexer]\napi_key = \"x\"\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("api_key"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_malformed_indexer_base_url_is_invalid_naming_the_key() {
+    for bad in ["", "not a url", "ftp://x"] {
+        let err = Config::from_toml_str(&format!("[indexer]\nbase_url = \"{bad}\"\n")).err();
+        assert!(
+            matches!(&err, Some(usenaut_core::error::Error::Invalid { key, .. })
+                if key == "indexer.base_url"),
+            "{bad:?}: {err:?}"
+        );
+    }
+}

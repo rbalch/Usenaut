@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HAND-BUILT test fixture, not captured from NZBGeek: subjects with no quotes and no [n/m], with a yEnc byte count, and with no (1/N). -->
+<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+<head>
+ <meta type="name">Show.Name.S02E05.1080p.WEB.h264-GRP</meta>
+</head>
+<file poster="synthetic@example.invalid" date="1776575329" subject="Show.Name.S02E05.1080p.WEB.h264-GRP.mkv yEnc (1/120)">
+ <groups>
+  <group>alt.binaries.tv</group>
+  <group>alt.binaries.hdtv.x264</group>
+ </groups>
+ <segments><segment bytes="750000" number="1">synthetic-m-1@example.invalid</segment><segment bytes="749000" number="2">synthetic-m-2@example.invalid</segment></segments>
+</file>
+<file poster="synthetic@example.invalid" date="1776575329" subject="[2/3] - &quot;Show.Name.S02E05.1080p.WEB.h264-GRP.srt&quot; yEnc  51200 (1/1)">
+ <groups>
+  <group>alt.binaries.tv</group>
+ </groups>
+ <segments><segment bytes="51500" number="1">synthetic-s-1@example.invalid</segment><segment bytes="200" number="2">synthetic-s-2@example.invalid</segment></segments>
+</file>
+<file poster="synthetic@example.invalid" date="1776575329" subject="[3/3] - &quot;Show.Name.S02E05.1080p.WEB.h264-GRP.nfo&quot; yEnc">
+ <groups>
+  <group>alt.binaries.tv</group>
+ </groups>
+ <segments><segment bytes="900" number="1">synthetic-n-1@example.invalid</segment><segment bytes="100" number="2">synthetic-n-2@example.invalid</segment></segments>
+</file>
+</nzb>

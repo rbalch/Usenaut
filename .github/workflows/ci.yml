@@ -14,20 +14,22 @@ name: CI
 # Every job calls a make target, so a developer can run any one job's work locally.
 # Every job runs inside the flake's devShell, so CI uses the toolchain a developer does.
 #
-# Only pushes save the Nix cache (`save:` on each cache-nix-action step). Pull requests restore
-# it but never save their own: a PR's second run died restoring the store its first run saved
-# (H-1210-ci-cache-restored-a-nix-store-from-another-nix-version).
+# No job caches the Nix store; the devShell comes from cache.nixos.org on every run. Every
+# restore of a cache-nix-action cache in this repo failed merging the store databases (PRs
+# #62, #64, #84, #89, #90, #101), and no develop push run ever restored one, so the cache
+# never sped anything up (H-1211-ci-nix-cache-merge-failed-with-the-same-nix-version).
+# Cargo's build cache (rust-cache) is separate and stays.
 
 # Gitflow with epics: task PRs target epic-<slug> (or, stacked, the branch of the task they
 # depend on), each epic lands on develop by a landing PR, and develop -> main is a human's PR.
-# So every pull request runs the gate, except one into main. Pushes run only on develop, and
-# mostly to save the Nix cache that PRs restore (see above): an epic's tip is already checked
+# So every pull request runs the gate, except one into main. Pushes run only on develop: that
+# run's checks are the ones a develop -> main PR shows (below). An epic's tip is already checked
 # by the next task PR's run and by its landing PR's run.
 #
 # Checks attach to a commit, and a develop -> main PR's head is develop's tip, whose push run
 # already shows on that PR. A pull_request run there would check the same tree again (main is
 # an ancestor of develop), so PRs into main run no CI. No push run on main either: release.yml
-# builds and flake-checks it (P-1211-ci-push-runs-exist-to-warm-the-cache-on-develop-only).
+# builds and flake-checks it (P-1212-ci-pushes-run-on-develop-only-and-nothing-caches-nix).
 on:
   pull_request:
     branches-ignore: [main]
@@ -45,11 +47,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-          save: ${{ github.event_name == 'push' }}
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rust-lint
@@ -62,11 +59,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-          save: ${{ github.event_name == 'push' }}
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rust-test
@@ -79,9 +71,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-          save: ${{ github.event_name == 'push' }}
       - run: nix develop --command make harness

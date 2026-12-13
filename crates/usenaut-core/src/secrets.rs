@@ -17,6 +17,7 @@ use crate::paths::EnvLookup;
 const USER_ENV: &str = "USENAUT_EASYNEWS_USER";
 const PASS_ENV: &str = "USENAUT_EASYNEWS_PASS";
 const TMDB_ENV: &str = "USENAUT_TMDB_API_KEY";
+const INDEXER_ENV: &str = "USENAUT_INDEXER_API_KEY";
 
 /// A secret string. Never printed; use [`Secret::expose`] at the point of use.
 #[derive(Clone, Deserialize)]
@@ -58,6 +59,7 @@ pub struct EasynewsCredentials {
 pub struct Secrets {
     pub easynews: EasynewsCredentials,
     pub tmdb_api_key: Option<Secret>,
+    pub indexer_api_key: Option<Secret>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +67,7 @@ pub struct Secrets {
 struct RawSecrets {
     easynews: Option<RawEasynews>,
     tmdb: Option<RawTmdb>,
+    indexer: Option<RawIndexer>,
 }
 
 #[derive(Deserialize)]
@@ -80,15 +83,22 @@ struct RawTmdb {
     api_key: Option<Secret>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIndexer {
+    api_key: Option<Secret>,
+}
+
 impl Secrets {
     /// Load `<config_dir>/secrets.toml`, with `USENAUT_EASYNEWS_USER`,
-    /// `USENAUT_EASYNEWS_PASS` and `USENAUT_TMDB_API_KEY` taking precedence. When both are set the file may be
+    /// `USENAUT_EASYNEWS_PASS`, `USENAUT_TMDB_API_KEY` and `USENAUT_INDEXER_API_KEY` taking precedence. When both are set the file may be
     /// absent. An existing file must have mode exactly 0600.
     pub fn load(config_dir: &Path, env: EnvLookup<'_>) -> Result<Self> {
         let path = config_dir.join("secrets.toml");
         let env_user = env(USER_ENV).filter(|v| !v.is_empty());
         let env_pass = env(PASS_ENV).filter(|v| !v.is_empty());
         let env_tmdb = env(TMDB_ENV).filter(|v| !v.is_empty());
+        let env_indexer = env(INDEXER_ENV).filter(|v| !v.is_empty());
 
         let raw = match std::fs::File::open(&path) {
             Ok(file) => {
@@ -126,7 +136,7 @@ impl Secrets {
             Err(source) => return Err(Error::Io { path, source }),
         };
 
-        let (file_user, file_pass, tmdb) = match raw {
+        let (file_user, file_pass, tmdb, indexer) = match raw {
             Some(r) => {
                 let (u, p) = r
                     .easynews
@@ -137,9 +147,12 @@ impl Secrets {
                     r.tmdb
                         .and_then(|t| t.api_key)
                         .filter(|k| !k.expose().is_empty()),
+                    r.indexer
+                        .and_then(|i| i.api_key)
+                        .filter(|k| !k.expose().is_empty()),
                 )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         let username =
@@ -162,6 +175,7 @@ impl Secrets {
         Ok(Self {
             easynews: EasynewsCredentials { username, password },
             tmdb_api_key: env_tmdb.map(Secret::new).or(tmdb),
+            indexer_api_key: env_indexer.map(Secret::new).or(indexer),
         })
     }
 }

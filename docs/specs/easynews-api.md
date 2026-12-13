@@ -118,8 +118,9 @@ Scrubbed captures are in
    `transformers revenge of the fallen` (55 results) has nothing better than a 1.6 GB
    576p MPEG2. The rest are 700 MB XviD and iPod rips.
 9. **The good copies are in RAR sets, and a shorter title finds them.** The archive
-   search for `transformers 2 2009` turns up `Transformer2_1080_2009` (95 volumes,
-   9.96 GB, posted as `HD_esp`, so probably Spanish audio) and `bdr-transformers2`
+   search for `transformers 2 2009` turns up `Transformer2_1080_2009` (174 volumes,
+   16.99 GiB, posted as `HD_esp`, so probably Spanish audio; an earlier count of 95
+   volumes and 9.96 GB took `.rar` and `.rNN` only and missed the 79 `.sNN` volumes) and `bdr-transformers2`
    (94 volumes, 24.6 GB, a BDREX Blu-ray copy). The full title does not find them; most
    of their volumes are on pages 2 and 3. Neither set is passworded.
 10. **Easynews unpacks some RAR sets itself.** A row whose `subject` ends in
@@ -128,6 +129,18 @@ Scrubbed captures are in
     and the set's volumes are still listed under `ARCHIVE`. Not every set gets this:
     neither set from finding 9 has an AutoUnRAR row. Why some do and others don't is
     *unverified*.
+
+    What the fixtures show (HTF-03): they cannot settle it. The three archive pages
+    (`archive-transformers-2-2009-p{1,2,3}.json`) hold 718 volume rows in 86 sets, plus 32 `.zip` and `.cbr` rows (a set is a name
+    and poster); an archive search returns no video rows, so no set there can show an
+    AutoUnRAR row. The video search `movie-transformers-rotf.json` has 45 AutoUnRAR rows
+    among its 55, and none of them names a volume of any of those 86 sets. Only
+    `hash-111481f1-*` pairs a set with its AutoUnRAR row (36 volumes, 1 video row), found
+    by searching its hash name. So a set can be unpacked without our archive search
+    showing it, and nothing here says which sets are. `rank_sets` takes the video rows to
+    match against (a subject naming a volume before `AutoUnRAR)`, same set name and poster)
+    and drops a matching set as `unpacked by Easynews`; `search --type archive` passes
+    none, so it cannot tell, and HTF-07 is where the two searches meet.
 11. **Hash names can be searched.** Searching `gps` for an obfuscated 40-hex name
     returns its AutoUnRAR video row (1 result) and its 36 RAR volumes. Hash-named rows
     also turn up in title searches through other fields: `111481f1…932882.mp4` matched
@@ -135,6 +148,42 @@ Scrubbed captures are in
     English H.264, but it runs 97 minutes against the film's 150. **A hash name says
     nothing about content**, so identity must come from elsewhere (an indexer) and still
     be checked (runtime).
+
+### Probe of 2026-12-11: NZBGeek for the same film
+
+Scrubbed captures are in
+[`hard-to-find/fixtures/nzbgeek/`](hard-to-find/fixtures/nzbgeek/): `caps.xml`,
+`movie-tt1055369.xml` (`t=movie&imdbid=1055369`, 100 of 131 items),
+`movie-tt1055369-extended.xml` (`extended=1`, 5 items) and two NZBs cut to two segments per
+file. The API key is replaced by `SCRUBBED-APIKEY` (it appears in every item's `link` and
+`enclosure`). Each NZB's `<head>` carried random-looking `password`, `title` and oddly named
+`meta` values that look like per-account watermarks; only `name` and `category` are kept.
+
+12. **NZBGeek speaks Newznab at `https://api.nzbgeek.info/api`.** `caps` lists `movie-search`
+    with `q,imdbid,genre` and `limits max="100"`. The IMDb id goes without `tt`. A plain item
+    has only the `category`, `size` and `guid` attributes; `extended=1` adds `imdb`,
+    `imdbtitle`, `imdbyear`, `runtime` (`"149 min"`), `language`, `subs`, `grabs`,
+    `password` and `usenetdate`. An NZB is fetched with `t=get&id=<32-hex guid>`; a wrong id
+    answers HTTP 200 with `<error code="300" .../>`, so status alone does not mean success.
+    `caps` answers without a valid key, so it cannot check one; a search with a bad key
+    answers HTTP 200 `<error code="107" description="Account Flagged - Logon To View
+    Reason"/>` (`error-bad-key.xml`). A title search (`t=movie&q=transformers revenge of
+    the fallen&extended=1`, `movie-q-transformers-revenge-of-the-fallen.xml`) found 112;
+    its `password` attribute was `0` on 98 items, `-1` on one and `2` on one (Newznab's
+    values are not documented by NZBGeek; *unverified* beyond 0 meaning none).
+13. **The indexer knows far more than Easynews shows.** 131 releases of *Revenge of the
+    Fallen*, among them 1080p and 2160p WEB-DLs and Blu-ray encodes of 7–30 GB, posted
+    between June 2025 and November 2026. Finding 8's Easynews search shows none of them.
+14. **NZB file names are mixed.** One NZB (PRoDJi, BluRay 1080p) names its `.mkv` and par2
+    files with the release name. The other (PiRaTeS, PCOK WEB-DL 1080p) names its par2 files
+    with the release name and its 6.9 GB `.mkv` with a 32-character random name
+    (`HBNvLQJ….mkv`). Neither was a RAR set.
+15. **Easynews did not have either file.** Searching Easynews for the random `.mkv` name, the
+    PRoDJi release name, `transformers PRoDJi` and `transformers revenge fallen 2160p` found
+    neither main file; `2160p` found only two `sample.mkv` files of other 2160p releases. Main
+    files gone with samples left looks like takedowns. So the indexer can name releases
+    Easynews cannot serve, and the hash bridge's yield is *unverified*: `hard-to-find` task 5
+    is the checkpoint that decides whether task 6 is built.
 
 ## Unknowns
 

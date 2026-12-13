@@ -82,12 +82,12 @@ pub(super) fn explain(scored: &Scored, dropped: &[Dropped]) -> Vec<String> {
     });
     for d in nearest.into_iter().take(3) {
         let row = &d.candidate.row;
-        lines.push(format!(
-            "    {}{}  [{}]",
-            row.name,
-            row.extension,
-            d.reasons.join(", ")
-        ));
+        // A set is one line under its own name, not its first volume's file.
+        let name = match &d.candidate.archive {
+            Some(set) => set.name.clone(),
+            None => format!("{}{}", row.name, row.extension),
+        };
+        lines.push(format!("    {name}  [{}]", d.reasons.join(", ")));
     }
     lines
 }

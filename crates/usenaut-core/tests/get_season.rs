@@ -127,6 +127,7 @@ fn rig_llm(
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     std::fs::create_dir_all(tmp.path().join("data"))?;
     let history = History::open_in(&tmp.path().join("data"))?;

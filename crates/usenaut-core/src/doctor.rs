@@ -14,16 +14,20 @@ use rustix::fs::{Access, access};
 use crate::config::{Config, LlmConfig};
 use crate::easynews::{FileType, SearchBackend, SearchQuery};
 use crate::error::{Error, Result};
+use crate::indexer::Indexer;
 use crate::paths::{self, EnvLookup};
 use crate::prefs::{MusicPrefs, VideoPrefs};
 use crate::secrets::Secrets;
 
 const USER_ENV: &str = "USENAUT_EASYNEWS_USER";
 const PASS_ENV: &str = "USENAUT_EASYNEWS_PASS";
+const INDEXER_ENV: &str = "USENAUT_INDEXER_API_KEY";
 /// Below this much free space a destination gets a warning.
 const MIN_FREE_BYTES: u64 = 50_000_000_000;
 /// The live search asks for a single small page.
 const PROBE_PER_PAGE: u32 = 5;
+/// The film the live NZBGeek check looks up: the ordinary IMDb search, nothing special.
+const PROBE_IMDB: &str = "tt1055369";
 const SECRETS_SKIPPED: &str = "skipped: secrets did not load";
 const CONFIG_SKIPPED: &str = "skipped: config did not load";
 
@@ -134,9 +138,14 @@ impl LlmProbe for HttpLlmProbe {
 /// Builds the search backend from the loaded config and secrets.
 pub type SearchFactory<'a> = &'a dyn Fn(&Config, &Secrets) -> Result<Box<dyn SearchBackend>>;
 
+/// Builds the indexer client from the loaded config and secrets; called only on a live run
+/// that has a key.
+pub type IndexerFactory<'a> = &'a dyn Fn(&Config, &Secrets) -> Result<Box<dyn Indexer>>;
+
 /// Everything `run` needs from outside.
 pub struct Deps<'a> {
     pub search: SearchFactory<'a>,
+    pub indexer: IndexerFactory<'a>,
     /// Builds the LLM probe from the loaded `[llm]` config; called only on a live run.
     pub llm: &'a dyn Fn(&LlmConfig) -> Box<dyn LlmProbe>,
     /// Bytes available to an unprivileged user at a path.
@@ -214,6 +223,8 @@ pub async fn run(env: EnvLookup<'_>, live: bool, deps: &Deps<'_>) -> Report {
             dir.join("secrets.toml").display()
         )),
     });
+
+    checks.push(nzbgeek_check(&dir, &config, &secrets, live, deps).await);
 
     if live {
         checks.push(easynews_check(&config, &secrets, deps).await);
@@ -341,6 +352,47 @@ async fn easynews_check(
         Ok(()) => Check::new(NAME, Status::Ok, "search answered"),
         Err(e @ Error::EasynewsAuth) => Check::new(NAME, Status::Fail, e.to_string())
             .hint("check the username and password in secrets.toml (or the environment)"),
+        Err(e) => Check::new(NAME, Status::Fail, e.to_string()),
+    }
+}
+
+/// The `nzbgeek` line: a key is `configured` (or, live, tried with the ordinary IMDb search);
+/// no key is only a warning, since nothing else needs it.
+async fn nzbgeek_check(
+    dir: &Path,
+    config: &Result<Config>,
+    secrets: &Result<Secrets>,
+    live: bool,
+    deps: &Deps<'_>,
+) -> Check {
+    const NAME: &str = "nzbgeek";
+    let Ok(secrets) = secrets else {
+        return Check::new(NAME, Status::Warn, SECRETS_SKIPPED);
+    };
+    if secrets.indexer_api_key.is_none() {
+        return Check::new(NAME, Status::Warn, "not configured").hint(format!(
+            "add [indexer] api_key to {}, or set {INDEXER_ENV}",
+            dir.join("secrets.toml").display()
+        ));
+    }
+    if !live {
+        return Check::new(NAME, Status::Ok, "configured");
+    }
+    let Ok(config) = config else {
+        return Check::new(NAME, Status::Warn, CONFIG_SKIPPED);
+    };
+    let outcome = match (deps.indexer)(config, secrets) {
+        Ok(indexer) => indexer.movie_by_imdb(PROBE_IMDB).await.map(drop),
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(()) => Check::new(NAME, Status::Ok, "ok"),
+        Err(e @ Error::Indexer { .. }) => {
+            Check::new(NAME, Status::Fail, e.to_string()).hint(format!(
+                "check [indexer] api_key in {}",
+                dir.join("secrets.toml").display()
+            ))
+        }
         Err(e) => Check::new(NAME, Status::Fail, e.to_string()),
     }
 }

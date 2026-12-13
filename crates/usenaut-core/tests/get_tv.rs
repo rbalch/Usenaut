@@ -133,6 +133,7 @@ fn rig_for(
             password: Secret::new("pw-SENTINEL"),
         },
         tmdb_api_key: None,
+        indexer_api_key: None,
     };
     let search = Arc::new(FakeSearch::with_page(page));
     let transport = Arc::new(FakeTransport::failing(failures));
@@ -735,6 +736,7 @@ async fn a_stale_sig_retries_the_tv_download_with_a_fresh_search() -> TestResult
                 password: Secret::new("pw-SENTINEL"),
             },
             tmdb_api_key: None,
+            indexer_api_key: None,
         },
         VideoPrefs::defaults()?,
         Deps {
@@ -789,6 +791,7 @@ async fn an_episode_is_searched_by_its_marker_and_a_search_keyed_by_query_answer
                 password: Secret::new("pw-SENTINEL"),
             },
             tmdb_api_key: None,
+            indexer_api_key: None,
         },
         VideoPrefs::defaults()?,
         Deps {
@@ -813,5 +816,79 @@ async fn an_episode_is_searched_by_its_marker_and_a_search_keyed_by_query_answer
     );
     let queries: Vec<String> = search.queries().iter().map(|q| q.to_lowercase()).collect();
     assert_eq!(queries, ["babylon 5 s03e01"]);
+    Ok(())
+}
+
+// HTF-10: `--yes` (pre-authorised) with `on_clear_winner = "auto"` fetches a single episode's
+// clear winner only when it meets the request's quality bar.
+
+const AUTO: &str = "[behaviour]\non_clear_winner = \"auto\"\nclear_winner_margin = 0.0\n";
+
+const BELOW_BAR_BANNER: &str = "--yes ignored: the best pick is below your 1080p bar";
+
+/// An `auto` rig whose search holds only the fixture row called `only`.
+fn auto_rig_with_only(only: &str) -> Result<Rig, Box<dyn Error>> {
+    let mut page = page("tv-babylon5-s03e01.json")?;
+    page.rows.retain(|r| r.name == only);
+    assert_eq!(page.rows.len(), 1, "fixture row {only} missing");
+    rig_for(babylon5(), page, Vec::new(), AUTO)
+}
+
+const AT_BAR: &str = "Babylon.5.S03E01.Matters.of.Honor.1080p.BluRay.DDP5.1.H.264-BTN";
+const UNDER_BAR: &str = "Babylon.5.S03E01.720p.BluRay.x264-BORDURE";
+
+#[tokio::test]
+async fn an_episode_below_the_bar_is_not_fetched_under_auto_and_says_why() -> TestResult {
+    let r = auto_rig_with_only(UNDER_BAR)?;
+    let s = r
+        .app
+        .start_get("babylon 5 s03e01", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert_eq!(s.state, State::Choosing, "{:?}", s.banners);
+    assert_eq!(r.transport.fetches(), 0, "nothing is downloaded");
+    assert!(
+        s.banners.iter().any(|b| b == BELOW_BAR_BANNER),
+        "{:?}",
+        s.banners
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_at_the_bar_is_fetched_at_once_under_auto() -> TestResult {
+    let r = auto_rig_with_only(AT_BAR)?;
+    let s = r
+        .app
+        .start_get("babylon 5 s03e01", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+    assert!(
+        !s.banners.iter().any(|b| b.contains("--yes ignored")),
+        "{:?}",
+        s.banners
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn would_fetch_at_once_asks_the_bar_of_a_session_with_no_climb() -> TestResult {
+    let r = auto_rig_with_only(UNDER_BAR)?;
+    let s = r
+        .app
+        .start_get("babylon 5 s03e01", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert!(!r.app.would_fetch_at_once(&s), "below the bar");
+
+    let r = auto_rig_with_only(AT_BAR)?;
+    let s = r
+        .app
+        .start_get("babylon 5 s03e01", Authorisation::PreAuthorised, noop())
+        .await?
+        .into_session()?;
+    assert!(matches!(s.state, State::Done(_)));
+    assert!(r.app.would_fetch_at_once(&s), "at the bar");
     Ok(())
 }

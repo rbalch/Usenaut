@@ -97,7 +97,7 @@ on `develop` by a landing PR from the epic branch itself, at spec end or sooner 
 (`orchestrate` section 9 has the guide and the draft-landing exemption). Landing
 PRs are the only PRs of the epic a human approves, reviewed for blockers only, rule and
 security changes aside; push back on direction at the spec, before the build.
-`develop` to `main` is a human's PR. The flow is in the `orchestrate` skill.
+A release reaches `main` by a human's PR from a release branch cut from `develop`, never from `develop` itself (`P-1211-release-from-a-branch-cut-from-develop-never-from-develop`). The flow is in the `orchestrate` skill.
 
 **The triage step is the point, and it is the one people skip.** A loop that fixes
 findings and forgets them is exactly the problem the harness exists to solve: the

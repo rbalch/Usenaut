@@ -24,6 +24,19 @@ fn doctor(
     env_creds: bool,
     make_dirs: bool,
 ) -> Result<Outcome, Box<dyn Error>> {
+    doctor_keyed(args, secrets_mode, env_creds, make_dirs, None)
+}
+
+const INDEXER_KEY: &str = "indexer-key-SENTINEL";
+
+/// As `doctor`, also setting `USENAUT_INDEXER_API_KEY` to `indexer_key`.
+fn doctor_keyed(
+    args: &[&str],
+    secrets_mode: Option<u32>,
+    env_creds: bool,
+    make_dirs: bool,
+    indexer_key: Option<&str>,
+) -> Result<Outcome, Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let cfg = root.path().join("cfg/usenaut");
     std::fs::create_dir_all(&cfg)?;
@@ -38,6 +51,7 @@ fn doctor(
         cfg.join("config.toml"),
         format!(
             "[easynews]\nbase_url = \"http://127.0.0.1:{port}\"\n[llm]\nbase_url = \"http://127.0.0.1:{port}/v1\"\n\
+             [indexer]\nbase_url = \"http://127.0.0.1:{port}\"\n\
              [downloads]\ntv = \"{0}/tv\"\nmovies = \"{0}/movies\"\nmusic = \"{0}/music\"\n",
             dl.display()
         ),
@@ -48,8 +62,10 @@ fn doctor(
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
     }
     let xdg = root.path().join("cfg").to_string_lossy().into_owned();
+    let indexer_key = indexer_key.map(str::to_owned);
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        "USENAUT_INDEXER_API_KEY" => indexer_key.clone(),
         "USENAUT_EASYNEWS_USER" if env_creds => Some("tryit".to_owned()),
         "USENAUT_EASYNEWS_PASS" if env_creds => Some("tryit".to_owned()),
         _ => None,
@@ -133,6 +149,43 @@ fn live_with_nothing_listening_fails_easynews_and_warns_llm() -> TestResult {
         "{}",
         o.out
     );
+    assert!(!o.out.contains("127.0.0.1"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn offline_the_nzbgeek_line_is_configured_with_a_key_and_a_warning_without() -> TestResult {
+    let o = doctor_keyed(&["doctor"], None, true, true, Some(INDEXER_KEY))?;
+    assert_eq!(o.code, 0, "{}", o.out);
+    let line = o.out.lines().find(|l| l.contains("nzbgeek"));
+    assert!(
+        line.is_some_and(|l| l.starts_with("ok")
+            && l.ends_with("configured")
+            && !l.contains("not configured")),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains(INDEXER_KEY), "{}", o.out);
+
+    let o = doctor(&["doctor"], None, true, true)?;
+    assert_eq!(o.code, 0, "a missing key is not a failure: {}", o.out);
+    let line = o.out.lines().find(|l| l.contains("nzbgeek"));
+    assert!(
+        line.is_some_and(|l| l.starts_with("warn") && l.contains("not configured")),
+        "{}",
+        o.out
+    );
+    Ok(())
+}
+
+#[test]
+fn live_with_a_key_and_nothing_listening_fails_nzbgeek_without_leaking() -> TestResult {
+    let o = doctor_keyed(&["doctor", "--live"], None, true, true, Some(INDEXER_KEY))?;
+    assert_eq!(o.code, 1, "{}", o.out);
+    let line = o.out.lines().find(|l| l.contains("nzbgeek"));
+    assert!(line.is_some_and(|l| l.starts_with("FAIL")), "{}", o.out);
+    assert!(!o.out.contains(INDEXER_KEY), "{}", o.out);
+    assert!(!o.out.contains("apikey"), "{}", o.out);
     assert!(!o.out.contains("127.0.0.1"), "{}", o.out);
     Ok(())
 }
