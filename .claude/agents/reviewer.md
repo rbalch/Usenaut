@@ -69,7 +69,7 @@ builder's report:
 
 | Check | Command | Notes |
 |---|---|---|
-| Red proof | `git switch --detach <test-sha> && cargo test --workspace` | The acceptance-test commit named in the brief. Must **fail**, on the acceptance tests, for the right reason. Then return with `git switch <branch>`, never leaving HEAD detached: the builder commits in this tree. |
+| Red proof | `git switch --detach <test-sha> && cargo test --workspace` | The acceptance-test commit named in the brief. Must **fail**, on the acceptance tests, for the right reason. Then return with `git switch <branch>`, never leaving HEAD detached: the builder commits in this tree. A landing-survivor fix task is the one exception: see Tests bite (b). |
 | Red proof, per test | `make red-proof SHA=<the acceptance-test commit named in the brief>` | Lists new Rust tests that already pass at that commit. One the builder did not report as a non-regression guard is a finding. Not part of the gate. |
 | Green at HEAD | `cargo test --workspace` | The same tests pass at HEAD, unchanged since the red commit (`git diff <test-sha> HEAD -- tests/`, plus any `#[cfg(test)]` modules the red commit added). Quote cargo's `test result:` lines for the red and the green run in `review.md`: an exit code alone does not prove tests ran. |
 | Try it | each step in the task's **Try it** | Run from a clean state (each command as `nix develop --command <cmd>`, fresh data dir), exactly as written. Output must match what the task says and the builder's transcript. |
@@ -77,7 +77,7 @@ builder's report:
 | Controls | `make controls` | Fitness controls, `cargo fmt --check`, `cargo clippy -D warnings`, ruff, ty. |
 | Governance | `make governance` | Nine integrity checks, then the control suite. |
 | Tests | `make test` | `cargo test`, then the harness's pytest suite. |
-| Tests bite | `make mutants BASE=<the range base named in the brief>` | Mutates only the Rust the branch changed. A missed mutant the builder did not justify as equivalent is a finding. Hand plants stay allowed for what cargo-mutants does not mutate. Not part of the gate. If your brief says the human has held it, run none: hand plants only, and write `make mutants: held by the human`. On a fix round, only the changed functions (`MUTANTS_ARGS='-F <fn>'`, bare names), unless it edited or deleted tests: then the full set. |
+| Tests bite | hand plants in the changed code, each reverted | Run no `make mutants` on a task: it runs once per epic, before the landing (P-1214-mutation-testing-runs-once-per-epic-before-it-lands); write `make mutants: runs at landing`. A plant that leaves every test green is a finding. Two briefs differ. (a) Judging the landing run's survivors (`build/mutants.out/missed.txt`): call each real or equivalent; an equivalent one names the input that cannot tell it apart, and you try to disprove that by planting it. (b) A landing-survivor fix task: re-run only the named functions, `make mutants BASE=origin/develop MUTANTS_ARGS='-F <fn>'`; a named mutant still missed and not justified is a finding. Its red proof is that targeted run, missed before and caught after, not a failing commit, so record Red proof `not_applicable` and do not count its tests as passing at red. |
 
 `make check` **fails fast at the first stage**, so a red gate reports only the earliest
 failure, not all of them. After a fix, re-run the whole gate rather than assuming one
@@ -89,7 +89,8 @@ anything not run.
 **The red proof is a required check, and it is strict.** No acceptance-test commit, or
 tests that passed before the implementation, or acceptance tests edited after the red
 commit, is a `blocker`: the tests were fitted to the code rather than the code to the
-task. The one legitimate reason for an edited acceptance test is a criterion the builder
+task. The one exception is a landing-survivor fix task, whose red is the targeted `make mutants`
+run (Tests bite (b)); everywhere else this holds. The one legitimate reason for an edited acceptance test is a criterion the builder
 reported as wrong — and that is `NEEDS_HUMAN`, not a fix. The red should be per test: the
 tests compile against stubs of the task's **Interface** and each fails by a panic or a
 failed assert. A red that is only a compile error, with no reason from the builder why
