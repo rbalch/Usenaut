@@ -183,8 +183,9 @@ The header line says the segments and the rate cap from `config.toml`. Under it:
 - Below 120 columns the shortlist stacks (asked).
 - The dropped histogram needs a read-only count in core (asked).
 - Demo order: shortlist, dig, season, dock (asked).
-- The look is settled on real terminal renders before tasks are written, and Try its capture
-  colour screens (`P-1214-a-ui-plan-is-agreed-on-real-terminal-renders`, pending).
+- The look is settled on real terminal renders before tasks are written (asked). Try its
+  save colour captures for the human to compare by eye
+  (`P-1214-a-ui-plan-is-agreed-on-real-terminal-renders`, pending).
 - Made alone:
   - Every reason of a dropped row counts in the histogram, so the bars can add up to more
     than the dropped total. The title's number is rows.
