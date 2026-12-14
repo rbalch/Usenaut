@@ -5,6 +5,7 @@
 pub mod detail;
 pub mod dialog;
 pub mod input;
+pub mod season;
 pub mod shortlist;
 
 pub use ratatui::crossterm::event::{KeyCode, KeyEvent};
