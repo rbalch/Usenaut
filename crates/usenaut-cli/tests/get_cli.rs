@@ -3462,3 +3462,183 @@ mod shortlist_view {
         Ok(())
     }
 }
+
+mod season_view {
+    //! The season screen's model matches the plans the core made.
+
+    use std::sync::Arc;
+
+    use usenaut_cli::tui::season::SeasonModel;
+    use usenaut_core::config::Config;
+    use usenaut_core::download::CancelHandle;
+    use usenaut_core::get::{Authorisation, Deps, DownloadOverrides, Started, Usenaut};
+    use usenaut_core::prefs::VideoPrefs;
+    use usenaut_core::secrets::Secrets;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::{PASS, TestResult, USER};
+
+    fn docs(file: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs")
+            .join(file)
+    }
+
+    fn tvmaze_file(name: String) -> ResponseTemplate {
+        match std::fs::read(docs(&format!("get/fixtures/tvmaze/{name}"))) {
+            Ok(bytes) => ResponseTemplate::new(200).set_body_raw(bytes, "application/json"),
+            Err(_) => ResponseTemplate::new(404),
+        }
+    }
+
+    /// A season session for `babylon 5 s05` against the recorded fixtures, no LLM.
+    fn season() -> Result<usenaut_core::get::SeasonSession, Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let uri = server.uri();
+        let page =
+            std::fs::read_to_string(docs("easynews-api/fixtures/season-babylon5-s05-p1.json"))?;
+        let mut page: serde_json::Value = serde_json::from_str(&page)?;
+        page["downURL"] = format!("{uri}/dl").into();
+        let page = page.to_string();
+        let empty = std::fs::read_to_string(docs("easynews-api/fixtures/search-empty.json"))?;
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(move |r: &Request| {
+                    let query = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "gps")
+                        .map(|(_, v)| v.trim().to_lowercase())
+                        .unwrap_or_default();
+                    let first = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "pno")
+                        .is_none_or(|(_, p)| p == "1");
+                    let body = if query == "babylon 5 s05" && first {
+                        page.clone()
+                    } else {
+                        empty.clone()
+                    };
+                    ResponseTemplate::new(200).set_body_raw(body, "text/html")
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/search/shows"))
+                .respond_with(|r: &Request| {
+                    let q = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.trim().to_lowercase().replace(' ', "-"))
+                        .unwrap_or_default();
+                    tvmaze_file(format!("search-{q}.json"))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/shows/\d+/episodes$"))
+                .respond_with(|r: &Request| {
+                    let id = r.url.path().split('/').nth(2).unwrap_or("");
+                    tvmaze_file(format!("show-{id}-episodes.json"))
+                })
+                .mount(&server)
+                .await;
+        });
+        let cfg = tempfile::tempdir()?;
+        let dir = cfg.path().join("usenaut");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n\
+                 [downloads]\ntv = \"{0}/tv\"\nmovies = \"{0}/m\"\n",
+                cfg.path().display()
+            ),
+        )?;
+        let env = |k: &str| match k {
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let config = Config::load(&dir)?;
+        let secrets = Secrets::load(&dir, &env)?;
+        let deps = Deps::production(
+            &config,
+            &secrets.easynews,
+            None,
+            std::path::PathBuf::new(),
+            DownloadOverrides {
+                bytes_per_sec: None,
+                cancel: CancelHandle::new(),
+            },
+            None,
+        )?;
+        let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
+        let started =
+            rt.block_on(app.start_get("babylon 5 s05", Authorisation::Asked, Arc::new(|_| {})))?;
+        let Started::Season(season) = started else {
+            return Err("expected a season session".into());
+        };
+        Ok(*season)
+    }
+
+    #[test]
+    fn each_plan_view_summary_is_the_plans_summary_in_order() -> TestResult {
+        let season = season()?;
+        assert!(season.plans.len() >= 3, "{:?}", season.plans.len());
+        let model = SeasonModel::from_season(&season);
+        let want: Vec<&str> = season.plans.iter().map(|p| p.summary.as_str()).collect();
+        let got: Vec<&str> = model.plans.iter().map(|p| p.summary.as_str()).collect();
+        assert_eq!(got, want);
+        assert_eq!(got[0], "22/22 from mmi DVD h264");
+        let numbers: Vec<usize> = model.plans.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, (1..=want.len()).collect::<Vec<_>>());
+        // The first plan has all 22 episodes in order; the summaries carry no `[n ...]` notes.
+        let eps: Vec<u32> = model.plans[0].episodes.iter().map(|e| e.episode).collect();
+        assert_eq!(eps, (1..=22).collect::<Vec<_>>());
+        assert!(
+            model.plans[0]
+                .episodes
+                .iter()
+                .all(|e| e.from_primary && !e.name.is_empty())
+        );
+        assert!(model.plans.iter().all(|p| !p.summary.contains('[')));
+        assert!(
+            model.plans[1]
+                .episodes
+                .iter()
+                .filter(|e| !e.from_primary)
+                .count()
+                > 0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn already_have_episodes_are_flagged_and_one_with_no_planned_row_is_listed_in_order()
+    -> TestResult {
+        let mut season = season()?;
+        // History has E09, which the plan also supplies, and E05, which it does not.
+        season.plans[0].episodes.retain(|e| e.episode != 5);
+        season.plans[0].already_have = vec![5, 9];
+        let model = SeasonModel::from_season(&season);
+        let eps = &model.plans[0].episodes;
+        let numbers: Vec<u32> = eps.iter().map(|e| e.episode).collect();
+        assert_eq!(numbers, (1..=22).collect::<Vec<_>>());
+        let have: Vec<u32> = eps
+            .iter()
+            .filter(|e| e.already_have)
+            .map(|e| e.episode)
+            .collect();
+        assert_eq!(have, [5, 9]);
+        assert_eq!(eps[4].name, "");
+        assert!(eps[4].from_primary);
+        assert!(!eps[8].name.is_empty());
+        Ok(())
+    }
+}

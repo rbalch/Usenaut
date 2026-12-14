@@ -443,6 +443,8 @@ async fn drive_season(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    // The same gate as the shortlist's: the plans and banners then live on the screen only.
+    let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     if let Some(reason) = &season.history_warning {
         ctx.note_history(reason, err);
     }
@@ -452,14 +454,18 @@ async fn drive_season(
         // Ignored on purpose: a broken stderr leaves nowhere to say so.
         let _ = writeln!(err, "ignored: {}", printable(clause));
     }
-    for banner in &season.banners {
-        let _ = writeln!(out, "{}", printable(banner));
+    if season.plans.is_empty() || !on_screen {
+        for banner in &season.banners {
+            let _ = writeln!(out, "{}", printable(banner));
+        }
     }
     if season.plans.is_empty() {
         let why = season.failure.as_deref().unwrap_or("no results");
         return Err(Stop::failed(why));
     }
-    write_plans(&season, out);
+    if !on_screen {
+        write_plans(&season, out);
+    }
     if args.yes && args.pick.is_none() {
         let _ = writeln!(
             err,
@@ -475,6 +481,13 @@ async fn drive_season(
                 "usenaut: --pick must be between 1 and {shown}"
             )));
         }
+        None if on_screen => match choose_plan_on_screen(&season)? {
+            Some(index) => (index, PickedBy::Typed),
+            None => {
+                let _ = writeln!(out, "skipped");
+                return Ok(());
+            }
+        },
         None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
         None => match season_prompt(&season, input, out, err)? {
             Some(chosen) => chosen,
@@ -496,6 +509,57 @@ async fn drive_season(
         let _ = writeln!(out, "{}", printable(&line));
     }
     season_exit(&report)
+}
+
+/// Show the season's plans full-screen and return the plan picked, or `None` for a skip. Only an
+/// explicit pick (Enter or a digit) returns a plan: moving, scrolling and `x` download nothing.
+/// Nothing is written to stderr while the screen is up, and it is left before this returns, so
+/// the download's progress line draws on the normal terminal.
+fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<usize>, Stop> {
+    use crate::tui::season::{
+        SeasonModel, SeasonOutcome, on_season_key, render_season, season_scroll_limit,
+    };
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+    let (mut terminal, _screen) = enter_screen()?;
+    let mut model = SeasonModel::from_season(season);
+    let mut selected = 0;
+    let mut scroll = 0;
+    loop {
+        // The drawn frame's height: what the scroll limit must be worked out from.
+        let height = terminal
+            .draw(|frame| render_season(frame, &model, selected, scroll))
+            .map_err(on_terminal)?
+            .area
+            .height;
+        let Event::Key(key) = event::read().map_err(on_terminal)? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match on_season_key(&model, selected, scroll, key) {
+            SeasonOutcome::Move(plan) => {
+                selected = plan;
+                model.explanation = None;
+                scroll = 0;
+            }
+            SeasonOutcome::Pick(plan) => return Ok(Some(plan)),
+            SeasonOutcome::Explain(plan) => {
+                model.explanation = match model.explanation {
+                    Some(_) => None,
+                    None => Some(season.explain(plan)),
+                };
+                scroll = 0;
+            }
+            SeasonOutcome::Scroll(to) => {
+                // Not past what the pane, as drawn, can show: PgUp then moves what PgDn moved.
+                scroll = to.min(season_scroll_limit(&model, selected, height));
+            }
+            SeasonOutcome::Skip => return Ok(None),
+            SeasonOutcome::Ignored => {}
+        }
+    }
 }
 
 /// How a season's report ends the command: Ctrl-C exits as a process killed by SIGINT does,
