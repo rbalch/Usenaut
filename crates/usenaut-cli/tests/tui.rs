@@ -8,7 +8,7 @@ use usenaut_cli::tui::dialog::{Answer, answer_for, on_confirm_key, render_confir
 use usenaut_cli::tui::input::{InputOutcome, LineInput, on_input_key};
 use usenaut_cli::tui::shortlist::{KeyOutcome, ViewState, on_key, render, start};
 use usenaut_cli::tui::theme;
-use usenaut_cli::tui::{DroppedView, PartView, RowView, ShortlistModel};
+use usenaut_cli::tui::{DigModel, DroppedView, PartView, RowView, ShortlistModel};
 use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
@@ -117,7 +117,7 @@ fn model(preselected: Option<usize>) -> ShortlistModel {
         preselected,
         banners: vec!["BANNER-LINE".to_owned()],
         report: vec!["meets your 1080p bar: 2 of 3".to_owned()],
-        steps: Vec::new(),
+        dig: DigModel::default(),
         status: None,
         command: "get \"dune part two\"".to_owned(),
         bar: "1080p".to_owned(),
@@ -523,66 +523,15 @@ fn a_status_is_drawn() {
 }
 
 #[test]
-fn t_toggles_the_steps_panel_which_lists_the_steps() {
-    let mut m = model(Some(0));
-    m.steps = vec![
-        "step 1: STEP-ONE-LINE".to_owned(),
-        "step 2: STEP-TWO-LINE".to_owned(),
-    ];
-    assert!(!text_of(&m, &at(0)).contains("STEP-ONE-LINE"));
-    let KeyOutcome::View(open) = on_key(&m, &at(0), key(KeyCode::Char('t'))) else {
-        panic!("t must give a view");
-    };
-    assert!(open.steps_open);
-    let all = text_of(&m, &open);
-    assert!(
-        all.contains("STEP-ONE-LINE") && all.contains("STEP-TWO-LINE"),
-        "{all}"
-    );
-    let KeyOutcome::View(shut) = on_key(&m, &open, key(KeyCode::Char('t'))) else {
-        panic!("t again must give a view");
-    };
-    assert!(!shut.steps_open);
-}
-
-#[test]
-fn esc_with_the_steps_panel_open_closes_it_and_does_not_skip() {
-    let m = model(Some(0));
-    let open = ViewState {
-        steps_open: true,
-        ..ViewState::default()
-    };
-    let KeyOutcome::View(v) = on_key(&m, &open, key(KeyCode::Esc)) else {
-        panic!("Esc with steps open must give a view");
-    };
-    assert!(!v.steps_open);
-    assert_eq!(
-        on_key(&m, &open, key(KeyCode::Char('q'))),
-        KeyOutcome::Act(Action::Skip)
-    );
-    assert_eq!(
-        on_key(&m, &open, key(KeyCode::Char('s'))),
-        KeyOutcome::Act(Action::Skip)
-    );
-}
-
-#[test]
 fn an_escape_in_a_suspicious_reason_never_reaches_the_buffer() {
     let mut m = flagged();
     m.rows[1].suspicious = Some("bad \x1b]8;;http://evil\x07 link".to_owned());
     m.rows[1].reason = Some("r\x1b[2Jeason".to_owned());
-    m.steps = vec!["step\x1b[31m".to_owned()];
     m.rows[0].breakdown = vec!["brk\x1b[31m".to_owned()];
     let t = draw(&m, &at(1), 140);
     let all = lines(&t).join("\n");
     assert!(all.contains("suspicious: bad ?]8;;"), "{all}");
     assert!(!all.contains('\x1b') && !all.contains('\x07'), "{all:?}");
-    let steps = ViewState {
-        steps_open: true,
-        selected: 1,
-        ..ViewState::default()
-    };
-    assert!(!text_of(&m, &steps).contains('\x1b'));
     assert!(!text_of(&m, &explaining(0)).contains('\x1b'));
 }
 
@@ -595,26 +544,6 @@ fn a_bidi_override_in_a_reason_or_a_flag_is_drawn_as_a_question_mark() {
     assert!(all.contains("LLM: re?ason?"), "{all}");
     assert!(all.contains("suspicious: fl?ag"), "{all}");
     assert!(!all.contains(['\u{202e}', '\u{200b}']), "{all:?}");
-}
-
-#[test]
-fn a_steps_panel_longer_than_its_room_ends_with_a_count_of_the_rest() {
-    let mut m = model(Some(0));
-    m.steps = (1..=8).map(|n| format!("STEP-{n}-LINE")).collect();
-    let open = ViewState {
-        steps_open: true,
-        ..ViewState::default()
-    };
-    let all = text_of(&m, &open);
-    assert!(
-        all.contains("STEP-1-LINE") && all.contains("STEP-5-LINE"),
-        "{all}"
-    );
-    assert!(!all.contains("STEP-6-LINE"), "{all}");
-    assert!(all.contains("… 3 more"), "{all}");
-    m.steps.truncate(6);
-    let all = text_of(&m, &open);
-    assert!(all.contains("STEP-6-LINE") && !all.contains("… "), "{all}");
 }
 
 fn draw_at(m: &ShortlistModel, state: &ViewState, height: u16) -> String {
@@ -1673,8 +1602,8 @@ mod look {
     }
 
     #[test]
-    fn a_bidi_override_in_a_breakdown_the_steps_or_the_refine_text_is_drawn_as_a_question_mark() {
-        let mut m = hostile();
+    fn a_bidi_override_in_a_breakdown_or_the_refine_text_is_drawn_as_a_question_mark() {
+        let m = hostile();
         let right_of = |t: &Terminal<TestBackend>, ys, text: &str| {
             let right = usize::from(list_right(t));
             assert!(region(t, ys, right + 1).contains(text), "{text}");
@@ -1682,23 +1611,6 @@ mod look {
         let t = draw_sized(&m, &explaining(0), W, H);
         assert_no_override(&t);
         right_of(&t, 2..H - 3, "bk?1");
-
-        m.steps = vec![bidi("sa1"), bidi("sb1")];
-        let open = ViewState {
-            steps_open: true,
-            ..at(0)
-        };
-        let t = draw_sized(&m, &open, W, H);
-        assert_no_override(&t);
-        let list = region(&t, 2..H - 3, 0);
-        assert!(list.contains("sa?1") && list.contains("sb?1"), "{list}");
-
-        // More steps than the panel has room for: the cut list is cleaned too.
-        m.steps = (0..8).map(|n| bidi(&format!("s{n}1"))).collect();
-        let t = draw_sized(&m, &open, W, H);
-        assert_no_override(&t);
-        let list = region(&t, 2..H - 3, 0);
-        assert!(list.contains("s0?1") && list.contains("s4?1"), "{list}");
 
         let mut input = LineInput::default();
         for c in bidi("rf1").chars() {
@@ -2063,7 +1975,7 @@ mod dropped_screen {
     }
 
     #[test]
-    fn esc_closes_the_list_then_the_steps_panel_then_the_explanation() {
+    fn esc_closes_the_dig_then_the_list_then_the_explanation() {
         let m = with_dropped(3);
         let all = ViewState {
             dropped_open: true,
@@ -2074,11 +1986,11 @@ mod dropped_screen {
         let KeyOutcome::View(a) = on_key(&m, &all, key(KeyCode::Esc)) else {
             panic!("Esc must give a view");
         };
-        assert!(!a.dropped_open && a.steps_open && a.explaining, "{a:?}");
+        assert!(!a.steps_open && a.dropped_open && a.explaining, "{a:?}");
         let KeyOutcome::View(b) = on_key(&m, &a, key(KeyCode::Esc)) else {
             panic!("Esc must give a view");
         };
-        assert!(!b.steps_open && b.explaining, "{b:?}");
+        assert!(!b.dropped_open && b.explaining, "{b:?}");
         let KeyOutcome::View(c) = on_key(&m, &b, key(KeyCode::Esc)) else {
             panic!("Esc must give a view");
         };

@@ -1404,6 +1404,80 @@ fn display_name(c: &usenaut_core::rank::Candidate) -> String {
     format!("{}{}", printable(name), printable(extension))
 }
 
+/// The dig screen's model: the session's ladder steps, the rung that found row 1, and the
+/// telemetry. Query texts and reasons go through `printable`.
+pub fn dig_model(session: &Session) -> crate::tui::DigModel {
+    let steps = printable_steps(session.steps());
+    let surfaced = session.shortlist.first().map(|scored| {
+        let cells = row_cells(&scored.candidate);
+        let size = size_text(&scored.candidate);
+        (
+            display_name(&scored.candidate),
+            scored.score,
+            format!("{} · {} · {size}", cells.resolution, cells.codec),
+        )
+    });
+    crate::tui::DigModel::build(
+        &steps,
+        session.provenance(0),
+        session.bar_report(),
+        session.dropped().len(),
+        surfaced,
+    )
+}
+
+/// A candidate's size as the shortlist shows it.
+fn size_text(c: &usenaut_core::rank::Candidate) -> String {
+    format!(
+        "{:.1} GiB",
+        c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
+    )
+}
+
+/// The ladder's reports with the texts a user or an Easynews name can reach made printable.
+fn printable_steps(
+    steps: &[usenaut_core::ladder::StepReport],
+) -> Vec<usenaut_core::ladder::StepReport> {
+    steps
+        .iter()
+        .map(|step| usenaut_core::ladder::StepReport {
+            query: step.query.as_deref().map(printable),
+            skipped: step.skipped.as_deref().map(printable),
+            ..step.clone()
+        })
+        .collect()
+}
+
+/// The tokens a shortlist row shows beside its name, through `printable`: `-` when unknown.
+struct RowCells {
+    resolution: String,
+    codec: String,
+    source: String,
+    group: String,
+}
+
+/// A candidate's name parsed once into its cells.
+fn row_cells(c: &usenaut_core::rank::Candidate) -> RowCells {
+    let parsed = parse(name_parts(c).0);
+    let tag = |s: String| printable(&if s.is_empty() { "-".to_owned() } else { s });
+    RowCells {
+        resolution: tag(c
+            .resolution
+            .or(parsed.resolution)
+            .map(|r| format!("{r}p"))
+            .unwrap_or_default()),
+        codec: tag(parsed
+            .codec
+            .map(|c| c.as_str().to_owned())
+            .unwrap_or_default()),
+        source: tag(parsed
+            .source
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default()),
+        group: tag(parsed.group.unwrap_or_default()),
+    }
+}
+
 /// The shortlist as the full-screen view shows it: each cell is the token the plain row
 /// prints for the same field, through `printable`. `command` is what the user typed after
 /// `get`; the header shows it quoted, with no flags.
@@ -1415,37 +1489,22 @@ pub fn shortlist_model(
 ) -> crate::tui::ShortlistModel {
     let grades = session.grades();
     let report = session.bar_report();
-    let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
     let rows = session
         .shortlist
         .iter()
         .enumerate()
         .map(|(i, scored)| {
             let c = &scored.candidate;
-            let parsed = parse(name_parts(c).0);
-            let tag = |s: String| printable(&or_dash(s));
+            let cells = row_cells(c);
             crate::tui::RowView {
                 number: i + 1,
                 score: scored.score,
                 name: display_name(c),
-                resolution: tag(c
-                    .resolution
-                    .or(parsed.resolution)
-                    .map(|r| format!("{r}p"))
-                    .unwrap_or_default()),
-                codec: tag(parsed
-                    .codec
-                    .map(|c| c.as_str().to_owned())
-                    .unwrap_or_default()),
-                source: tag(parsed
-                    .source
-                    .map(|s| s.as_str().to_owned())
-                    .unwrap_or_default()),
-                group: tag(parsed.group.clone().unwrap_or_default()),
-                size: format!(
-                    "{:.1} GiB",
-                    c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
+                resolution: cells.resolution,
+                codec: cells.codec,
+                source: cells.source,
+                group: cells.group,
+                size: size_text(c),
                 grade: grades.get(i).map_or(String::new(), ToString::to_string),
                 reason: session.reason(i).map(printable),
                 suspicious: session.suspicious(i).map(printable),
@@ -1480,14 +1539,7 @@ pub fn shortlist_model(
         preselected: session.preselected,
         banners: session.banners.iter().map(|b| printable(b)).collect(),
         report: report.lines().iter().map(|l| printable(l)).collect(),
-        steps: {
-            let bar = report.bar;
-            session
-                .steps()
-                .iter()
-                .map(|step| printable(&step.line(bar)))
-                .collect()
-        },
+        dig: dig_model(session),
         status: status.map(|s| printable(&s)),
         command: format!("get \"{}\"", printable(command)),
         bar: report.bar.to_string(),
@@ -1515,6 +1567,27 @@ pub fn shortlist_model(
 mod tests {
     use super::*;
     use usenaut_core::get::EpisodeOutcome;
+
+    #[test]
+    fn a_step_query_and_a_skip_reason_are_made_printable() {
+        let step = |query: Option<&str>, skipped: Option<&str>| usenaut_core::ladder::StepReport {
+            step: "2b".to_owned(),
+            query: query.map(str::to_owned),
+            new_rows: 3,
+            met: 1,
+            skipped: skipped.map(str::to_owned),
+            rescue: None,
+        };
+        let out = printable_steps(&[
+            step(Some("q\u{202e}x\u{1b}[2J"), None),
+            step(None, Some("why\u{202e}not")),
+        ]);
+        assert_eq!(out[0].query.as_deref(), Some("q?x?[2J"));
+        assert_eq!(out[0].skipped, None);
+        assert_eq!((out[0].new_rows, out[0].met), (3, 1));
+        assert_eq!(out[1].skipped.as_deref(), Some("why?not"));
+        assert_eq!(out[1].query, None);
+    }
 
     #[test]
     fn a_note_from_an_earlier_refine_is_not_taken_for_this_ones() {
