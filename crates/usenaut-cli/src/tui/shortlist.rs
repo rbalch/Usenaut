@@ -2,15 +2,17 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyModifiers;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
-use super::detail::render_detail;
+use super::detail::{render_detail, why_title};
 use super::input::{InputOutcome, LineInput, on_input_key};
-use super::{KeyCode, KeyEvent, ShortlistModel};
+use super::theme::{self, component_colour};
+use super::{KeyCode, KeyEvent, PartView, RowView, ShortlistModel};
 
 /// The screen's own state: the cursor and which panels are open.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -38,26 +40,48 @@ pub enum KeyOutcome {
     Ignored,
 }
 
-const HELP: &str =
-    "j/k move · Enter pick · 1-9 pick · x explain · m more · t steps · r refine · q quit";
-/// Lines the detail pane has for a row's four facts.
-const FACTS: u16 = 4;
-/// Lines it has for an explanation: the parts and total, the header and three dropped rows fit.
+/// The key bar's keys and what they do.
+const KEYS: [(&str, &str); 7] = [
+    ("↑↓", "move"),
+    ("enter", "get it"),
+    ("w", "why"),
+    ("m", "more"),
+    ("/", "refine"),
+    ("t", "steps"),
+    ("q", "quit"),
+];
+/// Lines the WHY panel is taken to have before a draw has said.
 const EXPLAINED: u16 = 14;
 /// The most step lines the steps panel shows.
 const STEPS_MAX: u16 = 6;
 /// Lines one PgUp or PgDn moves a long breakdown.
 const PAGE: u16 = 5;
-/// The table keeps at least its header and the cursor's row.
-const TABLE_MIN: u16 = 2;
 /// Where the refine input's cursor is.
 const CURSOR: char = '▏';
-const MARKER: &str = "▶ ";
 const ELLIPSIS: char = '…';
-/// Column widths: number, score, resolution, codec, source, group, size, grade. The grade
-/// is the widest text the core grades with (`size unchecked`); only the name is ever cut.
-const FIXED: [u16; 8] = [2, 5, 5, 5, 7, 12, 9, 14];
-const MIN_NAME: u16 = 8;
+/// The screen width from which WHY sits beside the list rather than below it.
+const WIDE: u16 = 120;
+/// The list's share of a wide body, in percent; WHY has the rest.
+const LIST_PERCENT: u16 = 58;
+/// The fewest rows a narrow body gives the list.
+const LIST_MIN: u16 = 8;
+/// The lines a panel's border takes.
+const BORDER: u16 = 2;
+/// Cells of the score bar's penalty zone, and the points one cell stands for.
+const PENALTY_CELLS: usize = 10;
+const POINTS_PER_CELL: i32 = 4;
+/// The size column: its bar, the size text, and the cell left before the border.
+const SIZE_BAR: usize = 12;
+const SIZE_TEXT: usize = 9;
+const SIZE_TAIL: usize = SIZE_BAR + 1 + SIZE_TEXT + 1;
+/// Cells a card's second and third lines are indented by, after the marker.
+const INDENT: usize = 6;
+/// A card's lines, and its lines with the blank after it.
+const CARD: usize = 3;
+const CARD_STRIDE: usize = CARD + 1;
+/// The legend and the blank under it.
+const LEGEND: usize = 2;
+const MARK: &str = "▌";
 
 fn steps_height(model: &ShortlistModel, state: &ViewState) -> u16 {
     if state.steps_open {
@@ -67,37 +91,88 @@ fn steps_height(model: &ShortlistModel, state: &ViewState) -> u16 {
     }
 }
 
-/// Lines the detail pane gets on a screen `height` lines tall: what it wants, less what would
-/// leave the table without its header and the cursor's row.
-pub fn pane_height(model: &ShortlistModel, state: &ViewState, height: u16) -> u16 {
-    let rows_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    let wanted = if state.explaining { EXPLAINED } else { FACTS };
-    let others = rows_of(model.banners.len())
-        .saturating_add(steps_height(model, state))
-        .saturating_add(u16::from(model.status.is_some()))
-        .saturating_add(rows_of(model.report.len()))
-        .saturating_add(u16::from(state.refine.is_some()))
-        .saturating_add(1);
-    wanted.min(height.saturating_sub(others).saturating_sub(TABLE_MIN))
+/// The screen's lines, top to bottom.
+struct Chrome {
+    header: Rect,
+    body: Rect,
+    banners: Rect,
+    status: Rect,
+    refine: Rect,
+    keys: Rect,
 }
 
-/// Draw the screen with the cursor on row `selected`.
-pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
-    let selected = state.selected;
-    let area = frame.area();
+fn chrome(model: &ShortlistModel, state: &ViewState, area: Rect) -> Chrome {
     let rows_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    let steps_height = steps_height(model, state);
-    let [banners, table, steps, detail, status, report, refine, help] = Layout::vertical([
+    let [header, body, banners, status, refine, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
         Constraint::Length(rows_of(model.banners.len())),
-        Constraint::Min(1),
-        Constraint::Length(steps_height),
-        Constraint::Length(pane_height(model, state, area.height)),
         Constraint::Length(u16::from(model.status.is_some())),
-        Constraint::Length(rows_of(model.report.len())),
         Constraint::Length(u16::from(state.refine.is_some())),
         Constraint::Length(1),
     ])
     .areas(area);
+    Chrome {
+        header,
+        body,
+        banners,
+        status,
+        refine,
+        keys,
+    }
+}
+
+/// The body's two panels: the list, and WHY beside it or, on a narrow screen, below it.
+fn split(body: Rect) -> (Rect, Rect) {
+    if body.width >= WIDE {
+        let [list, why] = Layout::horizontal([
+            Constraint::Percentage(LIST_PERCENT),
+            Constraint::Percentage(100 - LIST_PERCENT),
+        ])
+        .areas(body);
+        (list, why)
+    } else {
+        let list = (body.height / 2).max(LIST_MIN).min(body.height);
+        let [list, why] =
+            Layout::vertical([Constraint::Length(list), Constraint::Min(0)]).areas(body);
+        (list, why)
+    }
+}
+
+/// Lines the WHY panel has inside its border on a screen `width` by `height`.
+pub fn pane_height(model: &ShortlistModel, state: &ViewState, width: u16, height: u16) -> u16 {
+    let chrome = chrome(model, state, Rect::new(0, 0, width, height));
+    split(chrome.body).1.height.saturating_sub(BORDER)
+}
+
+/// Draw the screen with the cursor on row `state.selected`.
+pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
+    let chrome = chrome(model, state, frame.area());
+    theme::header(frame, chrome.header, &clean(&model.command), stats(model));
+    let (list, why) = split(chrome.body);
+    let [list, steps] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(match steps_height(model, state) {
+            0 => 0,
+            n => n + BORDER,
+        }),
+    ])
+    .areas(list);
+    render_list(frame, list, model, state);
+    if state.steps_open {
+        let block = theme::panel("STEPS");
+        let inner = block.inner(steps);
+        frame.render_widget(block, steps);
+        frame.render_widget(Paragraph::new(steps_text(&model.steps)), inner);
+    }
+    let selected = model.rows.get(state.selected);
+    let title = selected.map_or_else(|| "WHY".to_owned(), why_title);
+    let block = theme::panel(&title);
+    let inner = block.inner(why);
+    frame.render_widget(block, why);
+    if let Some(row) = selected {
+        render_detail(frame, inner, row, &model.bar, state);
+    }
 
     let text = |lines: &[String]| {
         lines
@@ -106,67 +181,237 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    frame.render_widget(Paragraph::new(text(&model.banners)), banners);
-
-    let spacing = u16::try_from(FIXED.len()).unwrap_or(0);
-    let used = FIXED.iter().sum::<u16>() + spacing + MARKER.chars().count() as u16;
-    let name_width = table.width.saturating_sub(used).max(MIN_NAME);
-    let fit = |s: &str, w: u16| Cell::from(truncate(&clean(s), usize::from(w)));
-    let header = Row::new(
-        [
-            "#", "Score", "Name", "Res", "Codec", "Source", "Group", "Size", "Grade",
-        ]
-        .map(Cell::from),
-    )
-    .style(Style::new().add_modifier(Modifier::BOLD));
-    let body = model.rows.iter().map(|r| {
-        Row::new([
-            fit(&r.number.to_string(), FIXED[0]),
-            fit(&r.score.to_string(), FIXED[1]),
-            fit(&r.name, name_width),
-            fit(&r.resolution, FIXED[2]),
-            fit(&r.codec, FIXED[3]),
-            fit(&r.source, FIXED[4]),
-            fit(&r.group, FIXED[5]),
-            fit(&r.size, FIXED[6]),
-            fit(&r.grade, FIXED[7]),
-        ])
-    });
-    let widths = [
-        Constraint::Length(FIXED[0]),
-        Constraint::Length(FIXED[1]),
-        Constraint::Length(name_width),
-        Constraint::Length(FIXED[2]),
-        Constraint::Length(FIXED[3]),
-        Constraint::Length(FIXED[4]),
-        Constraint::Length(FIXED[5]),
-        Constraint::Length(FIXED[6]),
-        Constraint::Length(FIXED[7]),
-    ];
-    let widget = Table::new(body, widths)
-        .header(header)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(MARKER);
-    let mut table_state = TableState::default().with_selected(Some(selected));
-    frame.render_stateful_widget(widget, table, &mut table_state);
-
-    if state.steps_open {
-        frame.render_widget(Paragraph::new(steps_text(&model.steps)), steps);
-    }
-    if let Some(row) = model.rows.get(selected) {
-        render_detail(frame, detail, row, state);
-    }
+    frame.render_widget(Paragraph::new(text(&model.banners)), chrome.banners);
     if let Some(line) = &model.status {
-        frame.render_widget(Paragraph::new(clean(line)), status);
+        frame.render_widget(Paragraph::new(clean(line)), chrome.status);
     }
-    frame.render_widget(Paragraph::new(text(&model.report)), report);
     if let Some(input) = &state.refine {
         let before: String = input.text.chars().take(input.cursor).collect();
         let after: String = input.text.chars().skip(input.cursor).collect();
         let line = format!("refine: {}{CURSOR}{}", clean(&before), clean(&after));
-        frame.render_widget(Paragraph::new(line), refine);
+        frame.render_widget(Paragraph::new(line), chrome.refine);
     }
-    frame.render_widget(Paragraph::new(HELP), help);
+    theme::key_bar(frame, chrome.keys, &KEYS);
+}
+
+/// The header's stats: how many were ranked, the bar and how many meet it, the good 4K rows.
+fn stats(model: &ShortlistModel) -> Vec<Span<'static>> {
+    let dim = Style::new().fg(theme::DIM);
+    let good = Style::new().fg(theme::RESOLUTION);
+    let mut spans = vec![
+        Span::styled(model.of.to_string(), good.add_modifier(Modifier::BOLD)),
+        Span::styled(" ranked  ", dim),
+        Span::styled("bar ", dim),
+        Span::styled(clean(&model.bar), Style::new().fg(theme::AUDIO)),
+        Span::raw("  "),
+        Span::styled(format!("{}/{}", model.met, model.of), good),
+    ];
+    if model.good_4k > 0 {
+        spans.push(Span::styled("  good 4K ", dim));
+        spans.push(Span::styled(model.good_4k.to_string(), good));
+    }
+    spans.push(Span::raw(" "));
+    spans
+}
+
+/// The SHORTLIST panel: the legend, then as many cards as fit, the selected one in view.
+fn render_list(frame: &mut Frame, area: Rect, model: &ShortlistModel, state: &ViewState) {
+    let block = theme::panel("SHORTLIST");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(inner.width);
+    let room = usize::from(inner.height).saturating_sub(LEGEND);
+    let visible = ((room + 1) / CARD_STRIDE).max(1);
+    let first = (state.selected + 1).saturating_sub(visible);
+    let largest = model.rows.iter().map(|r| r.size_bytes).max().unwrap_or(0);
+    // Numbers are right-aligned in the width of the largest one, and the lines under shift with it.
+    let digits = model
+        .rows
+        .iter()
+        .map(|r| r.number.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut lines = vec![fit(legend(), width, None), Line::raw("")];
+    for (i, row) in model.rows.iter().enumerate().skip(first).take(visible) {
+        lines.extend(card(row, i == state.selected, largest, digits, width));
+        lines.push(Line::raw(""));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn legend() -> Vec<Span<'static>> {
+    let dim = Style::new().fg(theme::DIM);
+    let mut spans = vec![Span::raw(" ")];
+    for (colour, label) in [
+        (theme::RESOLUTION, "resolution"),
+        (theme::SOURCE, "source"),
+        (theme::CODEC, "codec"),
+        (theme::SIZE, "size/h"),
+        (theme::AUDIO, "audio"),
+    ] {
+        spans.push(Span::styled("■ ", Style::new().fg(colour)));
+        spans.push(Span::styled(format!("{label}  "), dim));
+    }
+    spans.push(Span::styled("░ ", Style::new().fg(theme::PENALTY)));
+    spans.push(Span::styled("penalty", dim));
+    spans
+}
+
+/// One card: the number, star, score, score bar and size; the name; the resolution and where
+/// it came from. Each line is exactly `width` cells, the selected card's on a black background.
+fn card(
+    row: &RowView,
+    selected: bool,
+    largest: u64,
+    digits: usize,
+    width: usize,
+) -> [Line<'static>; CARD] {
+    let dim = Style::new().fg(theme::DIM);
+    let mark = if selected {
+        Span::styled(MARK, Style::new().fg(theme::RESOLUTION))
+    } else {
+        Span::raw(" ")
+    };
+    let star = if row.preselected {
+        Span::styled("★", Style::new().fg(theme::AUDIO))
+    } else {
+        Span::raw(" ")
+    };
+    let mut first = vec![
+        mark.clone(),
+        Span::styled(format!("{:>digits$} ", row.number), dim),
+        star,
+        Span::styled(
+            format!("{:>3} ", row.score),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    first.extend(score_bar(&row.parts));
+    let used: usize = first.iter().map(Span::width).sum();
+    if used + SIZE_TAIL <= width {
+        first.push(Span::raw(" ".repeat(width - used - SIZE_TAIL)));
+        first.extend(size_column(row.size_bytes, largest, &row.size));
+    }
+
+    let indent_width = INDENT + digits - 1;
+    let indent = Span::raw(" ".repeat(indent_width));
+    let name_style = if selected {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
+    let name = truncate(&clean(&row.name), width.saturating_sub(indent_width + 1));
+    let second = vec![mark.clone(), indent.clone(), Span::styled(name, name_style)];
+
+    let resolution = if row.meets_bar {
+        Style::new().fg(theme::RESOLUTION)
+    } else {
+        dim
+    };
+    let field = |value: &str, missing: &str| {
+        if value == "-" || value.is_empty() {
+            missing.to_owned()
+        } else {
+            clean(value)
+        }
+    };
+    let meta = format!(
+        " {} · {} · {}",
+        field(&row.codec, "no codec"),
+        field(&row.source, "no source"),
+        field(&row.group, "no group"),
+    );
+    let third = vec![
+        mark,
+        indent,
+        Span::styled(clean(&row.resolution), resolution),
+        Span::styled(meta, dim),
+    ];
+    let background = selected.then_some(theme::SELECTED_BG);
+    [first, second, third].map(|spans| fit(spans, width, background))
+}
+
+/// The score as a stacked bar: the penalties right-aligned in a zone left of an axis, then
+/// each positive part as cells of its colour.
+fn score_bar(parts: &[PartView]) -> Vec<Span<'static>> {
+    let cells = |points: i32| usize::try_from((points + POINTS_PER_CELL / 2) / POINTS_PER_CELL);
+    let penalty: i32 = parts
+        .iter()
+        .filter(|p| p.points < 0)
+        .map(|p| -p.points)
+        .sum();
+    let penalty = cells(penalty).unwrap_or(0).min(PENALTY_CELLS);
+    let mut spans = vec![Span::raw(" ".repeat(PENALTY_CELLS - penalty))];
+    if penalty > 0 {
+        spans.push(Span::styled(
+            "░".repeat(penalty),
+            Style::new().fg(theme::PENALTY),
+        ));
+    }
+    spans.push(Span::styled("│", Style::new().fg(theme::DIM)));
+    for part in parts.iter().filter(|p| p.points > 0) {
+        let n = cells(part.points).unwrap_or(1).max(1);
+        spans.push(Span::styled(
+            "█".repeat(n),
+            Style::new().fg(component_colour(&part.component, part.points)),
+        ));
+    }
+    spans
+}
+
+/// The size column: a bar scaled to the largest size on the page, then the size text.
+fn size_column(bytes: u64, largest: u64, text: &str) -> Vec<Span<'static>> {
+    let filled = if largest == 0 {
+        1
+    } else {
+        // round(12 × bytes / largest), halves up, in integers.
+        let scaled = (2 * SIZE_BAR as u128 * u128::from(bytes) + u128::from(largest))
+            / (2 * u128::from(largest));
+        usize::try_from(scaled).unwrap_or(SIZE_BAR)
+    };
+    let filled = filled.clamp(1, SIZE_BAR);
+    vec![
+        Span::styled("▬".repeat(filled), Style::new().fg(theme::SIZE)),
+        Span::styled("▬".repeat(SIZE_BAR - filled), Style::new().fg(theme::DIM)),
+        Span::styled(
+            format!(" {:>SIZE_TEXT$} ", truncate(&clean(text), SIZE_TEXT)),
+            Style::new().fg(theme::SIZE).add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+/// `spans` as one line of exactly `width` cells: cut, or padded with spaces. A `background`
+/// covers every cell, the padding included.
+fn fit(spans: Vec<Span<'static>>, width: usize, background: Option<Color>) -> Line<'static> {
+    let mut left = width;
+    let mut out = Vec::new();
+    for span in spans {
+        if left == 0 {
+            break;
+        }
+        let mut kept = String::new();
+        for c in span.content.chars() {
+            let w = cells(c);
+            if w > left {
+                break;
+            }
+            left -= w;
+            kept.push(c);
+        }
+        out.push(Span::styled(kept, span.style));
+    }
+    out.push(Span::raw(" ".repeat(left)));
+    if let Some(bg) = background {
+        for span in &mut out {
+            span.style = span.style.bg(bg);
+        }
+    }
+    Line::from(out)
+}
+
+/// The cells one character takes on screen.
+fn cells(c: char) -> usize {
+    Span::raw(c.to_string()).width()
 }
 
 /// Apply one key.
@@ -203,7 +448,7 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
         };
     }
     match key.code {
-        KeyCode::Char('r') => view(&|s| s.refine = Some(LineInput::default())),
+        KeyCode::Char('r' | '/') => view(&|s| s.refine = Some(LineInput::default())),
         KeyCode::Char('j') | KeyCode::Down => moved((selected + 1).min(last)),
         KeyCode::Char('k') | KeyCode::Up => moved(selected.saturating_sub(1)),
         KeyCode::Enter if selected < model.rows.len() => {
@@ -222,11 +467,11 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
                 KeyOutcome::Ignored
             }
         }
-        KeyCode::Char('x') if state.explaining => view(&|s| {
+        KeyCode::Char('x' | 'w') if state.explaining => view(&|s| {
             s.explaining = false;
             s.scroll = 0;
         }),
-        KeyCode::Char('x') if selected < model.rows.len() => {
+        KeyCode::Char('x' | 'w') if selected < model.rows.len() => {
             KeyOutcome::Act(Action::Explain(selected))
         }
         KeyCode::Char('m') => KeyOutcome::Act(Action::More),
@@ -293,12 +538,20 @@ pub(super) fn clean(text: &str) -> String {
         .collect()
 }
 
-/// `text` cut to `width` characters, ending in `…` when anything was cut.
+/// `text` cut to `width` cells, ending in `…` when anything was cut.
 fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if text.chars().map(cells).sum::<usize>() <= width {
         return text.to_owned();
     }
-    let mut cut: String = text.chars().take(width.saturating_sub(1)).collect();
+    let mut cut = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        if used + cells(c) + 1 > width {
+            break;
+        }
+        used += cells(c);
+        cut.push(c);
+    }
     cut.push(ELLIPSIS);
     cut
 }

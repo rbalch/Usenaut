@@ -3325,7 +3325,7 @@ mod shortlist_view {
         // U+202E (a bidi override) and ESC in the name; JSON escapes keep the fixture valid.
         let mut session = session("-Ke\\u202ebab\\u001bX")?;
         session.banners.push("ban\u{202e}ner".to_owned());
-        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
         let names: Vec<&str> = model.rows.iter().map(|r| r.name.as_str()).collect();
         assert!(
             names.iter().any(|n| n.contains("Ke?bab?X")),
@@ -3344,6 +3344,112 @@ mod shortlist_view {
     }
 
     #[test]
+    fn the_model_carries_each_rows_parts_size_bar_and_star_and_the_headers_numbers() -> TestResult {
+        let session = session("-Kebab")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "dune part two");
+        assert_eq!(model.command, "get \"dune part two\"");
+        let report = session.bar_report();
+        assert_eq!(model.bar, report.bar.to_string());
+        assert_eq!((model.met, model.of), (report.met, report.of));
+        assert_eq!(model.good_4k, report.good_4k.len());
+        assert!(model.of > 0, "the fixture ranks something");
+        let bar = report.bar;
+        let grades = session.grades();
+        assert_eq!(model.rows.len(), session.shortlist.len());
+        for (i, (row, scored)) in model.rows.iter().zip(&session.shortlist).enumerate() {
+            let parts: Vec<(&str, i32)> = row
+                .parts
+                .iter()
+                .map(|p| (p.component.as_str(), p.points))
+                .collect();
+            let want: Vec<(&str, i32)> = scored
+                .parts
+                .iter()
+                .map(|p| (p.component.as_str(), p.points))
+                .collect();
+            assert!(!want.is_empty(), "row {i} has parts");
+            assert_eq!(parts, want, "parts {i}");
+            for (view, part) in row.parts.iter().zip(&scored.parts) {
+                assert_eq!(view.detail, part.detail, "detail {i}");
+            }
+            assert_eq!(row.size_bytes, scored.candidate.row.raw_size, "size {i}");
+            assert_eq!(row.meets_bar, grades[i].meets(bar), "meets {i}");
+            assert_eq!(row.preselected, session.preselected == Some(i), "star {i}");
+        }
+        assert!(model.rows.iter().any(|r| r.meets_bar));
+        assert_eq!(
+            model.rows.iter().filter(|r| r.preselected).count(),
+            usize::from(session.preselected.is_some())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_text_the_model_takes_from_the_session_is_made_printable() -> TestResult {
+        let mut session = session("-Ke\\u202ebab\\u001bX")?;
+        session.banners.push("ban\u{202e}ner".to_owned());
+        session.shortlist[0].parts[0].component = "co\u{202e}mp".to_owned();
+        session.shortlist[0].parts[0].detail = "de\u{202e}tail".to_owned();
+        session.shortlist[1].candidate.row.extension = ".ex\u{202e}t".to_owned();
+        let model = usenaut_cli::cmd::get::shortlist_model(
+            &session,
+            None,
+            Some("sta\u{202e}tus".to_owned()),
+            "ty\u{202e}ped",
+        );
+        let hostile = |s: &str| s.contains(['\u{202e}', '\u{1b}']);
+        for row in &model.rows {
+            for text in [
+                &row.name,
+                &row.resolution,
+                &row.codec,
+                &row.source,
+                &row.group,
+            ] {
+                assert!(!hostile(text), "{text}");
+            }
+            for part in &row.parts {
+                assert!(
+                    !hostile(&part.component) && !hostile(&part.detail),
+                    "{part:?}"
+                );
+            }
+        }
+        assert_eq!(model.rows[0].parts[0].component, "co?mp");
+        assert_eq!(model.rows[0].parts[0].detail, "de?tail");
+        assert!(
+            model.rows[1].name.ends_with(".ex?t"),
+            "{}",
+            model.rows[1].name
+        );
+        assert_eq!(model.status.as_deref(), Some("sta?tus"));
+        assert_eq!(model.command, "get \"ty?ped\"");
+        assert_eq!(model.banners.last().map(String::as_str), Some("ban?ner"));
+        for line in model.report.iter().chain(&model.steps) {
+            assert!(!hostile(line), "{line}");
+        }
+        assert!(
+            model.report.iter().any(|l| l.contains("Ke?bab")),
+            "the report names the hostile release: {:?}",
+            model.report
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_header_command_is_the_typed_text_quoted_and_made_printable() -> TestResult {
+        let session = session("-Kebab")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(
+            &session,
+            None,
+            None,
+            "dune\u{1b}[2J \u{202e}two",
+        );
+        assert_eq!(model.command, "get \"dune?[2J ?two\"");
+        Ok(())
+    }
+
+    #[test]
     fn the_model_carries_the_breakdown_for_the_explained_row_only_the_steps_and_the_status()
     -> TestResult {
         let mut session = session("-Kebab")?;
@@ -3351,13 +3457,14 @@ mod shortlist_view {
             "  = 51 total\u{1b}[2J".to_owned(),
             "nearest dropped:".to_owned(),
         ]);
-        let plain = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let plain = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
         assert!(plain.rows.iter().all(|r| r.breakdown.is_empty()));
         assert_eq!(plain.status, None);
         let model = usenaut_cli::cmd::get::shortlist_model(
             &session,
             Some(1),
             Some("no more candidates".to_owned()),
+            "",
         );
         assert_eq!(
             model.rows[1].breakdown,
@@ -3382,7 +3489,7 @@ mod shortlist_view {
             {"id": "c3", "reason": "C reason", "suspicious": null}
         ]});
         let session = session_with("-Kebab", Some(advice))?;
-        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
         let printable = |s: &str| s.replace(['\u{202e}', '\u{1b}'], "?");
         assert!(
             (0..3).any(|i| session.suspicious(i).is_some()),
@@ -3432,7 +3539,7 @@ mod shortlist_view {
         assert_eq!(plain_rows.len(), 3, "{}", plain.out);
 
         let session = session("-Kebab")?;
-        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
         assert_eq!(model.rows.len(), 3);
         assert_eq!(model.preselected, session.preselected);
         for (i, (row, line)) in model.rows.iter().zip(&plain_rows).enumerate() {

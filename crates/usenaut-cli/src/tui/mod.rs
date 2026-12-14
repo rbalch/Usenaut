@@ -8,8 +8,17 @@ pub mod input;
 pub mod progress;
 pub mod season;
 pub mod shortlist;
+pub mod theme;
 
 pub use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+/// One part of a row's score, as the WHY panel and the score bar draw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartView {
+    pub component: String,
+    pub points: i32,
+    pub detail: String,
+}
 
 /// One shortlist row as shown. Every cell is text the plain prompt already prints, through
 /// `printable`; it never holds a sig, a URL or a hash.
@@ -32,6 +41,12 @@ pub struct RowView {
     pub found_by: Option<String>,
     /// The explanation lines, when `explain` has run for this row.
     pub breakdown: Vec<String>,
+    /// The score, part by part, in the order the core lists them.
+    pub parts: Vec<PartView>,
+    pub size_bytes: u64,
+    /// Whether the row's grade meets the user's bar.
+    pub meets_bar: bool,
+    pub preselected: bool,
 }
 
 /// What the shortlist screen shows.
@@ -45,4 +60,12 @@ pub struct ShortlistModel {
     pub steps: Vec<String>,
     /// A one-line notice, such as `no more candidates`.
     pub status: Option<String>,
+    /// The header's command: `get "<what was typed>"`.
+    pub command: String,
+    /// The user's resolution bar, such as `1080p`.
+    pub bar: String,
+    /// Ranked candidates that meet the bar, and all that were ranked.
+    pub met: usize,
+    pub of: usize,
+    pub good_4k: usize,
 }

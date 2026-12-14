@@ -427,7 +427,7 @@ async fn drive(
         }
     }
     if on_screen {
-        screen_loop(app, &mut session, ctx, out, err).await?;
+        screen_loop(app, &mut session, ctx, &text, out, err).await?;
     } else {
         prompt_loop(app, &mut session, input, ctx, out, err).await?;
     }
@@ -874,13 +874,14 @@ async fn screen_loop(
     app: &Usenaut,
     session: &mut Session,
     ctx: &Ctx,
+    command: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
     while session.state == State::Choosing {
         // What the screen may not print while it is up waits here until it is left.
         let mut deferred = Vec::new();
-        let chosen = choose_on_screen(app, session, ctx, &mut deferred).await;
+        let chosen = choose_on_screen(app, session, ctx, command, &mut deferred).await;
         // A pick keeps its screen up: what waited for it is written once it is gone.
         match chosen? {
             (Action::Pick(i), Some(held)) => {
@@ -943,22 +944,23 @@ async fn choose_on_screen(
     app: &Usenaut,
     session: &mut Session,
     ctx: &Ctx,
+    command: &str,
     deferred: &mut Vec<u8>,
 ) -> Result<Chosen, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
     let (mut terminal, _screen) = enter_screen()?;
-    let mut model = shortlist_model(session, None, None);
+    let mut model = shortlist_model(session, None, None, command);
     let mut state = start(&model);
     loop {
-        let height = terminal
+        let size = terminal
             .draw(|frame| render(frame, &model, &state))
             .map_err(on_terminal)?
-            .area
-            .height;
+            .area;
+        let (width, height) = (size.width, size.height);
         // What on_key needs to know of the drawing: how tall the detail pane came out.
-        state.pane = crate::tui::shortlist::pane_height(&model, &state, height);
+        state.pane = crate::tui::shortlist::pane_height(&model, &state, width, height);
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -978,14 +980,14 @@ async fn choose_on_screen(
             KeyOutcome::View(next) => state = next,
             KeyOutcome::Act(Action::Explain(row)) => {
                 act(app, session, Action::Explain(row)).await?;
-                model = shortlist_model(session, Some(row), None);
+                model = shortlist_model(session, Some(row), None, command);
                 state.selected = row;
                 state.explaining = true;
                 state.scroll = 0;
             }
             KeyOutcome::Act(Action::More) => {
                 let status = (!more(app, session).await?).then(|| NO_MORE.to_owned());
-                model = shortlist_model(session, None, status);
+                model = shortlist_model(session, None, status, command);
                 state.selected = state.selected.min(model.rows.len().saturating_sub(1));
                 state.explaining = false;
                 state.scroll = 0;
@@ -1008,7 +1010,7 @@ async fn choose_on_screen(
                     .await?;
                 ctx.note_session(session, deferred);
                 let status = take_note(&mut session.banners, &note);
-                model = shortlist_model(session, None, status);
+                model = shortlist_model(session, None, status, command);
                 state = start(&model);
             }
             KeyOutcome::Act(action) => {
@@ -1380,13 +1382,16 @@ fn found_by(session: &Session, index: usize) -> Option<String> {
 }
 
 /// The shortlist as the full-screen view shows it: each cell is the token the plain row
-/// prints for the same field, through `printable`.
+/// prints for the same field, through `printable`. `command` is what the user typed after
+/// `get`; the header shows it quoted, with no flags.
 pub fn shortlist_model(
     session: &Session,
     explained: Option<usize>,
     status: Option<String>,
+    command: &str,
 ) -> crate::tui::ShortlistModel {
     let grades = session.grades();
+    let report = session.bar_report();
     let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
     let rows = session
         .shortlist
@@ -1427,6 +1432,18 @@ pub fn shortlist_model(
                 reason: session.reason(i).map(printable),
                 suspicious: session.suspicious(i).map(printable),
                 found_by: found_by(session, i),
+                parts: scored
+                    .parts
+                    .iter()
+                    .map(|p| crate::tui::PartView {
+                        component: printable(&p.component),
+                        points: p.points,
+                        detail: printable(&p.detail),
+                    })
+                    .collect(),
+                size_bytes: c.row.raw_size,
+                meets_bar: grades.get(i).is_some_and(|g| g.meets(report.bar)),
+                preselected: session.preselected == Some(i),
                 breakdown: if explained == Some(i) {
                     session
                         .explanation
@@ -1444,14 +1461,9 @@ pub fn shortlist_model(
         rows,
         preselected: session.preselected,
         banners: session.banners.iter().map(|b| printable(b)).collect(),
-        report: session
-            .bar_report()
-            .lines()
-            .iter()
-            .map(|l| printable(l))
-            .collect(),
+        report: report.lines().iter().map(|l| printable(l)).collect(),
         steps: {
-            let bar = session.bar_report().bar;
+            let bar = report.bar;
             session
                 .steps()
                 .iter()
@@ -1459,6 +1471,11 @@ pub fn shortlist_model(
                 .collect()
         },
         status: status.map(|s| printable(&s)),
+        command: format!("get \"{}\"", printable(command)),
+        bar: report.bar.to_string(),
+        met: report.met,
+        of: report.of,
+        good_4k: report.good_4k.len(),
     }
 }
 
