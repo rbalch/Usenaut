@@ -96,12 +96,22 @@ impl CancelHandle {
     }
 }
 
-/// Bytes moved so far, the total expected, and the current rate.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// One file in flight: what to call it on screen, and how far it has got.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileProgress {
+    /// A display name, never a URL or a path. It is a release's file name, so untrusted.
+    pub name: String,
+    pub bytes_done: u64,
+    pub total: u64,
+}
+
+/// Bytes moved so far, the total expected, the current rate, and the files in flight.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProgressEvent {
     pub bytes_done: u64,
     pub total: u64,
     pub bytes_per_sec: f64,
+    pub files: Vec<FileProgress>,
 }
 
 /// Where progress events go. Called from the transport's task, so it must be cheap.

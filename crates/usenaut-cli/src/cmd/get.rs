@@ -38,6 +38,8 @@ const REFUSAL_REDOWNLOAD: &str =
 const ALREADY_DOWNLOADED: i32 = 3;
 /// The progress line is redrawn at most this often (the last event always draws).
 const REDRAW: Duration = Duration::from_millis(100);
+/// The progress view reads keys and redraws a held-back event this often.
+const TICK: Duration = Duration::from_millis(50);
 
 /// What `get` searches for.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -179,7 +181,7 @@ impl Stop {
 const INTERRUPTED: i32 = 130;
 
 /// `done` of `total` as a whole percent; 100 when there is nothing to fetch.
-fn percent(done: u64, total: u64) -> u64 {
+pub(crate) fn percent(done: u64, total: u64) -> u64 {
     done.saturating_mul(100).checked_div(total).unwrap_or(100)
 }
 
@@ -474,6 +476,7 @@ async fn drive_season(
     }
 
     let shown = season.plans.len();
+    let mut held = None;
     let (index, by) = match args.pick {
         Some(n) if (1..=shown).contains(&n) => (n - 1, PickedBy::PickFlag),
         Some(_) => {
@@ -482,7 +485,10 @@ async fn drive_season(
             )));
         }
         None if on_screen => match choose_plan_on_screen(&season)? {
-            Some(index) => (index, PickedBy::Typed),
+            Some((index, screen)) => {
+                held = Some(screen);
+                (index, PickedBy::Typed)
+            }
             None => {
                 let _ = writeln!(out, "skipped");
                 return Ok(());
@@ -497,10 +503,29 @@ async fn drive_season(
             }
         },
     };
-    let report = with_progress(out, ctx.live, |sink| {
-        season.pick(index, by, args.redownload, app, sink, &ctx.cancel)
-    })
-    .await
+    let report = match held {
+        Some(held) => {
+            let title = format!("{} — {}", args.text.join(" "), season.plans[index].summary);
+            with_progress_screen(
+                held,
+                title,
+                ctx,
+                out,
+                Waiting {
+                    bytes: &[],
+                    err: &mut std::io::sink(),
+                },
+                |sink| season.pick(index, by, args.redownload, app, sink, &ctx.cancel),
+            )
+            .await
+        }
+        None => {
+            with_progress(out, ctx.live, |sink| {
+                season.pick(index, by, args.redownload, app, sink, &ctx.cancel)
+            })
+            .await
+        }
+    }
     .map_err(Stop::from_error)?;
     if let Some(reason) = &report.history_warning {
         ctx.note_history(reason, err);
@@ -511,11 +536,11 @@ async fn drive_season(
     season_exit(&report)
 }
 
-/// Show the season's plans full-screen and return the plan picked, or `None` for a skip. Only an
-/// explicit pick (Enter or a digit) returns a plan: moving, scrolling and `x` download nothing.
-/// Nothing is written to stderr while the screen is up, and it is left before this returns, so
-/// the download's progress line draws on the normal terminal.
-fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<usize>, Stop> {
+/// Show the season's plans full-screen and return the plan picked with the screen still up for
+/// its progress, or `None` for a skip. Only an explicit pick (Enter or a digit) returns a plan:
+/// moving, scrolling and `x` download nothing. Nothing is written to stderr while the screen is
+/// up.
+fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>, Stop> {
     use crate::tui::season::{
         SeasonModel, SeasonOutcome, on_season_key, render_season, season_scroll_limit,
     };
@@ -544,7 +569,7 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<usize>, Stop> 
                 model.explanation = None;
                 scroll = 0;
             }
-            SeasonOutcome::Pick(plan) => return Ok(Some(plan)),
+            SeasonOutcome::Pick(plan) => return Ok(Some((plan, Held { terminal, _screen }))),
             SeasonOutcome::Explain(plan) => {
                 model.explanation = match model.explanation {
                     Some(_) => None,
@@ -843,9 +868,8 @@ async fn apply(
     Ok(())
 }
 
-/// Choose on the full-screen table until the user picks or skips. The screen is left before
-/// the action that ends the choice runs, so a download draws its progress line on the normal
-/// terminal.
+/// Choose on the full-screen table until the user picks or skips. A pick keeps the screen up
+/// and the download shows its progress there; any other action leaves it first.
 async fn screen_loop(
     app: &Usenaut,
     session: &mut Session,
@@ -857,15 +881,53 @@ async fn screen_loop(
         // What the screen may not print while it is up waits here until it is left.
         let mut deferred = Vec::new();
         let chosen = choose_on_screen(app, session, ctx, &mut deferred).await;
-        // Ignored on purpose: a broken stderr leaves nowhere to say so.
-        let _ = err.write_all(&deferred);
-        apply(app, session, chosen?, ctx, out, err).await?;
+        // A pick keeps its screen up: what waited for it is written once it is gone.
+        match chosen? {
+            (Action::Pick(i), Some(held)) => {
+                let wait = Waiting {
+                    bytes: &deferred,
+                    err: &mut *err,
+                };
+                pick_on_screen(app, session, (i, PickedBy::Typed), ctx, out, held, wait).await?;
+                ctx.note_session(session, err);
+            }
+            (Action::PickVia(i, by), Some(held)) => {
+                let wait = Waiting {
+                    bytes: &deferred,
+                    err: &mut *err,
+                };
+                pick_on_screen(app, session, (i, by), ctx, out, held, wait).await?;
+                ctx.note_session(session, err);
+            }
+            (action, _) => {
+                // Ignored on purpose: a broken stderr leaves nowhere to say so.
+                let _ = err.write_all(&deferred);
+                apply(app, session, action, ctx, out, err).await?;
+            }
+        }
     }
     Ok(())
 }
 
 /// Puts the terminal back on every way out of the screen, a panic included.
 struct Screen;
+
+/// A screen kept up past the choice that ended it, so the download it started can show its
+/// progress on the same one. The terminal is put back when this drops.
+struct Held {
+    terminal: ratatui::DefaultTerminal,
+    _screen: Screen,
+}
+
+/// What the screen could not write to stderr while it was up, and where it goes once it is gone.
+struct Waiting<'a> {
+    bytes: &'a [u8],
+    err: &'a mut dyn Write,
+}
+
+/// What ends the choice on the shortlist screen: the action, and the screen when that action
+/// is a pick, which goes on to download.
+type Chosen = (Action, Option<Held>);
 
 impl Drop for Screen {
     fn drop(&mut self) {
@@ -882,7 +944,7 @@ async fn choose_on_screen(
     session: &mut Session,
     ctx: &Ctx,
     deferred: &mut Vec<u8>,
-) -> Result<Action, Stop> {
+) -> Result<Chosen, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
@@ -949,7 +1011,12 @@ async fn choose_on_screen(
                 model = shortlist_model(session, None, status);
                 state = start(&model);
             }
-            KeyOutcome::Act(action) => return Ok(action),
+            KeyOutcome::Act(action) => {
+                // A pick keeps the screen: the download shows its progress on it.
+                let held = matches!(action, Action::Pick(_) | Action::PickVia(..))
+                    .then_some(Held { terminal, _screen });
+                return Ok((action, held));
+            }
             KeyOutcome::Ignored => {}
         }
     }
@@ -976,6 +1043,134 @@ async fn pick(
     })
     .await
     .map_err(Stop::from_error)
+}
+
+/// Download row `index` under the progress view, on the screen the pick was made on. The screen
+/// is left before anything is printed.
+async fn pick_on_screen(
+    app: &Usenaut,
+    session: &mut Session,
+    (index, by): (usize, PickedBy),
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    held: Held,
+    deferred: Waiting<'_>,
+) -> Result<(), Stop> {
+    let title = match session.shortlist.get(index) {
+        Some(scored) => scored.candidate.name().to_owned(),
+        None => String::new(),
+    };
+    with_progress_screen(held, title, ctx, out, deferred, |sink| {
+        app.act(session, Action::PickVia(index, by), sink)
+    })
+    .await
+    .map_err(Stop::from_error)
+}
+
+/// Run `work` under the progress view on `held`, and leave the screen before anything is
+/// printed. The notes the core reports meanwhile (RAR stages and the like) are kept, and
+/// printed on `out` in the order they came once the screen is gone. Nothing is written to
+/// stdout or stderr while the screen is up.
+///
+/// Keys are read on a tick. Ctrl-C arrives as a key, not a SIGINT: the first, while a fetch is
+/// running, cancels it as `main` does for the signal; any other leaves the screen and exits 130.
+async fn with_progress_screen<T, F>(
+    mut held: Held,
+    title: String,
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    deferred: Waiting<'_>,
+    work: impl FnOnce(ProgressSink) -> F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    use crate::tui::progress::{CtrlC, ProgressModel, is_ctrl_c, on_ctrl_c, render};
+    use ratatui::crossterm::event::{self, Event};
+
+    let (tx, mut rx) = unbounded_channel::<ProgressEvent>();
+    // The only sender lives in the sink, which `work` owns: when it finishes the channel closes.
+    let sink: ProgressSink = Arc::new(move |event| {
+        // Ignored on purpose: the receiver only goes away once the work is over.
+        let _ = tx.send(event);
+    });
+    let work = work(sink);
+    tokio::pin!(work);
+    let mut model = ProgressModel {
+        title,
+        event: None,
+        stopping: false,
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let mut tick = tokio::time::interval(TICK);
+    // Drawing is best effort: a download in progress is never failed by the screen.
+    let draw = |held: &mut Held, model: &ProgressModel| {
+        let _ = held.terminal.draw(|frame| render(frame, model));
+        Instant::now()
+    };
+    let mut last_drawn = draw(&mut held, &model);
+    let mut dirty = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut work => break result,
+            Some(note) = next_note(Some(&ctx.notes)) => notes.push(note),
+            Some(event) = rx.recv() => {
+                let due = redraw_due(Some(last_drawn.elapsed()), &event);
+                model.event = Some(event);
+                if due {
+                    last_drawn = draw(&mut held, &model);
+                    dirty = false;
+                } else {
+                    dirty = true;
+                }
+            }
+            _ = tick.tick() => {
+                // A key the terminal cannot give is skipped: the screen never fails a download.
+                while event::poll(Duration::ZERO).unwrap_or(false) {
+                    match event::read() {
+                        Ok(Event::Key(key)) if is_ctrl_c(&key) => {
+                            match on_ctrl_c(ctx.cancel.is_armed(), ctx.cancel.is_cancelled()) {
+                                CtrlC::Stop => {
+                                    ctx.cancel.cancel();
+                                    model.stopping = true;
+                                    dirty = true;
+                                }
+                                CtrlC::Exit => {
+                                    // The guard's drop does not run on exit.
+                                    ratatui::restore();
+                                    std::process::exit(INTERRUPTED);
+                                }
+                            }
+                        }
+                        Ok(Event::Resize(..)) => dirty = true,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                if dirty && last_drawn.elapsed() >= REDRAW {
+                    last_drawn = draw(&mut held, &model);
+                    dirty = false;
+                }
+            }
+        }
+    };
+    // What came in before the work ended still counts: the last event is always drawn.
+    while let Ok(event) = rx.try_recv() {
+        model.event = Some(event);
+    }
+    while let Ok(note) = ctx.notes.lock().await.try_recv() {
+        notes.push(note);
+    }
+    draw(&mut held, &model);
+    drop(held);
+    // What the screen could not print while it was up: first, as it came before the download.
+    // Ignored on purpose: a broken stderr leaves nowhere to say so.
+    let _ = deferred.err.write_all(deferred.bytes);
+    for note in &notes {
+        let _ = writeln!(out, "{}", printable(note));
+    }
+    result
 }
 
 /// Report where the session ended. A fetch that failed already came back as an error; a
@@ -1108,13 +1303,13 @@ where
                     percent(event.bytes_done, event.total)
                 );
             }
-            latest = Some(event);
             if live && redraw_due(last_drawn.map(|t| t.elapsed()), &event) {
                 let _ = write!(out, "\r{}\x1b[K", progress_line(&event));
                 let _ = out.flush();
                 open = true;
                 last_drawn = Some(Instant::now());
             }
+            latest = Some(event);
         }
         if let Some(cell) = notes {
             while let Ok(note) = cell.lock().await.try_recv() {
@@ -1125,8 +1320,8 @@ where
         }
         if open {
             let _ = writeln!(out);
-        } else if let (false, Some(event)) = (live, latest) {
-            let _ = writeln!(out, "{}", progress_line(&event));
+        } else if let (false, Some(event)) = (live, &latest) {
+            let _ = writeln!(out, "{}", progress_line(event));
         }
     };
     let (result, ()) = tokio::join!(work(sink), drawing);
@@ -1155,7 +1350,7 @@ fn progress_line(event: &ProgressEvent) -> String {
     )
 }
 
-fn human(bytes: f64) -> String {
+pub(crate) fn human(bytes: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes;
     let mut unit = 0;
@@ -1290,6 +1485,7 @@ mod tests {
             bytes_done: done,
             total,
             bytes_per_sec: 2048.0,
+            files: Vec::new(),
         }
     }
 

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use usenaut_core::download::{FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
+use usenaut_core::download::{
+    FetchRequest, FetchedFile, FileProgress, ProgressEvent, ProgressSink, Transport,
+};
 use usenaut_core::easynews::{Clock, SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::{Error, Result};
 use usenaut_core::metadata::{Calendar, Date, Episode, MetadataProvider, ShowMatch};
@@ -189,7 +191,15 @@ impl Transport for FakeTransport {
                 bytes_done: *bytes_done,
                 total: 1000,
                 bytes_per_sec: 0.0,
+                files: vec![FileProgress {
+                    name: req.file_name.clone(),
+                    bytes_done: *bytes_done,
+                    total: 1000,
+                }],
             });
+            // Hand control back after each event, so fetches polled together by one task take
+            // turns instead of each running to its end.
+            tokio::task::yield_now().await;
         }
         std::fs::create_dir_all(&req.dest_dir).map_err(|source| Error::Io {
             path: req.dest_dir.clone(),

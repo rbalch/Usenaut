@@ -16,7 +16,7 @@ use fake_tmdb::FakeTmdb;
 use serde_json::{Value, json};
 use support::{FakeClock, FakeMetadata, FakeSearch, FakeTransport, FixedCalendar, fixture_page};
 use usenaut_core::config::Config;
-use usenaut_core::download::{ProgressEvent, ProgressSink};
+use usenaut_core::download::{FileProgress, ProgressEvent, ProgressSink};
 use usenaut_core::easynews::SearchPage;
 use usenaut_core::error::Error as CoreError;
 use usenaut_core::get::{Action, Authorisation, Deps, Session, State, Usenaut};
@@ -738,7 +738,12 @@ async fn progress_rate_comes_from_the_injected_clock() -> TestResult {
         vec![ProgressEvent {
             bytes_done: 1000,
             total: 1000,
-            bytes_per_sec: 1000.0
+            bytes_per_sec: 1000.0,
+            files: vec![FileProgress {
+                name: "Dune Part Two (2024).mkv".to_owned(),
+                bytes_done: 1000,
+                total: 1000
+            }],
         }]
     );
     Ok(())

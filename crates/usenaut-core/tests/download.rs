@@ -442,6 +442,23 @@ async fn progress_ends_at_the_total_and_starts_at_zero_on_a_fresh_download() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_single_file_fetch_reports_one_file_that_sums_to_the_event() -> TestResult {
+    let rig = rig(3 * MIB, Mode::Ranged).await;
+    let tmp = tempfile::tempdir()?;
+    let (sink, events) = recording();
+    transport(2)?.fetch(rig.request(tmp.path()), sink).await?;
+    let got = events.lock().map(|v| v.clone()).unwrap_or_default();
+    assert!(!got.is_empty());
+    for e in &got {
+        assert_eq!(e.files.len(), 1, "{e:?}");
+        assert_eq!(e.files[0].bytes_done, e.bytes_done, "{e:?}");
+        assert_eq!(e.files[0].total, e.total, "{e:?}");
+        assert_eq!(e.files[0].name, NAME, "{e:?}");
+    }
+    Ok(())
+}
+
 /// Start a fetch of 8 MiB whose chunks from 3 MiB on are held for 30 s, and cancel it once
 /// the first three are on disk. Returns the error and the destination directory.
 async fn interrupted_run(tmp: &Path) -> Result<(CoreError, PathBuf), Box<dyn Error>> {
