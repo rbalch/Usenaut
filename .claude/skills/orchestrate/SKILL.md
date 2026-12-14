@@ -253,6 +253,11 @@ untracked, so it is not in any worktree; every agent reads it from the root), pl
   reviewer will check out that SHA.
 - **Environment facts**: everything happens in the worktree; every command as `nix develop --command <cmd>`;
   the task's `files` list is the expected footprint and anything beyond it is reported.
+- **A Try it of its own**, whenever another agent may run a Try it or the fixture server at the
+  same time: the brief names a `PORT`, a `ROOT`, a tmux `SOCK` and a scratchpad subfolder that no
+  other running agent uses, and points at `tryit/PARALLEL.md`, which sets them up. The defaults
+  (port 8765, `/tmp/usenaut-tryit`, socket `tp`) are shared, so two agents on them talk to each
+  other's server (H-1209-parallel-try-its-share-one-fixture-port). This is the one statement of the rule.
 - **A refused command is reported, never routed around**: the exact command goes in the return as a step not
   run, and is never wrapped in a script, renamed or re-quoted to get past the refusal. A plant or
   test run through a script is fine; that never covers a command the sandbox refused.
@@ -335,7 +340,8 @@ Both briefs carry: that reviewer's own path, the task file's absolute root path,
 hold in force (section 1), the acceptance-test commit SHA, and the range to review (`<base>..HEAD`, where `<base>` is
 `origin/epic-<slug>` or the stacked dependency's branch). The code
 reviewer's brief also carries the builder's Try it transcript. Try it is a required
-check for the reviewer, run from a clean state, like the red proof.
+check for the reviewer, run from a clean state, like the red proof. When another agent may run one at the same time,
+it gets its own Try it too (section 1).
 
 Both briefs name `review_stage: local-build` for ordinary task work and pass prior
 accepted limitations. Fixes made for outside feedback on a PR into `develop` or `main`

@@ -11,7 +11,9 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use super::segmented::Throttle;
-use super::{CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
+use super::{
+    CancelHandle, FetchRequest, FetchedFile, FileProgress, ProgressEvent, ProgressSink, Transport,
+};
 use crate::easynews::request_error;
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
@@ -219,14 +221,14 @@ pub(super) async fn open_farm(
     }
 }
 
-/// Write `resp`'s body to `file`, reporting progress, and return the bytes written. Stops with
-/// `SizeMismatch` once the body passes `expected` or ends short of it, and with `Interrupted`
-/// when `cancel` fires; `throttle` paces the writes.
+/// Write `resp`'s body to `file`, reporting progress as the file `req` names, and return the
+/// bytes written. Stops with `SizeMismatch` once the body passes `req.expected_size` or ends
+/// short of it, and with `Interrupted` when `cancel` fires; `throttle` paces the writes.
 pub(super) async fn drain(
     mut resp: reqwest::Response,
     file: &mut tokio::fs::File,
     part: &std::path::Path,
-    expected: u64,
+    req: &FetchRequest,
     progress: &ProgressSink,
     cancel: &CancelHandle,
     throttle: Option<&Throttle>,
@@ -235,6 +237,7 @@ pub(super) async fn drain(
         path: part.to_path_buf(),
         source,
     };
+    let (expected, name) = (req.expected_size, req.file_name.as_str());
     let started = Instant::now();
     let mut done: u64 = 0;
     loop {
@@ -255,6 +258,11 @@ pub(super) async fn drain(
             bytes_done: done,
             total: expected,
             bytes_per_sec: if secs > 0.0 { done as f64 / secs } else { 0.0 },
+            files: vec![FileProgress {
+                name: name.to_owned(),
+                bytes_done: done,
+                total: expected,
+            }],
         });
         if done > expected {
             // More than the row promised: stop now rather than fill the disk.
@@ -292,7 +300,7 @@ impl Transport for SingleStream {
             resp,
             &mut file,
             &part,
-            req.expected_size,
+            &req,
             &progress,
             &CancelHandle::new(),
             None,

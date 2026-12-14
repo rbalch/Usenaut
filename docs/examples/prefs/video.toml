@@ -89,6 +89,9 @@ codec = 20
 size = 20
 hdr = 10
 audio = 10
+# Points off a release the LLM flags as fake or spam on the near-tie call. A flagged row sinks
+# below the unflagged near-ties; it is never dropped. 0 keeps the flag but changes nothing.
+suspicious = 15
 
 # A PROPER or REPACK release replaces a flawed original, so it earns a few points.
 [releases]

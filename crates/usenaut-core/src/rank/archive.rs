@@ -211,7 +211,7 @@ pub fn rank_sets(
 ) -> Ranking {
     let unpacked = unpacked_sets(video_rows);
     let candidates = sets.iter().filter_map(Candidate::from_set).collect();
-    rank_candidates(candidates, request, prefs, behaviour, |c| {
+    let why = |c: &Candidate| {
         let mut why = Vec::new();
         if let Some(set) = &c.archive {
             if set.passworded {
@@ -230,7 +230,8 @@ pub fn rank_sets(
         }
         why.extend(rest);
         why
-    })
+    };
+    rank_candidates(candidates, request, prefs, behaviour, why, &HashMap::new())
 }
 
 /// Rank the archive rows of one search as sets: group them, rank the sets, and list every row

@@ -145,6 +145,7 @@ impl Transport for ArchiveTransport {
             bytes_done: bytes.len() as u64,
             total: bytes.len() as u64,
             bytes_per_sec: 0.0,
+            files: Vec::new(),
         });
         std::fs::create_dir_all(&req.dest_dir).map_err(io(&req.dest_dir))?;
         let path = req.dest_dir.join(&req.file_name);

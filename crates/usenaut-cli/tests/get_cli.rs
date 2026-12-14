@@ -229,6 +229,8 @@ fn run_setup(
                         Some("request") => request.clone(),
                         Some("advice") => advice.clone(),
                         Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
+                        // A bare name in the results (the avi) makes the ladder ask to read it.
+                        Some("name_rescue") => Some(serde_json::json!({"names": []})),
                         _ => None,
                     };
                     match canned {
@@ -358,14 +360,23 @@ fn run_setup(
     }
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut input = Cursor::new(input.as_bytes().to_vec());
-    let code = usenaut_cli::run_with_terminals(
+    // A test has no terminal to take over, so `screen` is set only for the runs that prove
+    // `--plain` and `--pick` beat it.
+    let screen = args.iter().any(|a| a == "--plain" || a == "--pick");
+    let code = usenaut_cli::run_with_cancel(
         &args,
         &env,
-        &mut input,
-        tty,
-        setup.output_is_tty,
-        &mut out,
-        &mut err,
+        usenaut_cli::Console {
+            input: &mut input,
+            terminals: usenaut_cli::Terminals {
+                input: tty,
+                output: setup.output_is_tty,
+                screen,
+            },
+            out: &mut out,
+            err: &mut err,
+        },
+        usenaut_core::download::CancelHandle::new(),
     );
     let received = rt.block_on(server.received_requests()).unwrap_or_default();
     let dl_requests = received
@@ -1175,6 +1186,7 @@ mod interrupt {
                 terminals: Terminals {
                     input: false,
                     output: false,
+                    screen: false,
                 },
                 out: &mut out,
                 err: &mut err,
@@ -1792,7 +1804,15 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
         "no reason without advice: {}",
         o.out
     );
-    assert_eq!(o.out.matches("LLM offline").count(), 1);
+    // The banner says it once; the name rescue, which meets the dead LLM first, says it as a step.
+    assert_eq!(
+        o.out
+            .lines()
+            .filter(|l| l.starts_with("LLM offline"))
+            .count(),
+        1
+    );
+    assert!(o.out.contains("step r skipped: LLM offline"), "{}", o.out);
     assert!(o.saved_line().is_some(), "{}", o.out);
     assert_eq!(o.files().len(), 1);
     Ok(())
@@ -1814,7 +1834,7 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     };
     let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
-    assert_eq!(o.llm_requests, 1);
+    assert_eq!(o.llm_requests, 2, "the name rescue, then the advice");
     assert!(o.err.contains(ASKING), "{}", o.err);
     let lines: Vec<&str> = o.out.lines().collect();
     let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
@@ -1833,6 +1853,30 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     assert!(first_row_line(&o.out).is_some_and(|l| l.trim_start().starts_with("1 ")));
     // `--pick 1` is the advised #1: Kebab, not the rule order's ildragonero2.
     assert_eq!(saved_bytes(&o)?, 24_700_140);
+    Ok(())
+}
+
+#[test]
+fn the_plain_prompt_prints_a_flagged_rows_suspicion_under_that_row_only() -> TestResult {
+    let advice = serde_json::json!({"picks": [
+        {"id": "c2", "reason": "B reason", "suspicious": "fake: DV-only\u{1b}[2J"},
+        {"id": "c1", "reason": "A reason", "suspicious": null}
+    ]});
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(advice),
+    };
+    let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    assert_eq!(o.out.matches("suspicious:").count(), 1, "{}", o.out);
+    let at = lines
+        .iter()
+        .position(|l| l.contains("suspicious:"))
+        .ok_or("no suspicious line")?;
+    assert_eq!(lines[at], "      \u{26a0} suspicious: fake: DV-only?[2J");
+    assert_eq!(lines[at - 1], "      LLM: B reason", "{lines:?}");
+    assert!(lines[at - 2].contains("MAX.WEB-DL"), "{lines:?}");
     Ok(())
 }
 
@@ -1933,7 +1977,10 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
         "{}",
         o.out
     );
-    assert_eq!(o.llm_requests, 3, "advice, the Refine parse, advice again");
+    assert_eq!(
+        o.llm_requests, 4,
+        "the name rescue, advice, the Refine parse, advice again"
+    );
     assert_eq!(o.out.matches("      LLM: B reason").count(), 2, "{}", o.out);
     assert!(o.out.ends_with("skipped\n"), "{}", o.out);
     Ok(())
@@ -2816,6 +2863,10 @@ mod ladder {
                                         "{\"phrases\": [\"rotf 2009\"]}"
                                     }}}]}),
                             ),
+                            Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "{\"names\": []}"}}]}),
+                            ),
                             _ => ResponseTemplate::new(500),
                         }
                     })
@@ -3110,4 +3161,484 @@ fn yes_with_auto_and_a_below_bar_set_downloads_nothing_and_gives_one_reason() ->
         o.err
     );
     Ok(())
+}
+
+mod shortlist_view {
+    //! `--plain` beats `screen`, and the view model matches the plain prompt's rows.
+
+    use std::sync::Arc;
+
+    use usenaut_core::config::Config;
+    use usenaut_core::download::CancelHandle;
+    use usenaut_core::get::{Authorisation, Deps, DownloadOverrides, Started, Usenaut};
+    use usenaut_core::prefs::VideoPrefs;
+    use usenaut_core::secrets::Secrets;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{
+        CLEAR, Farm, Llm, PASS, Seed, Setup, TestResult, UNCLEAR, USER, fixture_with, go,
+        printed_rows, run_setup,
+    };
+
+    #[test]
+    fn plain_beats_screen_and_the_numbered_prompt_downloads_row_2() -> TestResult {
+        // `go` sets `screen: true` for a run that passes `--plain`.
+        let o = go(
+            CLEAR,
+            Farm::Serves,
+            &["get", "dune part two", "--plain"],
+            "2\n",
+            true,
+        )?;
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(
+            o.out.contains("Pick 1-"),
+            "the numbered prompt ran: {}",
+            o.out
+        );
+        let rows = printed_rows(&o.out)?;
+        assert_eq!(rows.len(), 3, "{}", o.out);
+        let (_, _, name, size) = &rows[1];
+        let ext = &name[name.rfind('.').ok_or("no extension")?..];
+        let line = o.saved_line().ok_or("no saved line")?;
+        assert!(
+            line.contains(&format!("Dune Part Two (2024){ext} ({size} bytes)")),
+            "row 2 ({name}) should be fetched: {line}"
+        );
+        Ok(())
+    }
+
+    /// A single-movie session on the unscaled fixture, with `kebab_as` as the first row's group.
+    fn session(kebab_as: &str) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        session_with(kebab_as, None)
+    }
+
+    /// As [`session`], with an LLM that answers the ranking question with `advice`.
+    fn session_with(
+        kebab_as: &str,
+        advice: Option<serde_json::Value>,
+    ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let (page, _) = fixture_with(&server.uri(), 1, Some(kebab_as))?;
+        rt.block_on(
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+                .mount(&server),
+        );
+        // The LLM is asked only when no row wins clearly.
+        let with_llm = advice.is_some();
+        let margin = if with_llm { UNCLEAR } else { CLEAR };
+        if let Some(advice) = advice {
+            rt.block_on(
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(move |r: &wiremock::Request| {
+                        let sent: serde_json::Value =
+                            serde_json::from_slice(&r.body).unwrap_or_default();
+                        if sent["response_format"]["json_schema"]["name"].as_str() == Some("advice")
+                        {
+                            ResponseTemplate::new(200).set_body_json(
+                                serde_json::json!({"choices": [{"finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": advice.to_string()}}]}),
+                            )
+                        } else {
+                            ResponseTemplate::new(500)
+                        }
+                    })
+                    .mount(&server),
+            );
+        }
+        let cfg = tempfile::tempdir()?;
+        let dir = cfg.path().join("usenaut");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
+                server.uri(),
+                cfg.path().display()
+            ),
+        )?;
+        let env = |k: &str| match k {
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let config = Config::load(&dir)?;
+        let llm: Option<Arc<dyn usenaut_core::llm::LlmClient>> = if with_llm {
+            Some(Arc::new(usenaut_core::llm::OpenAiCompatible::new(
+                &config.llm,
+            )?))
+        } else {
+            None
+        };
+        let secrets = Secrets::load(&dir, &env)?;
+        let deps = Deps::production(
+            &config,
+            &secrets.easynews,
+            None,
+            std::path::PathBuf::new(),
+            DownloadOverrides {
+                bytes_per_sec: None,
+                cancel: CancelHandle::new(),
+            },
+            llm,
+        )?;
+        let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
+        let started =
+            rt.block_on(app.start_get("dune part two", Authorisation::Asked, Arc::new(|_| {})))?;
+        let Started::Single(session) = started else {
+            return Err("expected a single session".into());
+        };
+        Ok(*session)
+    }
+
+    #[test]
+    fn at_a_terminal_pick_skips_the_screen_and_downloads_that_row_in_process() -> TestResult {
+        // `go` sets `screen: true` for a run that passes `--pick`, as for `--plain`.
+        let o = go(
+            CLEAR,
+            Farm::Serves,
+            &["get", "dune part two", "--pick", "2"],
+            "",
+            true,
+        )?;
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(!o.err.contains("cannot use the terminal"), "{}", o.err);
+        let rows = printed_rows(&o.out)?;
+        assert_eq!(rows.len(), 3, "{}", o.out);
+        let (_, _, name, size) = &rows[1];
+        let ext = &name[name.rfind('.').ok_or("no extension")?..];
+        let line = o.saved_line().ok_or("no saved line")?;
+        assert!(
+            line.contains(&format!("Dune Part Two (2024){ext} ({size} bytes)")),
+            "row 2 ({name}) should be fetched: {line}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_names_and_banners_reach_the_model_as_question_marks() -> TestResult {
+        // U+202E (a bidi override) and ESC in the name; JSON escapes keep the fixture valid.
+        let mut session = session("-Ke\\u202ebab\\u001bX")?;
+        session.banners.push("ban\u{202e}ner".to_owned());
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let names: Vec<&str> = model.rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.contains("Ke?bab?X")),
+            "name cells: {names:?}"
+        );
+        for r in &model.rows {
+            assert!(!r.name.contains(['\u{202e}', '\u{1b}']), "{}", r.name);
+            assert!(!r.group.contains(['\u{202e}', '\u{1b}']), "{}", r.group);
+        }
+        assert!(
+            model.banners.iter().any(|b| b == "ban?ner"),
+            "{:?}",
+            model.banners
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_carries_the_breakdown_for_the_explained_row_only_the_steps_and_the_status()
+    -> TestResult {
+        let mut session = session("-Kebab")?;
+        session.explanation = Some(vec![
+            "  = 51 total\u{1b}[2J".to_owned(),
+            "nearest dropped:".to_owned(),
+        ]);
+        let plain = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        assert!(plain.rows.iter().all(|r| r.breakdown.is_empty()));
+        assert_eq!(plain.status, None);
+        let model = usenaut_cli::cmd::get::shortlist_model(
+            &session,
+            Some(1),
+            Some("no more candidates".to_owned()),
+        );
+        assert_eq!(
+            model.rows[1].breakdown,
+            ["  = 51 total?[2J", "nearest dropped:"]
+        );
+        assert!(model.rows[0].breakdown.is_empty() && model.rows[2].breakdown.is_empty());
+        assert_eq!(model.status.as_deref(), Some("no more candidates"));
+        assert_eq!(model.steps.len(), session.steps().len());
+        assert!(!model.steps.is_empty(), "the ladder ran");
+        let bar = session.bar_report().bar;
+        for (line, step) in model.steps.iter().zip(session.steps()) {
+            assert_eq!(*line, step.line(bar));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_carries_each_rows_reason_and_flag_as_the_session_has_them() -> TestResult {
+        let advice = serde_json::json!({"picks": [
+            {"id": "c2", "reason": "B reason\u{202e}", "suspicious": "fake: DV-only\u{1b}[2J"},
+            {"id": "c1", "reason": "A reason", "suspicious": null},
+            {"id": "c3", "reason": "C reason", "suspicious": null}
+        ]});
+        let session = session_with("-Kebab", Some(advice))?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        let printable = |s: &str| s.replace(['\u{202e}', '\u{1b}'], "?");
+        assert!(
+            (0..3).any(|i| session.suspicious(i).is_some()),
+            "the fixture flags a row"
+        );
+        for (i, row) in model.rows.iter().enumerate() {
+            assert_eq!(row.reason, session.reason(i).map(printable), "reason {i}");
+            assert_eq!(
+                row.suspicious,
+                session.suspicious(i).map(printable),
+                "flag {i}"
+            );
+        }
+        assert_eq!(
+            model.rows.iter().filter(|r| r.reason.is_some()).count(),
+            3,
+            "{model:?}"
+        );
+        assert_eq!(
+            model.rows.iter().filter(|r| r.suspicious.is_some()).count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_model_cell_appears_in_order_in_the_plain_line_of_the_same_row() -> TestResult {
+        // Unscaled, so every size is a real number of GiB, not `0.0`.
+        let plain = run_setup(
+            &Setup {
+                extra: CLEAR,
+                farm: Farm::Serves,
+                home: Some("/nonexistent-home"),
+                base_host: "127.0.0.1",
+                output_is_tty: false,
+                seed: Seed::None,
+                llm: Llm::Off,
+                tmdb: false,
+                kebab_as: Some("-Kebab"),
+                prefs: None,
+            },
+            &["get", "dune part two"],
+            "s\n",
+            true,
+        )?;
+        let plain_rows: Vec<&str> = plain.out.lines().filter(|l| l.contains(" GiB")).collect();
+        assert_eq!(plain_rows.len(), 3, "{}", plain.out);
+
+        let session = session("-Kebab")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None);
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.preselected, session.preselected);
+        for (i, (row, line)) in model.rows.iter().zip(&plain_rows).enumerate() {
+            assert_eq!(row.number, i + 1);
+            let mut from = 0;
+            for cell in [
+                row.name.as_str(),
+                row.resolution.as_str(),
+                row.codec.as_str(),
+                row.source.as_str(),
+                row.group.as_str(),
+                row.size.as_str(),
+            ] {
+                let at = line[from..]
+                    .find(cell)
+                    .ok_or_else(|| format!("row {}: {cell:?} not in order in {line:?}", i + 1))?;
+                from += at + cell.len();
+            }
+            assert!(
+                line.trim_end().ends_with(&format!("[{}]", row.grade)),
+                "grade {:?} in {line:?}",
+                row.grade
+            );
+            assert!(line.contains(&row.score.to_string()));
+        }
+        assert!(model.report.iter().any(|l| l.contains("meets your")));
+        Ok(())
+    }
+}
+
+mod season_view {
+    //! The season screen's model matches the plans the core made.
+
+    use std::sync::Arc;
+
+    use usenaut_cli::tui::season::SeasonModel;
+    use usenaut_core::config::Config;
+    use usenaut_core::download::CancelHandle;
+    use usenaut_core::get::{Authorisation, Deps, DownloadOverrides, Started, Usenaut};
+    use usenaut_core::prefs::VideoPrefs;
+    use usenaut_core::secrets::Secrets;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::{PASS, TestResult, USER};
+
+    fn docs(file: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/specs")
+            .join(file)
+    }
+
+    fn tvmaze_file(name: String) -> ResponseTemplate {
+        match std::fs::read(docs(&format!("get/fixtures/tvmaze/{name}"))) {
+            Ok(bytes) => ResponseTemplate::new(200).set_body_raw(bytes, "application/json"),
+            Err(_) => ResponseTemplate::new(404),
+        }
+    }
+
+    /// A season session for `babylon 5 s05` against the recorded fixtures, no LLM.
+    fn season() -> Result<usenaut_core::get::SeasonSession, Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let server = rt.block_on(MockServer::start());
+        let uri = server.uri();
+        let page =
+            std::fs::read_to_string(docs("easynews-api/fixtures/season-babylon5-s05-p1.json"))?;
+        let mut page: serde_json::Value = serde_json::from_str(&page)?;
+        page["downURL"] = format!("{uri}/dl").into();
+        let page = page.to_string();
+        let empty = std::fs::read_to_string(docs("easynews-api/fixtures/search-empty.json"))?;
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/2.0/search/solr-search/advanced"))
+                .respond_with(move |r: &Request| {
+                    let query = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "gps")
+                        .map(|(_, v)| v.trim().to_lowercase())
+                        .unwrap_or_default();
+                    let first = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "pno")
+                        .is_none_or(|(_, p)| p == "1");
+                    let body = if query == "babylon 5 s05" && first {
+                        page.clone()
+                    } else {
+                        empty.clone()
+                    };
+                    ResponseTemplate::new(200).set_body_raw(body, "text/html")
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/search/shows"))
+                .respond_with(|r: &Request| {
+                    let q = r
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.trim().to_lowercase().replace(' ', "-"))
+                        .unwrap_or_default();
+                    tvmaze_file(format!("search-{q}.json"))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/shows/\d+/episodes$"))
+                .respond_with(|r: &Request| {
+                    let id = r.url.path().split('/').nth(2).unwrap_or("");
+                    tvmaze_file(format!("show-{id}-episodes.json"))
+                })
+                .mount(&server)
+                .await;
+        });
+        let cfg = tempfile::tempdir()?;
+        let dir = cfg.path().join("usenaut");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n\
+                 [downloads]\ntv = \"{0}/tv\"\nmovies = \"{0}/m\"\n",
+                cfg.path().display()
+            ),
+        )?;
+        let env = |k: &str| match k {
+            "USENAUT_EASYNEWS_USER" => Some(USER.to_owned()),
+            "USENAUT_EASYNEWS_PASS" => Some(PASS.to_owned()),
+            _ => None,
+        };
+        let config = Config::load(&dir)?;
+        let secrets = Secrets::load(&dir, &env)?;
+        let deps = Deps::production(
+            &config,
+            &secrets.easynews,
+            None,
+            std::path::PathBuf::new(),
+            DownloadOverrides {
+                bytes_per_sec: None,
+                cancel: CancelHandle::new(),
+            },
+            None,
+        )?;
+        let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
+        let started =
+            rt.block_on(app.start_get("babylon 5 s05", Authorisation::Asked, Arc::new(|_| {})))?;
+        let Started::Season(season) = started else {
+            return Err("expected a season session".into());
+        };
+        Ok(*season)
+    }
+
+    #[test]
+    fn each_plan_view_summary_is_the_plans_summary_in_order() -> TestResult {
+        let season = season()?;
+        assert!(season.plans.len() >= 3, "{:?}", season.plans.len());
+        let model = SeasonModel::from_season(&season);
+        let want: Vec<&str> = season.plans.iter().map(|p| p.summary.as_str()).collect();
+        let got: Vec<&str> = model.plans.iter().map(|p| p.summary.as_str()).collect();
+        assert_eq!(got, want);
+        assert_eq!(got[0], "22/22 from mmi DVD h264");
+        let numbers: Vec<usize> = model.plans.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, (1..=want.len()).collect::<Vec<_>>());
+        // The first plan has all 22 episodes in order; the summaries carry no `[n ...]` notes.
+        let eps: Vec<u32> = model.plans[0].episodes.iter().map(|e| e.episode).collect();
+        assert_eq!(eps, (1..=22).collect::<Vec<_>>());
+        assert!(
+            model.plans[0]
+                .episodes
+                .iter()
+                .all(|e| e.from_primary && !e.name.is_empty())
+        );
+        assert!(model.plans.iter().all(|p| !p.summary.contains('[')));
+        assert!(
+            model.plans[1]
+                .episodes
+                .iter()
+                .filter(|e| !e.from_primary)
+                .count()
+                > 0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn already_have_episodes_are_flagged_and_one_with_no_planned_row_is_listed_in_order()
+    -> TestResult {
+        let mut season = season()?;
+        // History has E09, which the plan also supplies, and E05, which it does not.
+        season.plans[0].episodes.retain(|e| e.episode != 5);
+        season.plans[0].already_have = vec![5, 9];
+        let model = SeasonModel::from_season(&season);
+        let eps = &model.plans[0].episodes;
+        let numbers: Vec<u32> = eps.iter().map(|e| e.episode).collect();
+        assert_eq!(numbers, (1..=22).collect::<Vec<_>>());
+        let have: Vec<u32> = eps
+            .iter()
+            .filter(|e| e.already_have)
+            .map(|e| e.episode)
+            .collect();
+        assert_eq!(have, [5, 9]);
+        assert_eq!(eps[4].name, "");
+        assert!(eps[4].from_primary);
+        assert!(!eps[8].name.is_empty());
+        Ok(())
+    }
 }

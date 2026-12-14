@@ -61,6 +61,13 @@ pub struct ChoiceRecord {
     pub picked_by: PickedBy,
 }
 
+/// The user's answer to a suggestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Rejected,
+}
+
 /// One finished download.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DownloadRecord {
@@ -105,6 +112,23 @@ impl MediaKind {
         match self {
             MediaKind::Movie => "movie",
             MediaKind::Tv => "tv",
+        }
+    }
+}
+
+impl Verdict {
+    fn as_text(self) -> &'static str {
+        match self {
+            Verdict::Accepted => "accepted",
+            Verdict::Rejected => "rejected",
+        }
+    }
+
+    fn from_text(text: &str) -> Result<Verdict> {
+        match text {
+            "accepted" => Ok(Verdict::Accepted),
+            "rejected" => Ok(Verdict::Rejected),
+            other => Err(corrupt("verdict", other)),
         }
     }
 }
@@ -354,6 +378,40 @@ impl History {
         Ok(choices)
     }
 
+    /// Remember the answer to the suggestion `key`; a key answered again takes the new answer.
+    pub fn record_verdict(&self, key: &str, verdict: Verdict) -> Result<()> {
+        self.conn()?
+            .execute(
+                "INSERT OR REPLACE INTO suggestions (key, verdict, at) VALUES (?1, ?2, ?3)",
+                params![key, verdict.as_text(), now_utc()],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Every answered suggestion: key, verdict and the `YYYY-MM-DD HH:MM` it was answered.
+    pub fn verdicts(&self) -> Result<Vec<(String, Verdict, String)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT key, verdict, at FROM suggestions ORDER BY at, key")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(db_error)?;
+        let mut verdicts = Vec::new();
+        for row in rows {
+            let (key, verdict, at) = row.map_err(db_error)?;
+            verdicts.push((key, Verdict::from_text(&verdict)?, at));
+        }
+        Ok(verdicts)
+    }
+
     /// Why the file at exactly `path` is there, if Usenaut put it there.
     pub fn explain(&self, path: &Path) -> Result<Option<Explanation>> {
         let found = self
@@ -444,7 +502,38 @@ impl RawChoice {
 }
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// The parts of the schema file, split at its `-- @@ version N` lines, as `(N, sql)`. The
+/// numbers must run 1, 2, 3, ... and end at [`SCHEMA_VERSION`]: a marker that is not a number,
+/// is out of order, or is missing is an error, never SQL quietly left unrun.
+fn schema_parts(text: &str) -> Result<Vec<(i64, &str)>> {
+    let broken = |what: String| Error::History {
+        message: format!("history schema: {what}"),
+    };
+    let mut parts = Vec::new();
+    for part in text.split("-- @@ version ").skip(1) {
+        let (number, sql) = part.split_once('\n').unwrap_or((part, ""));
+        let n: i64 = number.trim().parse().map_err(|_| {
+            broken(format!(
+                "version marker {:?} is not a number",
+                number.trim()
+            ))
+        })?;
+        let expected = parts.len() as i64 + 1;
+        if n != expected {
+            return Err(broken(format!("version {n} where {expected} was expected")));
+        }
+        parts.push((n, sql));
+    }
+    if parts.len() as i64 != SCHEMA_VERSION {
+        return Err(broken(format!(
+            "{} parts for schema version {SCHEMA_VERSION}",
+            parts.len()
+        )));
+    }
+    Ok(parts)
+}
 
 /// Bring `conn` to [`SCHEMA_VERSION`]. A database already there is left alone; one from a
 /// newer Usenaut is refused rather than misread.
@@ -460,13 +549,19 @@ fn migrate(conn: &Connection) -> Result<()> {
             ),
         });
     }
-    if version < 1 {
-        // One transaction, so a failure part way leaves no half-made schema behind.
-        conn.execute_batch(&format!(
-            "BEGIN;\n{}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;",
-            include_str!("schema.sql")
-        ))
-        .map_err(db_error)?;
+    if version < SCHEMA_VERSION {
+        // The schema file holds one part per version, split at its `-- @@ version N` lines;
+        // run the parts this database lacks, in one transaction, so a failure part way leaves
+        // no half-made schema behind.
+        let mut script = String::from("BEGIN;\n");
+        for (number, sql) in schema_parts(include_str!("schema.sql"))? {
+            if number > version {
+                script.push_str(sql);
+                script.push('\n');
+            }
+        }
+        script.push_str(&format!("PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"));
+        conn.execute_batch(&script).map_err(db_error)?;
     }
     Ok(())
 }
@@ -530,10 +625,34 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("history.sqlite");
-        Connection::open(&path)?.execute_batch("PRAGMA user_version = 2")?;
+        Connection::open(&path)?.execute_batch("PRAGMA user_version = 3")?;
         let err = History::open(&path).err().ok_or("opened")?;
         assert!(err.to_string().contains("newer usenaut"), "{err}");
         Ok(())
+    }
+
+    #[test]
+    fn the_schema_file_holds_exactly_the_parts_one_to_the_current_version() -> Result<()> {
+        let numbers: Vec<i64> = schema_parts(include_str!("schema.sql"))?
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(numbers, (1..=SCHEMA_VERSION).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_number_or_out_of_sequence_is_an_error() {
+        assert!(schema_parts("-- @@ version one\nSELECT 1;").is_err());
+        // Skipping the bad marker would leave a right count: only the parse check fails this.
+        assert!(
+            schema_parts("-- @@ version 1\nA;\n-- @@ version one\nB;\n-- @@ version 2\nC;")
+                .is_err()
+        );
+        assert!(schema_parts("-- @@ version 1\nA;\n-- @@ version 3\nB;").is_err());
+        assert!(schema_parts("-- @@ version 2\nA;").is_err());
+        // One part where the current version needs two.
+        assert!(schema_parts("-- @@ version 1\nA;").is_err());
     }
 
     #[test]

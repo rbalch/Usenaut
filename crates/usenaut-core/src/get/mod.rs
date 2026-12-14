@@ -31,6 +31,7 @@ use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
 use crate::ladder::{self, Case, Climb, LLM_OFFLINE, Provenance, RowSource, Step, StepReport};
+use crate::learn;
 use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
 use crate::metadata::tmdb::{Tmdb, TmdbSetup};
 use crate::metadata::tvmaze::Tvmaze;
@@ -39,7 +40,7 @@ use crate::metadata::{
     normalise_title,
 };
 use crate::paths::expand_tilde;
-use crate::prefs::{Bar, VideoPrefs};
+use crate::prefs::{Bar, VideoPrefs, Weights};
 use crate::rank::{
     BarReport, Grade, Ranking, Scored, apply_advice, bar_report, effective_bar, grade, near_ties,
     rank_archive_rows,
@@ -331,6 +332,12 @@ impl Session {
         self.advice.as_ref()?.reason_for(rank)
     }
 
+    /// The LLM's reason for suspecting row `index` of the page on show, when it did.
+    pub fn suspicious(&self, index: usize) -> Option<&str> {
+        let rank = self.search.offset.checked_add(index)?;
+        self.advice.as_ref()?.suspicious_for(rank)
+    }
+
     /// Say once that the LLM failed, worded by that first failure, ahead of the other
     /// banners. `Disabled` is the user's choice and says nothing.
     fn note_llm_failure(&mut self, reason: RulesOnlyReason, ignored: Option<&str>) {
@@ -395,6 +402,7 @@ pub async fn advised(
     llm: Option<&dyn LlmClient>,
     ranking: Ranking,
     behaviour: &BehaviourConfig,
+    weights: &Weights,
 ) -> (Ranking, Option<Advice>) {
     let near = near_ties(
         &ranking,
@@ -405,7 +413,8 @@ pub async fn advised(
         return (ranking, None);
     }
     let advice = advise(llm, &near).await;
-    (apply_advice(ranking, &advice), Some(advice))
+    let (ranking, advice) = apply_advice(ranking, &advice, weights.suspicious);
+    (ranking, Some(advice))
 }
 
 impl Usenaut {
@@ -868,7 +877,7 @@ impl Usenaut {
         llm: Option<&dyn LlmClient>,
         ranking: Ranking,
     ) -> (Ranking, Option<Advice>) {
-        advised(llm, ranking, &self.config.behaviour).await
+        advised(llm, ranking, &self.config.behaviour, &self.prefs.weights).await
     }
 
     /// Re-rank the rows already found with `text`'s limits added, then re-advise.
@@ -901,7 +910,7 @@ impl Usenaut {
         if ranking.candidates.is_empty() {
             // A limit that leaves nothing is not applied: the list stays as it was.
             found.request.overrides = before;
-            session.note(format!("nothing matched \"{}\"; kept the list", text));
+            session.note(nothing_matched_note(text));
             return;
         }
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
@@ -1029,7 +1038,12 @@ impl Usenaut {
             picked_by: by,
         };
         let choice_id = match history.record_choice(&choice) {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                if choice.overrode {
+                    self.nudge(history);
+                }
+                Some(id)
+            }
             Err(e) => {
                 session.history_warning = Some(e.to_string());
                 None
@@ -1057,6 +1071,14 @@ impl Usenaut {
         };
         if let Err(e) = history.record_download(&download) {
             session.history_warning = Some(e.to_string());
+        }
+    }
+
+    /// After an override is recorded: one note when it completes a pattern the user has not
+    /// answered. Reading history can fail; that sends no note and never fails the get.
+    pub(crate) fn nudge(&self, history: &History) {
+        if let (Some(sink), Some(note)) = (&self.notes, learn::nudge(history, &self.prefs)) {
+            sink(note);
         }
     }
 
@@ -1225,4 +1247,9 @@ fn shown_row(scored: &Scored) -> ShownRow {
         name: scored.candidate.name().to_owned(),
         score: scored.score,
     }
+}
+
+/// The note a refine leaves when nothing matched `text` and the list was kept.
+pub fn nothing_matched_note(text: &str) -> String {
+    format!("nothing matched \"{text}\"; kept the list")
 }

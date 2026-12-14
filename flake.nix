@@ -90,6 +90,8 @@
             gh
             # Mutation testing (`make mutants`)
             cargo-mutants
+            # The Try it drives the full-screen UI headlessly (tryit/README.md)
+            tmux
             # Inspect the history database by hand (`sqlite3`)
             sqlite
           ];
