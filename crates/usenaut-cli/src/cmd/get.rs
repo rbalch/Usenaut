@@ -984,6 +984,8 @@ async fn choose_on_screen(
                 state.selected = row;
                 state.explaining = true;
                 state.scroll = 0;
+                state.dropped_open = false;
+                state.dropped_scroll = 0;
             }
             KeyOutcome::Act(Action::More) => {
                 let status = (!more(app, session).await?).then(|| NO_MORE.to_owned());
@@ -991,6 +993,8 @@ async fn choose_on_screen(
                 state.selected = state.selected.min(model.rows.len().saturating_sub(1));
                 state.explaining = false;
                 state.scroll = 0;
+                state.dropped_open = false;
+                state.dropped_scroll = 0;
             }
             KeyOutcome::Act(Action::Refine(text)) => {
                 // Nothing may write to stderr while the screen is up: the pane's status line is
@@ -1381,6 +1385,21 @@ fn found_by(session: &Session, index: usize) -> Option<String> {
     }
 }
 
+/// A candidate's name and extension as `candidate_row` prints them: a RAR set by its set name,
+/// with no extension.
+fn name_parts(c: &usenaut_core::rank::Candidate) -> (&str, &str) {
+    match &c.archive {
+        Some(set) => (set.name.as_str(), ""),
+        None => (c.row.name.as_str(), c.row.extension.as_str()),
+    }
+}
+
+/// The name a shortlist row and a dropped row show, through `printable`.
+fn display_name(c: &usenaut_core::rank::Candidate) -> String {
+    let (name, extension) = name_parts(c);
+    format!("{}{}", printable(name), printable(extension))
+}
+
 /// The shortlist as the full-screen view shows it: each cell is the token the plain row
 /// prints for the same field, through `printable`. `command` is what the user typed after
 /// `get`; the header shows it quoted, with no flags.
@@ -1399,17 +1418,12 @@ pub fn shortlist_model(
         .enumerate()
         .map(|(i, scored)| {
             let c = &scored.candidate;
-            // A RAR set shows its set name and no extension, as `candidate_row` prints it.
-            let (name, extension) = match &c.archive {
-                Some(set) => (set.name.as_str(), ""),
-                None => (c.row.name.as_str(), c.row.extension.as_str()),
-            };
-            let parsed = parse(name);
+            let parsed = parse(name_parts(c).0);
             let tag = |s: String| printable(&or_dash(s));
             crate::tui::RowView {
                 number: i + 1,
                 score: scored.score,
-                name: format!("{}{}", printable(name), printable(extension)),
+                name: display_name(c),
                 resolution: tag(c
                     .resolution
                     .or(parsed.resolution)
@@ -1476,6 +1490,20 @@ pub fn shortlist_model(
         met: report.met,
         of: report.of,
         good_4k: report.good_4k.len(),
+        dropped: session.dropped().len(),
+        dropped_reasons: session
+            .dropped_reasons()
+            .into_iter()
+            .map(|(reason, n)| (printable(&reason), n))
+            .collect(),
+        dropped_rows: session
+            .dropped()
+            .iter()
+            .map(|d| crate::tui::DroppedView {
+                name: display_name(&d.candidate),
+                reasons: d.reasons.iter().map(|r| printable(r)).collect(),
+            })
+            .collect(),
     }
 }
 

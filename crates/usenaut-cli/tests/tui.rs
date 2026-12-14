@@ -8,11 +8,12 @@ use usenaut_cli::tui::dialog::{Answer, answer_for, on_confirm_key, render_confir
 use usenaut_cli::tui::input::{InputOutcome, LineInput, on_input_key};
 use usenaut_cli::tui::shortlist::{KeyOutcome, ViewState, on_key, render, start};
 use usenaut_cli::tui::theme;
-use usenaut_cli::tui::{PartView, RowView, ShortlistModel};
+use usenaut_cli::tui::{DroppedView, PartView, RowView, ShortlistModel};
 use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
-const HELP: &str = "↑↓ move · enter get it · w why · m more · / refine · t steps · q quit";
+const HELP: &str =
+    "↑↓ move · enter get it · w why · d dropped · m more · / refine · t steps · q quit";
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn part(component: &str, points: i32, detail: &str) -> PartView {
@@ -123,6 +124,9 @@ fn model(preselected: Option<usize>) -> ShortlistModel {
         met: 2,
         of: 3,
         good_4k: 1,
+        dropped: 0,
+        dropped_reasons: Vec::new(),
+        dropped_rows: Vec::new(),
     }
 }
 
@@ -488,8 +492,10 @@ fn a_long_breakdown_scrolls_with_pgdn_and_pgup() {
         panic!("PgUp must give a view");
     };
     assert_eq!(back.scroll, 21, "the first PgUp moves the pane: {back:?}");
-    assert!(text_of(&m, &far).contains("line number 39"));
-    assert!(!text_of(&m, &back).contains("line number 39"));
+    // The DROPPED panel takes 6 lines of the right column: draw tall enough for a 14-line pane.
+    let tall = |state: &ViewState| lines(&draw_sized(&m, state, 140, 26)).join("\n");
+    assert!(tall(&far).contains("line number 39"));
+    assert!(!tall(&back).contains("line number 39"));
     let KeyOutcome::View(up) = on_key(&m, &down, key(KeyCode::PageUp)) else {
         panic!("PgUp must give a view");
     };
@@ -1083,7 +1089,7 @@ mod look {
     fn the_header_stats_are_right_aligned_and_good_4k_only_shows_when_there_is_some() {
         let t = screen();
         let head = row_text(&t, 0).concat();
-        let stats = "3 ranked  bar 1080p  2/3  good 4K 1";
+        let stats = "3 ranked  0 dropped  bar 1080p  2/3  good 4K 1";
         assert!(head.contains(stats), "{head}");
         assert!(head.trim_end().ends_with("good 4K 1"), "{head}");
         let at = end_of(&t, 0, "3 ranked").map(|e| e - 8);
@@ -1398,7 +1404,8 @@ mod look {
         let m = model(Some(0));
         let t = draw_sized(&m, &start(&m), 100, H);
         let tops: Vec<u16> = (0..H).filter(|&y| cell(&t, 0, y).symbol() == "╭").collect();
-        assert_eq!(tops.len(), 2, "{tops:?}");
+        // The list, WHY and the DROPPED panel under it.
+        assert_eq!(tops.len(), 3, "{tops:?}");
         assert_eq!(tops[0], 1);
         assert!(tops[1] > tops[0] + 8, "{tops:?}");
         for &y in &tops {
@@ -1445,25 +1452,27 @@ mod look {
         let m = model(Some(0));
         let state = start(&m);
         let pane = usenaut_cli::tui::shortlist::pane_height;
-        // Wide: 38 rows less the header, one banner and the key bar leave 35; the borders take 2.
-        assert_eq!(pane(&m, &state, 140, 38), 33);
+        // The rows of `│` under a panel's top border at column `x`: its inner height.
+        let inner = |t: &Terminal<TestBackend>, x: u16, top: u16| {
+            (top + 1..38)
+                .take_while(|&y| cell(t, x, y).symbol() == "│")
+                .count()
+        };
+        // Wide: 38 rows less the header, one banner and the key bar leave 35; the DROPPED panel
+        // takes 6 and the borders 2.
+        assert_eq!(pane(&m, &state, 140, 38), 27);
         let t = draw_sized(&m, &state, 140, 38);
-        let right = usize::from(list_right(&t));
-        let drawn = (2..38)
-            .filter(|&y| row_text(&t, y)[right + 1] == "│")
-            .count();
-        assert_eq!(drawn, 33);
-        // Narrow: the list takes half the 35, the rest is WHY with its two border lines.
-        assert_eq!(pane(&m, &state, 100, 38), 16);
+        let right = row_text(&t, 1).iter().rposition(|c| c == "╭").unwrap_or(0);
+        assert_eq!(inner(&t, right as u16, 1), 27);
+        // Narrow: the list takes half the 35, the rest is WHY and the DROPPED panel's 6 lines.
+        assert_eq!(pane(&m, &state, 100, 38), 10);
         let t = draw_sized(&m, &state, 100, 38);
         let top = (2..38)
             .find(|&y| cell(&t, 0, y).symbol() == "╭")
             .unwrap_or(0);
-        let drawn = (top + 1..38)
-            .filter(|&y| cell(&t, 0, y).symbol() == "│")
-            .count();
-        assert_eq!(drawn, 16);
-        // The list keeps at least 8 of the 11 body rows, leaving WHY 3 with its borders.
+        assert_eq!(inner(&t, 0, top), 10);
+        // The list keeps at least 8 of the 11 body rows, leaving WHY 3 with its borders, and
+        // the panel is left out.
         assert_eq!(pane(&m, &state, 100, 14), 1);
     }
 
@@ -1788,5 +1797,525 @@ mod look {
         assert_eq!(name_at(c10 + 1, 10), score_end(c10), "name under the score");
         assert_eq!(res_at(c9 + 2), res_at(c10 + 2), "line 3");
         assert_eq!(cell(&t, 1, c10 + 1).symbol(), "▌");
+    }
+}
+
+// ---- TL-02: the dropped panel and the dropped list ----
+
+mod dropped_screen {
+    use super::*;
+
+    const W: u16 = 140;
+    const H: u16 = 38;
+    const REASONS: [(&str, usize); 5] = [
+        ("title mismatch", 21),
+        ("sample", 13),
+        ("too large", 7),
+        ("virus", 2),
+        ("extras", 1),
+    ];
+
+    fn dropped_row(name: &str, reasons: &[&str]) -> DroppedView {
+        DroppedView {
+            name: name.to_owned(),
+            reasons: reasons.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    /// The Dune model with 44 dropped rows counted as `REASONS` and `rows` of them listed.
+    fn with_dropped(rows: usize) -> ShortlistModel {
+        let mut m = model(Some(0));
+        m.dropped = 44;
+        m.dropped_reasons = REASONS.iter().map(|(r, n)| ((*r).to_owned(), *n)).collect();
+        m.dropped_rows = (0..rows)
+            .map(|i| dropped_row(&format!("dropped-row-{i:02}.mkv"), &["sample", "too large"]))
+            .collect();
+        m
+    }
+
+    fn open(m: &ShortlistModel) -> ViewState {
+        ViewState {
+            dropped_open: true,
+            ..start(m)
+        }
+    }
+
+    fn cell(t: &Terminal<TestBackend>, x: u16, y: u16) -> &ratatui::buffer::Cell {
+        &t.backend().buffer()[(x, y)]
+    }
+
+    fn row_text(t: &Terminal<TestBackend>, y: u16) -> Vec<String> {
+        (0..t.backend().buffer().area.width)
+            .map(|x| cell(t, x, y).symbol().to_owned())
+            .collect()
+    }
+
+    fn screen(t: &Terminal<TestBackend>) -> String {
+        (0..t.backend().buffer().area.height)
+            .map(|y| row_text(t, y).concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The row of the DROPPED panel's top border, when one is drawn.
+    fn panel_top(t: &Terminal<TestBackend>) -> Option<u16> {
+        (1..t.backend().buffer().area.height).find(|&y| {
+            let text = row_text(t, y).concat();
+            text.contains("DROPPED") && !text.contains("DROPPED ROWS")
+        })
+    }
+
+    /// The DROPPED panel's columns: the x of its `╭` and `╮`.
+    fn panel_span(t: &Terminal<TestBackend>, top: u16) -> (usize, usize) {
+        let row = row_text(t, top);
+        let left = row.iter().rposition(|c| c == "╭").unwrap_or(0);
+        let right = row.iter().rposition(|c| c == "╮").unwrap_or(0);
+        (left, right)
+    }
+
+    /// The panel's line starting with `reason`, as its `y`.
+    fn reason_line(t: &Terminal<TestBackend>, top: u16, reason: &str) -> Option<u16> {
+        let (left, _) = panel_span(t, top);
+        (top + 1..top + 5).find(|&y| {
+            row_text(t, y)[left + 1..]
+                .concat()
+                .starts_with(&format!("{reason:<15}"))
+        })
+    }
+
+    fn bar_cells(t: &Terminal<TestBackend>, y: u16) -> Vec<u16> {
+        (0..t.backend().buffer().area.width)
+            .filter(|&x| cell(t, x, y).symbol() == "▆")
+            .collect()
+    }
+
+    #[test]
+    fn the_panel_is_titled_with_the_count_and_sits_at_the_bottom_of_the_right_column() {
+        let m = with_dropped(0);
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        let title = row_text(&t, top).concat();
+        assert!(title.contains("44 DROPPED · top reasons"), "{title}");
+        // 6 lines high: the bottom border is the row before the banners and the key bar's.
+        let (left, _) = panel_span(&t, top);
+        assert_eq!(
+            cell(&t, left as u16, top + 5).symbol(),
+            "╰",
+            "{}",
+            screen(&t)
+        );
+        // The banner and the key bar follow it.
+        assert_eq!(top + 7, H - 1);
+        assert!(left > 80, "right of the list: {left}");
+    }
+
+    #[test]
+    fn it_lists_the_four_most_common_reasons_and_not_the_fifth() {
+        let m = with_dropped(0);
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        for reason in ["title mismatch", "sample", "too large", "virus"] {
+            assert!(
+                reason_line(&t, top, reason).is_some(),
+                "{reason}: {}",
+                screen(&t)
+            );
+        }
+        assert!(!screen(&t).contains("extras"), "{}", screen(&t));
+    }
+
+    #[test]
+    fn a_reason_wider_than_15_is_cut_with_an_ellipsis() {
+        let mut m = with_dropped(0);
+        m.dropped_reasons = vec![("no English audio".to_owned(), 1)];
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        let all = (top + 1..top + 5)
+            .map(|y| row_text(&t, y).concat())
+            .collect::<String>();
+        assert!(all.contains("no English aud…"), "{all}");
+        assert!(!all.contains("no English audio"), "{all}");
+    }
+
+    #[test]
+    fn the_bars_are_red_scaled_to_the_panel_and_the_count_is_dim() {
+        let m = with_dropped(0);
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        let (left, right) = panel_span(&t, top);
+        // The inner width less 22 is the longest bar.
+        let longest = right - left - 1 - 22;
+        for (reason, n) in &REASONS[..4] {
+            let y = reason_line(&t, top, reason).unwrap_or(0);
+            let bar = bar_cells(&t, y);
+            let want = (longest * n / 21).max(1);
+            assert_eq!(bar.len(), want, "{reason}");
+            assert!(bar.iter().all(|&x| cell(&t, x, y).fg == Color::Red));
+            // The count follows the bar, a space between, dim.
+            let after = bar.last().map_or(0, |&x| x + 1);
+            let count = format!(" {n}");
+            let text: String = (after..after + count.len() as u16)
+                .map(|x| cell(&t, x, y).symbol().to_owned())
+                .collect();
+            assert_eq!(text, count, "{reason}");
+            assert_eq!(cell(&t, after + 1, y).fg, Color::DarkGray, "{reason}");
+        }
+        let longest_bar = bar_cells(&t, reason_line(&t, top, "title mismatch").unwrap_or(0));
+        assert_eq!(longest_bar.len(), longest);
+    }
+
+    #[test]
+    fn the_header_counts_the_dropped_rows_in_red_even_when_there_are_none() {
+        let m = with_dropped(0);
+        let t = draw_sized(&m, &start(&m), W, H);
+        let head = row_text(&t, 0).concat();
+        assert!(head.contains("3 ranked  44 dropped  bar 1080p"), "{head}");
+        let x = head
+            .find("44 dropped")
+            .map_or(0, |b| head[..b].chars().count());
+        assert_eq!(cell(&t, x as u16, 0).fg, Color::Red);
+        assert_eq!(cell(&t, x as u16 + 3, 0).fg, Color::DarkGray);
+        let zero = model(Some(0));
+        let t = draw_sized(&zero, &start(&zero), W, H);
+        assert!(row_text(&t, 0).concat().contains("0 dropped"));
+    }
+
+    #[test]
+    fn with_nothing_dropped_the_panel_says_so_dim_and_the_title_is_plain() {
+        let m = model(Some(0));
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        assert_ne!(top, 0, "{}", screen(&t));
+        let title = row_text(&t, top).concat();
+        assert!(
+            title.contains(" DROPPED ") && !title.contains("top reasons"),
+            "{title}"
+        );
+        let (left, _) = panel_span(&t, top);
+        let line = row_text(&t, top + 1);
+        let at = line
+            .concat()
+            .find("nothing dropped")
+            .map_or(0, |b| line.concat()[..b].chars().count());
+        assert!(at > left);
+        assert_eq!(cell(&t, at as u16, top + 1).fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn d_with_nothing_dropped_is_ignored() {
+        // A regression pin: it passes before the feature, since `d` is no key yet.
+        let m = model(Some(0));
+        assert_eq!(
+            on_key(&m, &start(&m), key(KeyCode::Char('d'))),
+            KeyOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn the_key_bar_says_d_dropped_after_w_why() {
+        let m = with_dropped(0);
+        let t = draw_sized(&m, &start(&m), W, H);
+        let last = row_text(&t, H - 1).concat();
+        assert!(last.contains("w why · d dropped · m more"), "{last}");
+    }
+
+    #[test]
+    fn d_opens_the_list_in_why_s_place_with_each_name_and_its_reasons() {
+        let m = with_dropped(3);
+        let KeyOutcome::View(v) = on_key(&m, &start(&m), key(KeyCode::Char('d'))) else {
+            panic!("d must give a view");
+        };
+        assert!(v.dropped_open);
+        let t = draw_sized(&m, &v, W, H);
+        let all = screen(&t);
+        assert!(all.contains("DROPPED ROWS"), "{all}");
+        assert!(
+            all.lines()
+                .any(|l| l.contains("dropped-row-00.mkv [sample, too large]")),
+            "{all}"
+        );
+        assert!(!all.contains("WHY #1"), "the list takes WHY's place: {all}");
+        // The DROPPED panel stays drawn under it.
+        assert!(panel_top(&t).is_some(), "{all}");
+        let line = all
+            .lines()
+            .find(|l| l.contains("[sample, too large]"))
+            .unwrap_or("");
+        let y = all.lines().position(|l| l == line).unwrap_or(0) as u16;
+        let x = row_text(&t, y)
+            .concat()
+            .chars()
+            .take_while(|_| true)
+            .collect::<Vec<_>>();
+        let bracket = x.iter().position(|c| *c == '[').unwrap_or(0) as u16;
+        assert_eq!(cell(&t, bracket, y).fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn d_again_and_esc_close_the_list_and_esc_does_not_skip() {
+        let m = with_dropped(3);
+        for k in [KeyCode::Char('d'), KeyCode::Esc] {
+            let KeyOutcome::View(v) = on_key(&m, &open(&m), key(k)) else {
+                panic!("{k:?} with the list open must give a view");
+            };
+            assert!(!v.dropped_open, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_list_then_the_steps_panel_then_the_explanation() {
+        let m = with_dropped(3);
+        let all = ViewState {
+            dropped_open: true,
+            steps_open: true,
+            explaining: true,
+            ..start(&m)
+        };
+        let KeyOutcome::View(a) = on_key(&m, &all, key(KeyCode::Esc)) else {
+            panic!("Esc must give a view");
+        };
+        assert!(!a.dropped_open && a.steps_open && a.explaining, "{a:?}");
+        let KeyOutcome::View(b) = on_key(&m, &a, key(KeyCode::Esc)) else {
+            panic!("Esc must give a view");
+        };
+        assert!(!b.steps_open && b.explaining, "{b:?}");
+        let KeyOutcome::View(c) = on_key(&m, &b, key(KeyCode::Esc)) else {
+            panic!("Esc must give a view");
+        };
+        assert!(!c.explaining);
+        assert_eq!(
+            on_key(&m, &c, key(KeyCode::Esc)),
+            KeyOutcome::Act(Action::Skip)
+        );
+    }
+
+    #[test]
+    fn d_while_explaining_closes_the_explanation_and_opens_the_list() {
+        let m = with_dropped(3);
+        let state = ViewState {
+            explaining: true,
+            scroll: 4,
+            ..start(&m)
+        };
+        let KeyOutcome::View(v) = on_key(&m, &state, key(KeyCode::Char('d'))) else {
+            panic!("d must give a view");
+        };
+        assert!(v.dropped_open);
+        assert!(!v.explaining);
+        assert_eq!(v.scroll, 0);
+    }
+
+    #[test]
+    fn pgdn_and_pgup_scroll_the_list_to_its_own_limit_and_reopening_resets_it() {
+        let m = with_dropped(30);
+        // 140×21: the list's drawn height is 10.
+        let pane = usenaut_cli::tui::shortlist::pane_height(&m, &open(&m), W, 21);
+        assert_eq!(pane, 10);
+        let mut state = ViewState { pane, ..open(&m) };
+        for _ in 0..8 {
+            let KeyOutcome::View(next) = on_key(&m, &state, key(KeyCode::PageDown)) else {
+                panic!("PgDn must give a view");
+            };
+            state = next;
+        }
+        assert_eq!(state.dropped_scroll, 20);
+        assert_eq!(state.scroll, 0, "the explanation's scroll is its own");
+        let shown = screen(&draw_sized(&m, &state, W, 21));
+        assert!(shown.contains("dropped-row-29.mkv"), "{shown}");
+        assert!(!shown.contains("dropped-row-00.mkv"), "{shown}");
+        let KeyOutcome::View(up) = on_key(&m, &state, key(KeyCode::PageUp)) else {
+            panic!("PgUp must give a view");
+        };
+        assert_eq!(up.dropped_scroll, 15);
+        // Close and reopen: back to the top.
+        let KeyOutcome::View(closed) = on_key(&m, &state, key(KeyCode::Char('d'))) else {
+            panic!("d must give a view");
+        };
+        let KeyOutcome::View(again) = on_key(&m, &closed, key(KeyCode::Char('d'))) else {
+            panic!("d must give a view");
+        };
+        assert!(again.dropped_open);
+        assert_eq!(again.dropped_scroll, 0);
+        // A stale scroll left on a closed view is cleared on opening, too.
+        let stale = ViewState {
+            dropped_scroll: 7,
+            ..start(&m)
+        };
+        let KeyOutcome::View(fresh) = on_key(&m, &stale, key(KeyCode::Char('d'))) else {
+            panic!("d must give a view");
+        };
+        assert_eq!(fresh.dropped_scroll, 0);
+    }
+
+    #[test]
+    fn a_list_shorter_than_its_pane_does_not_scroll() {
+        let m = with_dropped(4);
+        let state = ViewState {
+            pane: 10,
+            ..open(&m)
+        };
+        let KeyOutcome::View(next) = on_key(&m, &state, key(KeyCode::PageDown)) else {
+            panic!("PgDn must give a view");
+        };
+        assert_eq!(next.dropped_scroll, 0);
+    }
+
+    #[test]
+    fn x_asks_for_the_explanation_and_a_cursor_move_closes_the_list() {
+        let m = with_dropped(3);
+        assert_eq!(
+            on_key(&m, &open(&m), key(KeyCode::Char('x'))),
+            KeyOutcome::Act(Action::Explain(0))
+        );
+        assert_eq!(
+            on_key(&m, &open(&m), key(KeyCode::Char('w'))),
+            KeyOutcome::Act(Action::Explain(0))
+        );
+        let KeyOutcome::View(v) = on_key(&m, &open(&m), key(KeyCode::Char('j'))) else {
+            panic!("j with the list open must give a view");
+        };
+        assert!(!v.dropped_open);
+        assert_eq!(v.selected, 1);
+        let on_two = ViewState {
+            selected: 1,
+            ..open(&m)
+        };
+        let KeyOutcome::View(v) = on_key(&m, &on_two, key(KeyCode::Up)) else {
+            panic!("Up with the list open must give a view");
+        };
+        assert!(!v.dropped_open);
+        assert_eq!(v.selected, 0);
+        // More goes to the screen loop, which clears the list as it does the explanation.
+        assert_eq!(
+            on_key(&m, &open(&m), key(KeyCode::Char('m'))),
+            KeyOutcome::Act(Action::More)
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_the_reasons_always_show_whole() {
+        let mut m = with_dropped(1);
+        m.dropped_rows = vec![dropped_row(
+            &"N".repeat(90),
+            &["sample", "no English audio"],
+        )];
+        let t = draw_sized(&m, &open(&m), W, H);
+        let all = screen(&t);
+        assert!(all.contains("… [sample, no English audio]"), "{all}");
+        assert!(!all.contains(&"N".repeat(90)), "{all}");
+    }
+
+    #[test]
+    fn the_panel_is_left_out_of_a_short_stacked_right_column_and_why_keeps_its_height() {
+        let m = model(Some(0));
+        let pane = usenaut_cli::tui::shortlist::pane_height;
+        // Count the `│` rows under WHY's top border at column 0.
+        let why_inner = |t: &Terminal<TestBackend>, height: u16| {
+            let top = (2..height)
+                .find(|&y| cell(t, 0, y).symbol() == "╭")
+                .unwrap_or(0);
+            (top + 1..height)
+                .take_while(|&y| cell(t, 0, y).symbol() == "│")
+                .count()
+        };
+        // 100×20: the right column is 9 lines, under the 11 the panel needs.
+        let t = draw_sized(&m, &start(&m), 100, 20);
+        assert_eq!(panel_top(&t), None, "{}", screen(&t));
+        assert!(!screen(&t).contains("DROPPED"));
+        assert_eq!(
+            why_inner(&t, 20),
+            usize::from(pane(&m, &start(&m), 100, 20))
+        );
+        assert_eq!(pane(&m, &start(&m), 100, 20), 7);
+        // 100×30: it is drawn under WHY.
+        let t = draw_sized(&m, &start(&m), 100, 30);
+        let top = panel_top(&t).unwrap_or(0);
+        assert_ne!(top, 0, "{}", screen(&t));
+        let why = (2..30)
+            .find(|&y| cell(&t, 0, y).symbol() == "╭")
+            .unwrap_or(0);
+        assert!(top > why + 3, "{top} under WHY at {why}");
+        assert_eq!(
+            why_inner(&t, 30),
+            usize::from(pane(&m, &start(&m), 100, 30))
+        );
+        assert_eq!(pane(&m, &start(&m), 100, 30), 6);
+    }
+
+    #[test]
+    fn a_rare_reason_still_gets_a_one_cell_bar() {
+        let mut m = with_dropped(0);
+        m.dropped_reasons = vec![("common".to_owned(), 500), ("rare".to_owned(), 1)];
+        let t = draw_sized(&m, &start(&m), W, H);
+        let top = panel_top(&t).unwrap_or(0);
+        let y = reason_line(&t, top, "rare").unwrap_or(0);
+        assert_eq!(bar_cells(&t, y).len(), 1);
+    }
+
+    #[test]
+    fn the_panel_needs_exactly_the_room_for_its_6_lines_and_3_inner_lines_of_why() {
+        let m = model(Some(0));
+        let pane = usenaut_cli::tui::shortlist::pane_height;
+        // 140 wide: the header, one banner and the key bar leave `height - 3` for the column.
+        let t = draw_sized(&m, &start(&m), W, 14);
+        assert!(panel_top(&t).is_some(), "11 lines hold it: {}", screen(&t));
+        assert_eq!(pane(&m, &start(&m), W, 14), 3);
+        let t = draw_sized(&m, &start(&m), W, 13);
+        assert_eq!(panel_top(&t), None, "10 lines do not: {}", screen(&t));
+        assert_eq!(pane(&m, &start(&m), W, 13), 8);
+    }
+
+    #[test]
+    fn a_scroll_left_past_the_end_is_clamped_when_the_list_is_drawn() {
+        let m = with_dropped(30);
+        let state = ViewState {
+            dropped_scroll: 20,
+            ..open(&m)
+        };
+        let short = screen(&draw_sized(&m, &state, W, 21));
+        assert!(short.contains("dropped-row-29.mkv"), "{short}");
+        // Taller: 13 rows fit, so the list shows rows 17 to 29 and no blank line under them.
+        let t = draw_sized(&m, &state, W, 24);
+        let all = screen(&t);
+        let last = all
+            .lines()
+            .position(|l| l.contains("dropped-row-29.mkv"))
+            .unwrap_or(0) as u16;
+        let first = all
+            .lines()
+            .position(|l| l.contains("dropped-row-17.mkv"))
+            .unwrap_or(0);
+        assert!(first > 0, "{all}");
+        let right = row_text(&t, last)
+            .iter()
+            .rposition(|c| c == "│")
+            .unwrap_or(0);
+        assert_eq!(cell(&t, right as u16 - 1, last + 1).symbol(), "─", "{all}");
+        assert!(!all.contains("dropped-row-16.mkv"), "{all}");
+    }
+
+    /// A string with a bidi override, which ratatui keeps and a terminal would act on.
+    fn bidi(marker: &str) -> String {
+        format!("{}\u{202e}{}", &marker[..2], &marker[2..])
+    }
+
+    #[test]
+    fn a_bidi_override_in_a_reason_is_drawn_as_a_question_mark() {
+        let mut m = with_dropped(0);
+        m.dropped_reasons = vec![(bidi("rs1"), 2)];
+        let t = draw_sized(&m, &start(&m), W, H);
+        let all = screen(&t);
+        assert!(!all.contains('\u{202e}'), "{all}");
+        assert!(all.contains("rs?1"), "{all}");
+    }
+
+    #[test]
+    fn a_bidi_override_in_a_dropped_name_or_reason_is_drawn_as_a_question_mark() {
+        let mut m = with_dropped(0);
+        m.dropped_rows = vec![dropped_row(&bidi("nm1"), &[&bidi("rs2")])];
+        let t = draw_sized(&m, &open(&m), W, H);
+        let all = screen(&t);
+        assert!(!all.contains('\u{202e}'), "{all}");
+        assert!(all.contains("nm?1 [rs?2]"), "{all}");
     }
 }
