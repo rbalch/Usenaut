@@ -124,14 +124,15 @@ reporting, and its result never reaches the orchestrator. A server a Try it need
 stopped inside one command (`<server command> & pid=$!; trap 'kill $pid; wait $pid' EXIT; curl --retry 5 ...`), under
 `timeout -k 10 <seconds>` so cleanup stays bounded.
 
-Before returning, run `make mutants BASE=<the base your brief gave you>`, unless your brief says
-the human has held it: then run none, plant defects by hand in what you changed instead, and
-report `make mutants: held by the human`. It mutates only the
-Rust your branch changed. Add tests that kill each missed mutant, or list the survivors you
-judge equivalent (a mutant that cannot change behaviour), one line of why each. It is not part
-of the gate. Run the full set once per build; in a fix round, re-run only the functions the
-fix changed, `make mutants BASE=<base> MUTANTS_ARGS='-F <fn> -F <fn>'` (bare names, methods too; an unanchored regex over
-the mutant name and path). If the fix round edits or deletes tests, run the full set again.
+Run no `make mutants` on a task: mutation testing runs once per epic, before it lands
+(P-1214-mutation-testing-runs-once-per-epic-before-it-lands). Prove your tests bite by planting
+defects by hand in what you changed, reverting each, and report `make mutants: runs at landing`.
+When a brief is a fix for mutants that survived the landing run, it names them: add a test that
+kills each, or say why it is equivalent (a mutant that cannot change behaviour), and re-run only
+those functions, `make mutants BASE=origin/develop MUTANTS_ARGS='-F <fn> -F <fn>'` (bare names, methods too; an
+unanchored regex over the mutant name and path). Such a task's red is each named mutant missed
+before your tests and caught after (that targeted run, before and after), not a failing commit:
+report every new test as a guard in `make red-proof`.
 
 `make check` must exit 0. That is the gate — it runs the controls, proves the generated
 view is current, runs the integrity checks, and runs the tests. Do not report a work
@@ -167,8 +168,10 @@ Structured, and evidence rather than claims:
 - Subsequent commit SHAs and messages.
 - Per-item verification: the exact command run and its actual output.
 - `make red-proof` output for the acceptance-test commit, and each listed test's fix or guard line.
-- `make mutants` summary line, and each survivor you judged equivalent with one line of why
-  (or `held by the human`, with the hand plants you ran instead).
+- the hand plants you made and which test caught each (`make mutants: runs at landing`); on a
+  landing-survivor fix, the `make mutants` summary line, and each survivor judged equivalent with one line of why
+  (or, when your brief says the human holds mutation runs, `make mutants: held by the human` in
+  place of the summary line).
 - `make check` exit code, stated explicitly, and every cargo `test result:` line from that run (an exit
   code alone does not prove tests ran).
 - **Try it transcript**: each command as run and its real output, verbatim — both the
