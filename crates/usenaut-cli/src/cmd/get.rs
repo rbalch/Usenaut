@@ -412,8 +412,17 @@ async fn drive(
             REFUSAL
         }));
     }
-    if asks_again && !confirmed_again(app, &mut session, input, out).await? {
-        return finish(&session, out);
+    if asks_again {
+        let again = if on_screen && let Some(line) = &earlier {
+            let yes = confirm_on_screen(line)?;
+            settle_again(app, &mut session, yes).await?;
+            yes
+        } else {
+            confirmed_again(app, &mut session, input, out).await?
+        };
+        if !again {
+            return finish(&session, out);
+        }
     }
     if on_screen {
         screen_loop(app, &mut session, ctx, out, err).await?;
@@ -590,13 +599,63 @@ async fn confirmed_again(
     input
         .read_line(&mut line)
         .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
-    if line.trim().eq_ignore_ascii_case("y") {
-        act(app, session, Action::ConfirmRedownload).await?;
-        Ok(true)
+    let yes = line.trim().eq_ignore_ascii_case("y");
+    settle_again(app, session, yes).await?;
+    Ok(yes)
+}
+
+/// Run what the answer to `Fetch it again?` means: confirm the redownload, or skip.
+async fn settle_again(app: &Usenaut, session: &mut Session, yes: bool) -> Result<(), Stop> {
+    let action = if yes {
+        Action::ConfirmRedownload
     } else {
-        act(app, session, Action::Skip).await?;
-        Ok(false)
+        Action::Skip
+    };
+    act(app, session, action).await
+}
+
+/// The `Fetch it again?` dialog on its own full-screen. Only `y` says yes; a resize or any
+/// other non-key event redraws and reads again.
+fn confirm_on_screen(earlier: &str) -> Result<bool, Stop> {
+    use crate::tui::dialog::{Answer, answer_for, render_confirm};
+    use ratatui::crossterm::event;
+
+    let (mut terminal, _screen) = enter_screen()?;
+    let lines = [earlier.to_owned()];
+    loop {
+        terminal
+            .draw(|frame| render_confirm(frame, &lines))
+            .map_err(on_terminal)?;
+        if let Some(answer) = answer_for(&event::read().map_err(on_terminal)?) {
+            return Ok(answer == Answer::Yes);
+        }
     }
+}
+
+fn on_terminal(e: std::io::Error) -> Stop {
+    Stop::failed(format!("cannot use the terminal: {e}"))
+}
+
+/// Take over the terminal; it is put back when the returned guard drops.
+fn enter_screen() -> Result<(ratatui::DefaultTerminal, Screen), Stop> {
+    let terminal = ratatui::try_init().map_err(|e| {
+        // Raw mode may be on already: undo whatever got done.
+        let _ = ratatui::try_restore();
+        on_terminal(e)
+    })?;
+    Ok((terminal, Screen))
+}
+
+/// Remove `note` from `banners`: a note left by an earlier refine must not read as this one's.
+fn forget_note(banners: &mut Vec<String>, note: &str) {
+    banners.retain(|b| b != note);
+}
+
+/// Take `note` out of `banners` when it is there, to show it in one place only.
+fn take_note(banners: &mut Vec<String>, note: &str) -> Option<String> {
+    let before = banners.len();
+    forget_note(banners, note);
+    (banners.len() < before).then(|| note.to_owned())
 }
 
 /// What `r` at the prompt offers; shown once, before the first prompt.
@@ -666,6 +725,8 @@ async fn prompt_loop(
     Ok(())
 }
 
+/// The status line while a refine runs on the screen.
+const REFINING: &str = "refining…";
 /// What both front-ends say when `More` finds no other page.
 const NO_MORE: &str = "no more candidates";
 
@@ -729,8 +790,12 @@ async fn screen_loop(
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
     while session.state == State::Choosing {
-        let action = choose_on_screen(app, session).await?;
-        apply(app, session, action, ctx, out, err).await?;
+        // What the screen may not print while it is up waits here until it is left.
+        let mut deferred = Vec::new();
+        let chosen = choose_on_screen(app, session, ctx, &mut deferred).await;
+        // Ignored on purpose: a broken stderr leaves nowhere to say so.
+        let _ = err.write_all(&deferred);
+        apply(app, session, chosen?, ctx, out, err).await?;
     }
     Ok(())
 }
@@ -748,17 +813,16 @@ impl Drop for Screen {
 /// run here, on the one screen, because they download nothing: the screen stays up, the cursor
 /// stays put, and only the model is rebuilt. The panic hook ratatui installs restores the
 /// terminal on a panic; the guard does on every other exit.
-async fn choose_on_screen(app: &Usenaut, session: &mut Session) -> Result<Action, Stop> {
+async fn choose_on_screen(
+    app: &Usenaut,
+    session: &mut Session,
+    ctx: &Ctx,
+    deferred: &mut Vec<u8>,
+) -> Result<Action, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
-    let on_terminal = |e: std::io::Error| Stop::failed(format!("cannot use the terminal: {e}"));
-    let mut terminal = ratatui::try_init().map_err(|e| {
-        // Raw mode may be on already: undo whatever got done.
-        let _ = ratatui::try_restore();
-        on_terminal(e)
-    })?;
-    let _screen = Screen;
+    let (mut terminal, _screen) = enter_screen()?;
     let mut model = shortlist_model(session, None, None);
     let mut state = start(&model);
     loop {
@@ -799,6 +863,27 @@ async fn choose_on_screen(app: &Usenaut, session: &mut Session) -> Result<Action
                 state.selected = state.selected.min(model.rows.len().saturating_sub(1));
                 state.explaining = false;
                 state.scroll = 0;
+            }
+            KeyOutcome::Act(Action::Refine(text)) => {
+                // Nothing may write to stderr while the screen is up: the pane's status line is
+                // the only indicator, and what the refine would print waits in `deferred`.
+                state.refine = None;
+                model.status = Some(REFINING.to_owned());
+                terminal
+                    .draw(|frame| render(frame, &model, &state))
+                    .map_err(on_terminal)?;
+                let note = usenaut_core::get::nothing_matched_note(&text);
+                forget_note(&mut session.banners, &note);
+                ctx.ask
+                    .during(
+                        &mut std::io::sink(),
+                        act(app, session, Action::Refine(text)),
+                    )
+                    .await?;
+                ctx.note_session(session, deferred);
+                let status = take_note(&mut session.banners, &note);
+                model = shortlist_model(session, None, status);
+                state = start(&model);
             }
             KeyOutcome::Act(action) => return Ok(action),
             KeyOutcome::Ignored => {}
@@ -1122,6 +1207,19 @@ pub fn shortlist_model(
 mod tests {
     use super::*;
     use usenaut_core::get::EpisodeOutcome;
+
+    #[test]
+    fn a_note_from_an_earlier_refine_is_not_taken_for_this_ones() {
+        let note = "nothing matched \"x\"; kept the list";
+        let mut banners = vec!["other".to_owned(), note.to_owned()];
+        // The refine ran and pushed nothing: the stale note was forgotten first.
+        forget_note(&mut banners, note);
+        assert_eq!(take_note(&mut banners, note), None);
+        // The refine pushed it: it is taken, once, and no banner keeps it.
+        banners.push(note.to_owned());
+        assert_eq!(take_note(&mut banners, note), Some(note.to_owned()));
+        assert_eq!(banners, vec!["other".to_owned()]);
+    }
 
     fn event(done: u64, total: u64) -> ProgressEvent {
         ProgressEvent {

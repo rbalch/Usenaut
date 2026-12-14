@@ -3,6 +3,8 @@
 //! turns keys into the core's `Action`s.
 
 pub mod detail;
+pub mod dialog;
+pub mod input;
 pub mod shortlist;
 
 pub use ratatui::crossterm::event::{KeyCode, KeyEvent};

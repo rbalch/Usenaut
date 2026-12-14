@@ -9,6 +9,7 @@ use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
 use super::detail::render_detail;
+use super::input::{InputOutcome, LineInput, on_input_key};
 use super::{KeyCode, KeyEvent, ShortlistModel};
 
 /// The screen's own state: the cursor and which panels are open.
@@ -20,6 +21,8 @@ pub struct ViewState {
     pub scroll: u16,
     /// Lines the detail pane was last drawn with; 0 until a draw has said.
     pub pane: u16,
+    /// The refine line, while it is open.
+    pub refine: Option<LineInput>,
 }
 
 /// What a key did.
@@ -35,7 +38,8 @@ pub enum KeyOutcome {
     Ignored,
 }
 
-const HELP: &str = "j/k move · Enter pick · 1-9 pick · x explain · m more · t steps · q quit";
+const HELP: &str =
+    "j/k move · Enter pick · 1-9 pick · x explain · m more · t steps · r refine · q quit";
 /// Lines the detail pane has for a row's four facts.
 const FACTS: u16 = 4;
 /// Lines it has for an explanation: the parts and total, the header and three dropped rows fit.
@@ -46,6 +50,8 @@ const STEPS_MAX: u16 = 6;
 const PAGE: u16 = 5;
 /// The table keeps at least its header and the cursor's row.
 const TABLE_MIN: u16 = 2;
+/// Where the refine input's cursor is.
+const CURSOR: char = '▏';
 const MARKER: &str = "▶ ";
 const ELLIPSIS: char = '…';
 /// Column widths: number, score, resolution, codec, source, group, size, grade. The grade
@@ -70,6 +76,7 @@ pub fn pane_height(model: &ShortlistModel, state: &ViewState, height: u16) -> u1
         .saturating_add(steps_height(model, state))
         .saturating_add(u16::from(model.status.is_some()))
         .saturating_add(rows_of(model.report.len()))
+        .saturating_add(u16::from(state.refine.is_some()))
         .saturating_add(1);
     wanted.min(height.saturating_sub(others).saturating_sub(TABLE_MIN))
 }
@@ -80,13 +87,14 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
     let area = frame.area();
     let rows_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let steps_height = steps_height(model, state);
-    let [banners, table, steps, detail, status, report, help] = Layout::vertical([
+    let [banners, table, steps, detail, status, report, refine, help] = Layout::vertical([
         Constraint::Length(rows_of(model.banners.len())),
         Constraint::Min(1),
         Constraint::Length(steps_height),
         Constraint::Length(pane_height(model, state, area.height)),
         Constraint::Length(u16::from(model.status.is_some())),
         Constraint::Length(rows_of(model.report.len())),
+        Constraint::Length(u16::from(state.refine.is_some())),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -152,6 +160,12 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
         frame.render_widget(Paragraph::new(clean(line)), status);
     }
     frame.render_widget(Paragraph::new(text(&model.report)), report);
+    if let Some(input) = &state.refine {
+        let before: String = input.text.chars().take(input.cursor).collect();
+        let after: String = input.text.chars().skip(input.cursor).collect();
+        let line = format!("refine: {}{CURSOR}{}", clean(&before), clean(&after));
+        frame.render_widget(Paragraph::new(line), refine);
+    }
     frame.render_widget(Paragraph::new(HELP), help);
 }
 
@@ -177,10 +191,19 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
         change(&mut next);
         KeyOutcome::View(next)
     };
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return KeyOutcome::Act(Action::Skip);
+    }
+    // An open input takes every other key: q and the digits type into it.
+    if let Some(input) = &state.refine {
+        return match on_input_key(input, key) {
+            InputOutcome::Editing(next) => view(&|s| s.refine = Some(next.clone())),
+            InputOutcome::Submit(text) => KeyOutcome::Act(Action::Refine(text)),
+            InputOutcome::Cancel => view(&|s| s.refine = None),
+        };
+    }
     match key.code {
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            KeyOutcome::Act(Action::Skip)
-        }
+        KeyCode::Char('r') => view(&|s| s.refine = Some(LineInput::default())),
         KeyCode::Char('j') | KeyCode::Down => moved((selected + 1).min(last)),
         KeyCode::Char('k') | KeyCode::Up => moved(selected.saturating_sub(1)),
         KeyCode::Enter if selected < model.rows.len() => {

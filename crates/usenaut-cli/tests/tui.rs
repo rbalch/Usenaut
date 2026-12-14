@@ -4,12 +4,15 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Modifier;
+use usenaut_cli::tui::dialog::{Answer, answer_for, on_confirm_key, render_confirm};
+use usenaut_cli::tui::input::{InputOutcome, LineInput, on_input_key};
 use usenaut_cli::tui::shortlist::{KeyOutcome, ViewState, on_key, render, start};
 use usenaut_cli::tui::{RowView, ShortlistModel};
 use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
-const HELP: &str = "j/k move · Enter pick · 1-9 pick · x explain · m more · t steps · q quit";
+const HELP: &str =
+    "j/k move · Enter pick · 1-9 pick · x explain · m more · t steps · r refine · q quit";
 
 fn row(number: usize, name: &str, resolution: &str) -> RowView {
     RowView {
@@ -215,7 +218,7 @@ fn q_s_esc_and_ctrl_c_skip() {
 #[test]
 fn any_other_key_is_ignored() {
     let m = model(Some(0));
-    for c in ['r', 'c', 'z'] {
+    for c in ['w', 'c', 'z'] {
         assert_eq!(
             on_key(&m, &at(0), key(KeyCode::Char(c))),
             KeyOutcome::Ignored,
@@ -571,4 +574,354 @@ fn in_a_short_terminal_the_cursor_row_stays_and_the_pane_scrolls_to_its_last_lin
     };
     assert!(back.scroll < state.scroll, "{back:?} {state:?}");
     assert!(!draw_at(&m2, &back, 16).contains("LAST-DROPPED-ROW"));
+}
+
+fn typed(input: &LineInput, code: KeyCode) -> LineInput {
+    match on_input_key(input, key(code)) {
+        InputOutcome::Editing(next) => next,
+        other => panic!("expected Editing after {code:?}, got {other:?}"),
+    }
+}
+
+fn type_all(text: &str) -> LineInput {
+    text.chars().fold(LineInput::default(), |input, c| {
+        typed(&input, KeyCode::Char(c))
+    })
+}
+
+fn open_refine(text: &str) -> ViewState {
+    ViewState {
+        refine: Some(type_all(text)),
+        ..ViewState::default()
+    }
+}
+
+#[test]
+fn r_opens_an_empty_refine_input() {
+    let m = model(Some(0));
+    let KeyOutcome::View(v) = on_key(&m, &start(&m), key(KeyCode::Char('r'))) else {
+        panic!("r must give a view");
+    };
+    assert_eq!(v.refine, Some(LineInput::default()));
+    let all = lines(&draw(&m, &v, 140)).join("\n");
+    assert!(all.contains("refine: "), "{all}");
+}
+
+#[test]
+fn typing_no_4k_then_enter_submits_and_the_shortlist_maps_it_to_a_refine() {
+    let input = type_all("no 4k");
+    assert_eq!(input.text, "no 4k");
+    assert_eq!(
+        on_input_key(&input, key(KeyCode::Enter)),
+        InputOutcome::Submit("no 4k".to_owned())
+    );
+    let m = model(Some(0));
+    let state = ViewState {
+        refine: Some(input),
+        ..ViewState::default()
+    };
+    assert_eq!(
+        on_key(&m, &state, key(KeyCode::Enter)),
+        KeyOutcome::Act(Action::Refine("no 4k".to_owned()))
+    );
+}
+
+#[test]
+fn backspace_removes_the_character_before_the_cursor() {
+    let input = type_all("abc");
+    let next = typed(&input, KeyCode::Backspace);
+    assert_eq!(next.text, "ab");
+    assert_eq!(next.cursor, 2);
+    let empty = typed(&LineInput::default(), KeyCode::Backspace);
+    assert_eq!(empty, LineInput::default());
+}
+
+#[test]
+fn esc_cancels_the_input_and_the_view_closes_it_without_an_action() {
+    let input = type_all("x");
+    assert_eq!(
+        on_input_key(&input, key(KeyCode::Esc)),
+        InputOutcome::Cancel
+    );
+    let m = model(Some(0));
+    let state = ViewState {
+        refine: Some(input),
+        ..ViewState::default()
+    };
+    let KeyOutcome::View(v) = on_key(&m, &state, key(KeyCode::Esc)) else {
+        panic!("Esc must give a view, not an action");
+    };
+    assert_eq!(v.refine, None);
+}
+
+#[test]
+fn while_the_input_is_open_q_3_j_and_k_type_and_do_nothing_else() {
+    let m = model(Some(0));
+    let mut state = ViewState {
+        refine: Some(LineInput::default()),
+        ..ViewState::default()
+    };
+    for c in ['q', '3', 'j', 'k', 's', 'm', 'x', 't'] {
+        let KeyOutcome::View(next) = on_key(&m, &state, key(KeyCode::Char(c))) else {
+            panic!("{c} must only type");
+        };
+        state = next;
+    }
+    assert_eq!(
+        state.refine.as_ref().map(|i| i.text.as_str()),
+        Some("q3jksmxt")
+    );
+    assert_eq!(state.selected, 0);
+}
+
+#[test]
+fn ctrl_c_still_skips_with_the_input_open() {
+    let m = model(Some(0));
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(
+        on_key(&m, &open_refine("no"), ctrl_c),
+        KeyOutcome::Act(Action::Skip)
+    );
+}
+
+#[test]
+fn enter_on_empty_or_whitespace_only_text_stays_editing() {
+    for text in ["", "   "] {
+        let input = type_all(text);
+        assert_eq!(
+            on_input_key(&input, key(KeyCode::Enter)),
+            InputOutcome::Editing(input.clone()),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_character_typed_after_left_goes_at_the_cursor() {
+    let input = type_all("ac");
+    let left = typed(&input, KeyCode::Left);
+    assert_eq!(left.cursor, 1);
+    let next = typed(&left, KeyCode::Char('b'));
+    assert_eq!(next.text, "abc");
+    assert_eq!(next.cursor, 2);
+    let right = typed(&next, KeyCode::Right);
+    assert_eq!(right.cursor, 3);
+    assert_eq!(typed(&right, KeyCode::Right).cursor, 3);
+    assert_eq!(typed(&LineInput::default(), KeyCode::Left).cursor, 0);
+}
+
+#[test]
+fn the_cursor_counts_chars_not_bytes() {
+    let input = type_all("é");
+    assert_eq!(input.cursor, 1);
+    let gone = typed(&input, KeyCode::Backspace);
+    assert_eq!(gone.text, "");
+    assert_eq!(gone.cursor, 0);
+    let mid = typed(&typed(&type_all("éa"), KeyCode::Left), KeyCode::Char('ö'));
+    assert_eq!(mid.text, "éöa");
+}
+
+#[test]
+fn the_open_input_shows_its_text_and_the_table_keeps_header_and_cursor_row_at_16_rows() {
+    let m = model(Some(0));
+    let state = ViewState {
+        selected: 1,
+        ..open_refine("no 4k")
+    };
+    let screen = draw_at(&m, &state, 16);
+    assert!(screen.contains("refine: no 4k"), "{screen}");
+    assert!(screen.contains("Score"), "the header: {screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|l| l.starts_with('▶') && l.contains("ildragonero2")),
+        "the cursor row: {screen}"
+    );
+}
+
+#[test]
+fn the_input_row_is_counted_in_the_pane_height() {
+    let m = model(Some(0));
+    let closed = usenaut_cli::tui::shortlist::pane_height(&m, &at(0), 8);
+    let open = usenaut_cli::tui::shortlist::pane_height(&m, &open_refine("x"), 8);
+    assert_eq!(open + 1, closed, "open {open} closed {closed}");
+}
+
+#[test]
+fn the_dialog_draws_the_earlier_line_with_the_question_under_it() {
+    let earlier = "already downloaded on 2026-12-13: /tmp/x/Dune.mkv (ildragonero2.mkv)";
+    let mut terminal = match Terminal::new(TestBackend::new(100, 20)) {
+        Ok(t) => t,
+        Err(e) => panic!("no terminal: {e}"),
+    };
+    if let Err(e) = terminal.draw(|f| render_confirm(f, &[earlier.to_owned()])) {
+        panic!("draw failed: {e}");
+    }
+    let ls = lines(&terminal);
+    let at = ls.iter().position(|l| l.contains(earlier));
+    let ask = ls.iter().position(|l| l.contains("Fetch it again? [y/N]"));
+    assert!(at.is_some() && ask.is_some(), "{}", ls.join("\n"));
+    assert!(ask > at, "the question is under the line");
+}
+
+#[test]
+fn only_y_says_yes_to_the_dialog() {
+    assert_eq!(on_confirm_key(key(KeyCode::Char('y'))), Answer::Yes);
+    assert_eq!(on_confirm_key(key(KeyCode::Char('Y'))), Answer::Yes);
+    for code in [
+        KeyCode::Char('n'),
+        KeyCode::Esc,
+        KeyCode::Char('q'),
+        KeyCode::Enter,
+        KeyCode::Char(' '),
+        KeyCode::Char('1'),
+        KeyCode::Tab,
+    ] {
+        assert_eq!(on_confirm_key(key(code)), Answer::No, "{code:?}");
+    }
+}
+
+#[test]
+fn a_line_wider_than_the_screen_wraps_and_the_question_still_shows() {
+    let long = format!("already downloaded on 2026-12-13: /tmp/{}", "d".repeat(150));
+    let mut terminal = match Terminal::new(TestBackend::new(60, 20)) {
+        Ok(t) => t,
+        Err(e) => panic!("no terminal: {e}"),
+    };
+    if let Err(e) = terminal.draw(|f| render_confirm(f, &[long])) {
+        panic!("draw failed: {e}");
+    }
+    let all = lines(&terminal).join("\n");
+    assert!(all.contains("Fetch it again? [y/N]"), "{all}");
+}
+
+fn draw_dialog(lines: &[String], width: u16, height: u16) -> String {
+    let mut terminal = match Terminal::new(TestBackend::new(width, height)) {
+        Ok(t) => t,
+        Err(e) => panic!("no terminal: {e}"),
+    };
+    if let Err(e) = terminal.draw(|f| render_confirm(f, lines)) {
+        panic!("draw failed: {e}");
+    }
+    lines_of(&terminal)
+}
+
+fn lines_of(t: &Terminal<TestBackend>) -> String {
+    lines(t).join("\n")
+}
+
+#[test]
+fn a_path_with_spaces_never_cuts_the_question_at_any_width_or_a_short_height() {
+    let earlier = "already downloaded on 2026-12-13: ~/Downloads/movies/Dune Part Two (2024)/Dune Part Two (2024).mkv (Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv)".to_owned();
+    for width in 30..=200 {
+        for height in [3, 4, 6, 24] {
+            let all = draw_dialog(std::slice::from_ref(&earlier), width, height);
+            assert!(
+                all.contains("Fetch it again? [y/N]"),
+                "{width}x{height}:\n{all}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_line_too_long_for_the_rows_left_ends_in_an_ellipsis() {
+    let earlier = format!("already downloaded: {}", "word ".repeat(60));
+    let all = draw_dialog(&[earlier], 40, 6);
+    assert!(all.contains('…'), "{all}");
+    assert!(all.contains("Fetch it again? [y/N]"), "{all}");
+}
+
+#[test]
+fn ctrl_y_and_alt_y_do_not_say_yes() {
+    for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        assert_eq!(
+            on_confirm_key(KeyEvent::new(KeyCode::Char('y'), m)),
+            Answer::No
+        );
+    }
+    let shifted = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert_eq!(on_confirm_key(shifted), Answer::Yes);
+}
+
+#[test]
+fn only_a_key_press_answers_the_dialog() {
+    use ratatui::crossterm::event::{Event, KeyEventKind};
+    let press = Event::Key(key(KeyCode::Char('y')));
+    assert_eq!(answer_for(&press), Some(Answer::Yes));
+    let no = Event::Key(key(KeyCode::Enter));
+    assert_eq!(answer_for(&no), Some(Answer::No));
+    let mut release = key(KeyCode::Char('y'));
+    release.kind = KeyEventKind::Release;
+    assert_eq!(answer_for(&Event::Key(release)), None);
+    assert_eq!(answer_for(&Event::Resize(80, 24)), None);
+}
+
+#[test]
+fn control_and_bidi_characters_in_the_dialog_and_the_refine_text_are_drawn_as_question_marks() {
+    let all = draw_dialog(&["a\x1b[2Jb\u{202e}c".to_owned()], 80, 10);
+    assert!(all.contains("a?[2Jb?c"), "{all}");
+    assert!(!all.contains(['\x1b', '\u{202e}']), "{all:?}");
+    let state = ViewState {
+        refine: Some(type_all("x\u{202e}y")),
+        ..ViewState::default()
+    };
+    let screen = draw_at(&model(Some(0)), &state, 20);
+    assert!(screen.contains("refine: x?y"), "{screen}");
+    assert!(!screen.contains('\u{202e}'), "{screen:?}");
+}
+
+fn rows_of_box(all: &str) -> Vec<String> {
+    all.lines()
+        .filter(|l| l.trim_start().starts_with('│'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_wide_character_title_keeps_the_question_and_loses_no_character_to_the_border() {
+    let earlier = "already downloaded on 2026-12-13: ~/Downloads/movies/デューン 砂の惑星 PART TWO (2024)/デューン 砂の惑星 PART TWO (2024).mkv".to_owned();
+    let squeezed = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    for width in 30..=200u16 {
+        for height in [4, 6, 24] {
+            let all = draw_dialog(std::slice::from_ref(&earlier), width, height);
+            assert!(
+                all.contains("Fetch it again? [y/N]"),
+                "{width}x{height}:\n{all}"
+            );
+        }
+        // Tall enough to need no cut: every character is on screen, none clipped at the border
+        // (a wide character that overflowed its row would be missing here).
+        let all = draw_dialog(std::slice::from_ref(&earlier), width, 24);
+        let shown: String = rows_of_box(&all)
+            .iter()
+            .map(|r| squeezed(&r.replace('│', "")))
+            .collect();
+        assert_eq!(
+            shown,
+            squeezed(&earlier) + &squeezed("Fetch it again? [y/N]"),
+            "{width}:\n{all}"
+        );
+    }
+    // A cut that must happen keeps the `…` on the last shown row.
+    let all = draw_dialog(&[earlier], 40, 5);
+    assert!(all.contains('…'), "{all}");
+}
+
+#[test]
+fn a_path_breaks_between_its_parts_not_inside_one() {
+    let earlier = "already downloaded on 2026-12-13: /tmp/Movies/Dune Part Two (2024)/Dune Part Two (2024).mkv".to_owned();
+    let all = draw_dialog(&[earlier], 50, 12);
+    let rows = rows_of_box(&all);
+    assert!(rows.iter().any(|r| r.contains("Part Two (2024)/")), "{all}");
+    let inner: Vec<String> = rows
+        .iter()
+        .map(|r| r.replace('│', "").trim().to_owned())
+        .collect();
+    assert!(inner[0].ends_with("/tmp/Movies/"), "{all}");
+    assert!(inner[1].starts_with("Dune Part Two (2024)/"), "{all}");
 }
