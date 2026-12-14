@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use usenaut_core::config::OnClearWinner;
 use usenaut_core::get::Authorisation;
 use usenaut_core::history::{
-    ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
+    ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow, Verdict,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -295,9 +295,9 @@ fn reopening_keeps_the_rows_and_runs_no_migration_twice() -> TestResult {
         h.record_choice(&choice(1))?;
         h.record_download(&download("Dune Part Two", Some(2024), "/m/Dune.mkv"))?;
     }
-    assert_eq!(user_version(&path)?, 1);
+    assert_eq!(user_version(&path)?, 2);
     let h = History::open(&path)?;
-    assert_eq!(user_version(&path)?, 1);
+    assert_eq!(user_version(&path)?, 2);
     assert_eq!(h.recent_overrides(10)?.len(), 1);
     assert!(
         h.previous_download(MediaKind::Movie, "dune part two", Some(2024), None, None)?
@@ -319,7 +319,7 @@ fn open_creates_a_missing_parent_and_open_in_names_the_file_history_sqlite() -> 
     let data_dir = tmp.path().join("data/usenaut");
     History::open_in(&data_dir)?;
     assert!(data_dir.join("history.sqlite").is_file());
-    assert_eq!(user_version(&data_dir.join("history.sqlite"))?, 1);
+    assert_eq!(user_version(&data_dir.join("history.sqlite"))?, 2);
     Ok(())
 }
 
@@ -327,4 +327,79 @@ fn open_creates_a_missing_parent_and_open_in_names_the_file_history_sqlite() -> 
 fn history_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<History>();
+}
+
+#[test]
+fn a_version_1_database_migrates_to_2_keeps_its_rows_and_gains_suggestions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("history.sqlite");
+    {
+        let h = History::open(&path)?;
+        h.record_choice(&choice(1))?;
+        h.record_download(&download("Dune Part Two", Some(2024), "/m/Dune.mkv"))?;
+    }
+    // Put it back as version 1 left it: no `suggestions` table.
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("DROP TABLE suggestions; PRAGMA user_version = 1;")?;
+    }
+    assert_eq!(user_version(&path)?, 1);
+    let h = History::open(&path)?;
+    assert_eq!(user_version(&path)?, 2);
+    assert_eq!(h.recent_overrides(10)?.len(), 1, "the choice survives");
+    assert!(
+        h.previous_download(MediaKind::Movie, "dune part two", Some(2024), None, None)?
+            .is_some(),
+        "the download survives"
+    );
+    h.record_verdict("codec:h264>av1", Verdict::Accepted)?;
+    assert_eq!(h.verdicts()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_fresh_database_has_the_suggestions_table() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("history.sqlite");
+    History::open(&path)?;
+    assert_eq!(user_version(&path)?, 2);
+    let conn = rusqlite::Connection::open(&path)?;
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'suggestions'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(n, 1);
+    Ok(())
+}
+
+#[test]
+fn verdicts_lists_the_recorded_keys_with_their_answer_and_minute() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let h = History::open(&tmp.path().join("history.sqlite"))?;
+    assert!(h.verdicts()?.is_empty());
+    h.record_verdict("codec:h264>av1", Verdict::Rejected)?;
+    h.record_verdict("resolution:720p>1080p", Verdict::Accepted)?;
+    let mut got = h.verdicts()?;
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].0, "codec:h264>av1");
+    assert_eq!(got[0].1, Verdict::Rejected);
+    assert_eq!(got[1].0, "resolution:720p>1080p");
+    assert_eq!(got[1].1, Verdict::Accepted);
+    for (_, _, at) in &got {
+        // `YYYY-MM-DD HH:MM`
+        assert_eq!(at.len(), 16, "{at}");
+        assert_eq!(at.as_bytes()[10], b' ', "{at}");
+    }
+    // Answering again replaces the earlier answer.
+    h.record_verdict("codec:h264>av1", Verdict::Accepted)?;
+    let again = h.verdicts()?;
+    assert_eq!(again.len(), 2);
+    assert!(
+        again
+            .iter()
+            .any(|(k, v, _)| k == "codec:h264>av1" && *v == Verdict::Accepted)
+    );
+    Ok(())
 }

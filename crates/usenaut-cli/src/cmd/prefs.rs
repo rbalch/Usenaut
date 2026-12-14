@@ -5,7 +5,10 @@ use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use usenaut_core::config::Config;
+use usenaut_core::history::{History, Verdict};
+use usenaut_core::learn;
 use usenaut_core::paths::{self, EnvLookup};
+use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::prefs_edit::{self, EditError, EditOp, Target};
 
 use super::get::Terminals;
@@ -53,6 +56,12 @@ enum Action {
         /// The new value, as a TOML value; text that is not one is taken as a string.
         value: String,
     },
+    /// Show the change your overrides point to, and apply it only if you say yes.
+    Suggest {
+        /// List every suggestion you have answered, with the answer and the date; ask nothing.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 pub fn run(
@@ -70,6 +79,7 @@ pub fn run(
     let result = match &args.action {
         Some(Action::Show { which }) => show(&dir, *which, out),
         Some(Action::Set { yes, key, value }) => set(&dir, *yes, key, value, input, terminals, out),
+        Some(Action::Suggest { all }) => suggest(&dir, env, *all, input, terminals, out),
         None => sentence(&dir, args, input, terminals, out, err),
     };
     match result {
@@ -165,6 +175,100 @@ fn set(
         return Ok(());
     }
     confirm_and_write(&proposals, yes, None, input, terminals, out)
+}
+
+fn history_error(e: &usenaut_core::Error) -> Stop {
+    Stop {
+        message: printable(&e.to_string()),
+        code: 1,
+    }
+}
+
+/// `prefs suggest`: show what the overrides point to and the change it would make, and apply
+/// it only on an explicit `y` at a terminal. Only an explicit `n` is remembered.
+fn suggest(
+    dir: &Path,
+    env: EnvLookup<'_>,
+    all: bool,
+    input: &mut dyn BufRead,
+    terminals: Terminals,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
+    let history = paths::data_dir(env)
+        .and_then(|data| History::open_in(&data))
+        .map_err(|e| history_error(&e))?;
+    if all {
+        let answered = history.verdicts().map_err(|e| history_error(&e))?;
+        if answered.is_empty() {
+            writeln!(out, "no suggestions answered yet")?;
+        }
+        for (key, verdict, at) in answered {
+            let word = match verdict {
+                Verdict::Accepted => "accepted",
+                Verdict::Rejected => "rejected",
+            };
+            let day = at.split_whitespace().next().unwrap_or(&at);
+            writeln!(out, "{}  {word}  {day}", printable(&key))?;
+        }
+        return Ok(());
+    }
+    let prefs = VideoPrefs::load(dir).map_err(|e| Stop {
+        message: printable(&e.to_string()),
+        code: 1,
+    })?;
+    let suggestion = learn::suggest(&history, &prefs).map_err(|e| history_error(&e))?;
+    // The ops are fenced and validated like any other edit; nothing to change is nothing to say.
+    let proposals = match &suggestion {
+        Some(found) => prefs_edit::propose(dir, &found.ops)?,
+        None => Vec::new(),
+    };
+    let Some(found) = suggestion.filter(|_| !proposals.is_empty()) else {
+        writeln!(out, "nothing to suggest yet")?;
+        return Ok(());
+    };
+    writeln!(out, "{}", printable(&found.summary))?;
+    for e in &found.evidence {
+        writeln!(
+            out,
+            "  {}  {}: picked {} over {}",
+            printable(&e.at),
+            printable(&e.request),
+            printable(&e.picked),
+            printable(&e.top)
+        )?;
+    }
+    for proposal in &proposals {
+        write!(out, "{}", proposal.diff())?;
+    }
+    // Nothing is asked, written or remembered without a terminal.
+    if !terminals.input {
+        return Ok(());
+    }
+    write!(out, "Apply this? [y/N] ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => {
+            prefs_edit::apply(&proposals)?;
+            for proposal in &proposals {
+                writeln!(out, "wrote {}", proposal.path.display())?;
+            }
+            // Only a write that happened is remembered.
+            history
+                .record_verdict(&found.key, Verdict::Accepted)
+                .map_err(|e| history_error(&e))?;
+        }
+        "n" | "no" => {
+            history
+                .record_verdict(&found.key, Verdict::Rejected)
+                .map_err(|e| history_error(&e))?;
+            writeln!(out, "will not suggest this again")?;
+        }
+        // Enter, end of input or anything else: an accidental key never silences it for good.
+        _ => writeln!(out, "not applied")?,
+    }
+    Ok(())
 }
 
 /// `prefs <sentence>`: ask the LLM for typed edits, then show them and ask, as `set` does.

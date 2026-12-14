@@ -1,5 +1,8 @@
--- Schema version 1 (`PRAGMA user_version = 1`). Nothing here can hold a sig, a download URL
+-- Schema version 2 (`PRAGMA user_version = 2`), in one part per version: a fresh database runs
+-- every part, an older one only the parts it lacks. Nothing here can hold a sig, a download URL
 -- or a credential: those never reach this crate's record types.
+
+-- @@ version 1
 
 -- One row per finished pick: what was shown, what was picked, and how.
 CREATE TABLE choices (
@@ -39,3 +42,12 @@ CREATE TABLE downloads (
 
 CREATE INDEX downloads_by_title ON downloads (kind, title_key, year);
 CREATE INDEX downloads_by_path ON downloads (path);
+
+-- @@ version 2
+
+-- The user's answer to each learned suggestion. A key with any verdict is never suggested again.
+CREATE TABLE suggestions (
+    key     TEXT PRIMARY KEY,
+    verdict TEXT NOT NULL,              -- 'accepted' | 'rejected'
+    at      TEXT NOT NULL               -- 'YYYY-MM-DD HH:MM', UTC
+);

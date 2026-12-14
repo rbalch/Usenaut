@@ -3513,3 +3513,151 @@ mod full_ladder {
         Ok(())
     }
 }
+
+// ---- TP-09: the nudge ----
+
+/// Two earlier overrides that, with the pick of row 1 over the top row, make three.
+fn seed_two_overrides_like(db: &Path, picked: &str, top: &str) -> TestResult {
+    let h = History::open(db)?;
+    for n in 1..=2 {
+        let row = |name: &str| usenaut_core::history::ShownRow {
+            name: name.to_owned(),
+            score: 50,
+        };
+        h.record_choice(&usenaut_core::history::ChoiceRecord {
+            at: format!("2026-12-0{n} 10:00"),
+            request: "earlier".to_owned(),
+            shown: vec![row(top), row(picked)],
+            picked_rank: 1,
+            overrode: true,
+            top: row(top),
+            margin: Some(1),
+            clear_winner: false,
+            on_clear_winner: usenaut_core::config::OnClearWinner::Ask,
+            authorisation: Authorisation::Asked,
+            picked_by: PickedBy::Typed,
+        })?;
+    }
+    Ok(())
+}
+
+fn notes_into(r: Rig) -> (Rig, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let Rig {
+        app,
+        search,
+        transport,
+        tmp,
+    } = r;
+    let app = app.with_notes(Arc::new(move |line| {
+        if let Ok(mut lines) = sink.lock() {
+            lines.push(line);
+        }
+    }));
+    (
+        Rig {
+            app,
+            search,
+            transport,
+            tmp,
+        },
+        seen,
+    )
+}
+
+fn noticed(seen: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    seen.lock()
+        .map(|l| {
+            l.iter()
+                .filter(|n| n.starts_with("Usenaut noticed:"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_get_whose_override_completes_a_pattern_sends_the_nudge_exactly_once() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let (r, seen) = notes_into(r);
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    let (top, picked) = (names(&s)[0].to_owned(), names(&s)[1].to_owned());
+    seed_two_overrides_like(&db, &picked, &top)?;
+    assert!(noticed(&seen).is_empty(), "nothing before the pick");
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)));
+    let got = noticed(&seen);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("3 times you picked"), "{}", got[0]);
+    assert!(got[0].ends_with("See: usenaut prefs suggest"), "{}", got[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_get_that_is_not_an_override_sends_no_nudge() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let (r, seen) = notes_into(r);
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    let (top, picked) = (names(&s)[0].to_owned(), names(&s)[1].to_owned());
+    seed_two_overrides_like(&db, &picked, &top)?;
+    // The pattern already stands (four overrides): only a get that overrides says so.
+    seed_two_overrides_like(&db, &picked, &top)?;
+    r.app.act(&mut s, Action::Pick(0), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)));
+    assert!(noticed(&seen).is_empty(), "{:?}", seen.lock());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_suggestion_is_not_nudged() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let (r, seen) = notes_into(r);
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    let (top, picked) = (names(&s)[0].to_owned(), names(&s)[1].to_owned());
+    seed_two_overrides_like(&db, &picked, &top)?;
+    let h = History::open(&db)?;
+    for key in [
+        "codec:h264>hevc",
+        "codec:h264>av1",
+        "codec:hevc>av1",
+        "codec:av1>hevc",
+        "resolution:1080p>2160p",
+        "resolution:720p>2160p",
+        "resolution:720p>1080p",
+    ] {
+        h.record_verdict(key, usenaut_core::history::Verdict::Rejected)?;
+    }
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)));
+    assert!(noticed(&seen).is_empty(), "{:?}", seen.lock());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_history_that_cannot_be_read_still_gets_the_file_and_no_note() -> TestResult {
+    let (r, db) = hist_rig("", dune_page()?, Vec::new())?;
+    let (r, seen) = notes_into(r);
+    let mut s = r
+        .app
+        .start_get("dune part two", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    drop_tables(&db, &["suggestions"])?;
+    r.app.act(&mut s, Action::Pick(1), noop()).await?;
+    assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
+    assert!(noticed(&seen).is_empty());
+    Ok(())
+}

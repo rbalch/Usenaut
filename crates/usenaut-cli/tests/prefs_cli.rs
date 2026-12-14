@@ -23,9 +23,11 @@ struct Outcome {
 }
 
 fn prefs(home: &Path, args: &[&str], input: &str, is_tty: bool) -> Result<Outcome, Box<dyn Error>> {
+    let data = data_home(home).to_string_lossy().into_owned();
     let home = home.to_string_lossy().into_owned();
     let env = move |k: &str| match k {
         "XDG_CONFIG_HOME" => Some(home.clone()),
+        "XDG_DATA_HOME" => Some(data.clone()),
         "HOME" => Some("/nonexistent-home".to_owned()),
         _ => None,
     };
@@ -41,6 +43,11 @@ fn prefs(home: &Path, args: &[&str], input: &str, is_tty: bool) -> Result<Outcom
         out: String::from_utf8(out)?,
         err: String::from_utf8(err)?,
     })
+}
+
+/// Where the history lives for the config folder `home`.
+fn data_home(home: &Path) -> std::path::PathBuf {
+    home.join("data")
 }
 
 fn config_home() -> Result<tempfile::TempDir, Box<dyn Error>> {
@@ -654,5 +661,260 @@ fn the_refusal_names_the_subcommand_without_suggesting_flags_and_reads_the_first
         assert!(!o.err.contains(&format!("{first} --yes")), "{}", o.err);
         assert_eq!(requests(&rt, &server), 0, "{args:?}");
     }
+    Ok(())
+}
+
+// ---- TP-09: prefs suggest ----
+
+use usenaut_core::config::OnClearWinner;
+use usenaut_core::get::Authorisation;
+use usenaut_core::history::{ChoiceRecord, History, PickedBy, ShownRow, Verdict};
+
+const X264: &str = "Movie.2024.1080p.WEB-DL.x264-GRP";
+const AV1: &str = "Movie.2024.1080p.WEB-DL.AV1-GRP";
+
+fn history(home: &Path) -> Result<History, Box<dyn Error>> {
+    Ok(History::open_in(&data_home(home).join("usenaut"))?)
+}
+
+/// Three overrides of `picked` over `top`, dated 2026-12-01 to 03.
+fn seed(home: &Path, picked: &str, top: &str) -> TestResult {
+    let h = history(home)?;
+    for n in 1..=3 {
+        let row = |name: &str| ShownRow {
+            name: name.to_owned(),
+            score: 50,
+        };
+        h.record_choice(&ChoiceRecord {
+            at: format!("2026-12-0{n} 10:00"),
+            request: format!("movie number {n}"),
+            shown: vec![row(top), row(picked)],
+            picked_rank: 1,
+            overrode: true,
+            top: row(top),
+            margin: Some(1),
+            clear_winner: false,
+            on_clear_winner: OnClearWinner::Ask,
+            authorisation: Authorisation::Asked,
+            picked_by: PickedBy::Typed,
+        })?;
+    }
+    Ok(())
+}
+
+type Answered = Vec<(String, Verdict, String)>;
+
+fn verdicts(home: &Path) -> Result<Answered, Box<dyn Error>> {
+    Ok(history(home)?.verdicts()?)
+}
+
+#[test]
+fn suggest_shows_the_summary_the_evidence_and_the_diff_then_y_writes_and_records_accepted()
+-> TestResult {
+    let tmp = config_home()?;
+    seed(tmp.path(), X264, AV1)?;
+    let o = prefs(tmp.path(), &["suggest"], "y\n", true)?;
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(
+        o.out
+            .contains("3 times you picked h264 over a higher-ranked av1"),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("2026-12-03"), "{}", o.out);
+    assert!(o.out.contains("movie number 3"), "{}", o.out);
+    assert!(o.out.contains(X264) && o.out.contains(AV1), "{}", o.out);
+    assert!(o.out.contains("@@"), "the diff is shown: {}", o.out);
+    assert!(o.out.contains("Apply this? [y/N] "), "{}", o.out);
+    let text = std::fs::read_to_string(video_path(tmp.path()))?;
+    let group = text.find("\"x265\"").ok_or("no group")?;
+    let av1 = text.find("\"av1\"").ok_or("no av1")?;
+    assert!(group < av1, "the tied group is now first: {text}");
+    let got = verdicts(tmp.path())?;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].0.as_str(), got[0].1),
+        ("codec:h264>av1", Verdict::Accepted)
+    );
+    Ok(())
+}
+
+#[test]
+fn n_records_rejected_says_so_and_a_second_run_has_nothing_to_suggest() -> TestResult {
+    let tmp = config_home()?;
+    seed(tmp.path(), X264, AV1)?;
+    let o = prefs(tmp.path(), &["suggest"], "n\n", true)?;
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("will not suggest this again"), "{}", o.out);
+    assert!(!video_path(tmp.path()).exists(), "nothing written");
+    let got = verdicts(tmp.path())?;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1, Verdict::Rejected);
+    let again = prefs(tmp.path(), &["suggest"], "", true)?;
+    assert_eq!(again.code, 0, "{}", again.err);
+    assert!(
+        again.out.contains("nothing to suggest yet"),
+        "{}",
+        again.out
+    );
+    Ok(())
+}
+
+#[test]
+fn no_is_a_rejection_too() -> TestResult {
+    let tmp = config_home()?;
+    seed(tmp.path(), X264, AV1)?;
+    let o = prefs(tmp.path(), &["suggest"], "no\n", true)?;
+    assert!(o.out.contains("will not suggest this again"), "{}", o.out);
+    assert_eq!(verdicts(tmp.path())?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn enter_or_anything_else_writes_nothing_records_nothing_and_suggests_again() -> TestResult {
+    for answer in ["\n", "", "maybe\n"] {
+        let tmp = config_home()?;
+        seed(tmp.path(), X264, AV1)?;
+        let o = prefs(tmp.path(), &["suggest"], answer, true)?;
+        assert_eq!(o.code, 0, "{answer:?}: {}{}", o.out, o.err);
+        assert!(
+            !video_path(tmp.path()).exists(),
+            "{answer:?}: nothing written"
+        );
+        assert!(
+            verdicts(tmp.path())?.is_empty(),
+            "{answer:?}: nothing recorded"
+        );
+        assert!(!o.out.contains("will not suggest"), "{answer:?}: {}", o.out);
+        let again = prefs(tmp.path(), &["suggest"], "\n", true)?;
+        assert!(
+            again
+                .out
+                .contains("3 times you picked h264 over a higher-ranked av1"),
+            "{answer:?}: {}",
+            again.out
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_name_with_an_escape_and_a_bidi_override_is_shown_with_question_marks() -> TestResult {
+    let tmp = config_home()?;
+    let nasty = "Movie.2024.1080p.WEB-DL.x264\u{1b}[31m\u{202e}-GRP";
+    seed(tmp.path(), nasty, AV1)?;
+    let o = prefs(tmp.path(), &["suggest"], "", false)?;
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(!o.out.contains('\u{1b}'), "{:?}", o.out);
+    assert!(!o.out.contains('\u{202e}'), "{:?}", o.out);
+    assert!(o.out.contains("x264?[31m?-GRP"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn the_top_name_and_the_request_are_shown_with_question_marks_too() -> TestResult {
+    let tmp = config_home()?;
+    let h = history(tmp.path())?;
+    let top = "Movie.2024.1080p.WEB-DL.AV1-GR\u{1b}\u{202e}P";
+    for n in 1..=3 {
+        let row = |name: &str| ShownRow {
+            name: name.to_owned(),
+            score: 50,
+        };
+        h.record_choice(&ChoiceRecord {
+            at: format!("2026-12-0{n} 10:00"),
+            request: "req\u{1b}[31m\u{202e}uest".to_owned(),
+            shown: vec![row(top), row(X264)],
+            picked_rank: 1,
+            overrode: true,
+            top: row(top),
+            margin: Some(1),
+            clear_winner: false,
+            on_clear_winner: OnClearWinner::Ask,
+            authorisation: Authorisation::Asked,
+            picked_by: PickedBy::Typed,
+        })?;
+    }
+    let o = prefs(tmp.path(), &["suggest"], "", false)?;
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(
+        !o.out.contains('\u{1b}') && !o.out.contains('\u{202e}'),
+        "{:?}",
+        o.out
+    );
+    assert!(o.out.contains("GR??P"), "{}", o.out);
+    assert!(o.out.contains("req?[31m?uest"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn without_a_terminal_it_prints_the_suggestion_and_asks_and_records_nothing() -> TestResult {
+    let tmp = config_home()?;
+    seed(tmp.path(), X264, AV1)?;
+    let o = prefs(tmp.path(), &["suggest"], "y\n", false)?;
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(
+        o.out
+            .contains("3 times you picked h264 over a higher-ranked av1"),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("Apply this?"), "{}", o.out);
+    assert!(!video_path(tmp.path()).exists());
+    assert!(verdicts(tmp.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn with_no_pattern_it_says_there_is_nothing_to_suggest_and_exits_0() -> TestResult {
+    let tmp = config_home()?;
+    let o = prefs(tmp.path(), &["suggest"], "", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("nothing to suggest yet"), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn a_write_that_fails_records_nothing_and_exits_nonzero() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    // `accepted` is recorded only after the write succeeded. The config folder is made
+    // read-only, so the prefs folder cannot be created and the write fails.
+    let tmp = config_home()?;
+    seed(tmp.path(), X264, AV1)?;
+    let dir = tmp.path().join("usenaut");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
+    let o = prefs(tmp.path(), &["suggest"], "y\n", true);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    let o = o?;
+    assert_ne!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(!video_path(tmp.path()).exists());
+    assert!(verdicts(tmp.path())?.is_empty(), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn all_lists_every_key_with_its_verdict_and_date_and_asks_nothing() -> TestResult {
+    let tmp = config_home()?;
+    let h = history(tmp.path())?;
+    h.record_verdict("codec:h264>av1", Verdict::Rejected)?;
+    h.record_verdict("resolution:720p>1080p", Verdict::Accepted)?;
+    let o = prefs(tmp.path(), &["suggest", "--all"], "y\n", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("codec:h264>av1"), "{}", o.out);
+    assert!(o.out.contains("rejected"), "{}", o.out);
+    assert!(o.out.contains("resolution:720p>1080p"), "{}", o.out);
+    assert!(o.out.contains("accepted"), "{}", o.out);
+    assert!(!o.out.contains("Apply this?"), "{}", o.out);
+    let today = &h.verdicts()?[0].2[..10];
+    assert!(o.out.contains(today), "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn all_with_no_answers_says_so() -> TestResult {
+    let tmp = config_home()?;
+    let o = prefs(tmp.path(), &["suggest", "--all"], "", true)?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("no suggestions answered yet"), "{}", o.out);
     Ok(())
 }
