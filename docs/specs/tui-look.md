@@ -14,7 +14,9 @@ release are always on screen, and the dropped rows are counted by reason. A glan
 a pick is wrong, or when a release outside the user's preferences is worth taking anyway
 (`P-1214-the-tui-shows-its-reasons-so-the-human-can-overrule`, pending).
 
-What Usenaut does is unchanged. This plan changes how it looks.
+What Usenaut does is unchanged. This plan changes how it looks. It also cuts the README
+to a tl;dr a person will read, and moves the detail agents need to `docs/reference.md`
+(`P-1214-the-readme-is-a-short-tl-dr-and-detail-lives-in-agent-docs`, pending).
 
 ## The look
 
@@ -168,6 +170,7 @@ The header line says the segments and the rate cap from `config.toml`. Under it:
 - A live dig screen while the search runs. The steps still print as lines during the search;
   the dig screen draws them afterwards, from `Session::steps()`.
 - A TUI for `search`, `why`, `doctor` or `prefs`.
+- Changing `--help` text or any flag.
 - Mouse support, theming options and `NO_COLOR`.
 - The MCP server (`docs/specs/tui-and-mcp.md`, still held).
 
@@ -183,6 +186,11 @@ The header line says the segments and the rate cap from `config.toml`. Under it:
 - Below 120 columns the shortlist stacks (asked).
 - The dropped histogram needs a read-only count in core (asked).
 - Demo order: shortlist, dig, season, dock (asked).
+- The README becomes a tl;dr of 200 lines or fewer. The status and roadmap sections are
+  removed, and the language is tightened (asked).
+- Flag lists live only in `--help`, and the other detail moves to `docs/reference.md` for
+  agents (asked; `P-1214-the-readme-is-a-short-tl-dr-and-detail-lives-in-agent-docs`,
+  pending).
 - The look is settled on real terminal renders before tasks are written (asked). Try its
   save colour captures for the human to compare by eye
   (`P-1214-a-ui-plan-is-agreed-on-real-terminal-renders`, pending).
@@ -197,7 +205,9 @@ The header line says the segments and the rate cap from `config.toml`. Under it:
     no file with the shortlist chain.
   - The season screen shows no folder: the season model does not carry one, and adding it
     would make TL-04 edit `cmd/get.rs`.
-  - The README update rides the last task rather than being a task of its own.
+  - The README is its own task (TL-06), because a rewrite of this size is too much to fold
+    into the dock task's review.
+  - The roadmap is not moved anywhere: the specs and `make tasks` already track open work.
   - The dock's cap is the limit that applies: `--limit-rate` over `bandwidth_limit`.
   - A RAR pick's landing zone is the final folder, not the `.partial` folder the volumes
     download to.
@@ -222,13 +232,14 @@ The header line says the segments and the rate cap from `config.toml`. Under it:
 | TL-02 | Dropped panel and list | TL-01 | the DROPPED panel counts reasons, the header says `N dropped`, and `d` lists the dropped rows |
 | TL-03 | Dig screen | TL-02 | `get "transformers revenge of the fallen"`, then `t`, shows the rail, the step cards, telemetry and the surfaced row |
 | TL-04 | Season screen | TL-01 | `get "babylon 5 s05"` shows plan cards with bars and the episode map |
-| TL-05 | Dock screen and README | TL-03, TL-04 | the download shows tiles, gauges and the landing zone. The README shows the new screens |
+| TL-05 | Dock screen | TL-03, TL-04 | the download shows tiles, gauges and the landing zone |
+| TL-06 | A README a person will read | TL-05 | `wc -l README.md` is 200 or fewer, with no status or roadmap; `docs/reference.md` holds the detail, and AGENTS.md points to it |
 
 - TL-01 comes first, because it builds `theme.rs`.
 - TL-02 and TL-03 chain, because they share `shortlist.rs` and `cmd/get.rs`.
 - TL-04 touches only `season.rs` and its own tests, so it runs beside TL-02 and TL-03.
-- TL-05 runs last. It shares `cmd/get.rs` and core's `get/mod.rs` with TL-02 and TL-03,
-  and its README text describes every screen.
+- TL-05 shares `cmd/get.rs` and core's `get/mod.rs` with TL-02 and TL-03.
+- TL-06 runs last, because the README describes every screen.
 
 No task is plumbing-only.
 
