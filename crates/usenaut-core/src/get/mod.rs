@@ -909,7 +909,7 @@ impl Usenaut {
         if ranking.candidates.is_empty() {
             // A limit that leaves nothing is not applied: the list stays as it was.
             found.request.overrides = before;
-            session.note(format!("nothing matched \"{}\"; kept the list", text));
+            session.note(nothing_matched_note(text));
             return;
         }
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
@@ -1233,4 +1233,9 @@ fn shown_row(scored: &Scored) -> ShownRow {
         name: scored.candidate.name().to_owned(),
         score: scored.score,
     }
+}
+
+/// The note a refine leaves when nothing matched `text` and the list was kept.
+pub fn nothing_matched_note(text: &str) -> String {
+    format!("nothing matched \"{text}\"; kept the list")
 }
