@@ -3219,6 +3219,16 @@ mod shortlist_view {
         kebab_as: &str,
         advice: Option<serde_json::Value>,
     ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        session_refined(kebab_as, advice, None, None)
+    }
+
+    /// As [`session_with`], then refined by `refine` when there is one.
+    fn session_refined(
+        kebab_as: &str,
+        advice: Option<serde_json::Value>,
+        refine: Option<&str>,
+        prefs: Option<&str>,
+    ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let (page, _) = fixture_with(&server.uri(), 1, Some(kebab_as))?;
@@ -3275,6 +3285,10 @@ mod shortlist_view {
         } else {
             None
         };
+        if let Some(prefs) = prefs {
+            std::fs::create_dir_all(dir.join("prefs"))?;
+            std::fs::write(dir.join("prefs/video.toml"), prefs)?;
+        }
         let secrets = Secrets::load(&dir, &env)?;
         let deps = Deps::production(
             &config,
@@ -3293,7 +3307,15 @@ mod shortlist_view {
         let Started::Single(session) = started else {
             return Err("expected a single session".into());
         };
-        Ok(*session)
+        let mut session = *session;
+        if let Some(text) = refine {
+            rt.block_on(app.act(
+                &mut session,
+                usenaut_core::get::Action::Refine(text.to_owned()),
+                Arc::new(|_| {}),
+            ))?;
+        }
+        Ok(session)
     }
 
     #[test]
@@ -3340,6 +3362,80 @@ mod shortlist_view {
             "{:?}",
             model.banners
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_carries_the_dropped_rows_their_reasons_and_the_counts() -> TestResult {
+        // The refine drops the 2160p Kebab row, whose name holds U+202E and ESC.
+        let session = session_refined("-Ke\\u202ebab\\u001bX", None, Some("no 2160p"), None)?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
+        assert_eq!(model.dropped, session.dropped().len());
+        assert_eq!(model.dropped_rows.len(), model.dropped);
+        let counts: Vec<(String, usize)> = session.dropped_reasons();
+        assert_eq!(model.dropped_reasons, counts);
+        let kebab = model
+            .dropped_rows
+            .iter()
+            .find(|r| r.name.contains("Ke?bab?X"))
+            .ok_or("the dropped Kebab row")?;
+        assert!(kebab.reasons.iter().any(|r| r == "excluded by request"));
+        for row in &model.dropped_rows {
+            assert!(!row.name.contains(['\u{202e}', '\u{1b}']), "{}", row.name);
+        }
+        // Each is named as the same row of the ranking: name and extension.
+        for (view, dropped) in model.dropped_rows.iter().zip(session.dropped()) {
+            let c = &dropped.candidate;
+            assert!(view.name.starts_with(&c.row.name[..4]), "{}", view.name);
+            if c.archive.is_none() {
+                assert!(view.name.ends_with(&c.row.extension), "{}", view.name);
+            }
+            assert_eq!(view.reasons, dropped.reasons);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wanted_language_code_with_a_bidi_override_reaches_the_dropped_reasons_cleaned()
+    -> TestResult {
+        // An unknown code stands for itself in `no <code> audio`, so prefs text can reach it.
+        let session = session_refined(
+            "-Kebab",
+            None,
+            None,
+            Some("[language]\naudio = [\"x\\u202ey\"]\n"),
+        )?;
+        assert!(
+            session
+                .dropped_reasons()
+                .iter()
+                .any(|(r, _)| r.contains('\u{202e}')),
+            "the raw reason holds the override: {:?}",
+            session.dropped_reasons()
+        );
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
+        assert!(
+            model
+                .dropped_reasons
+                .iter()
+                .any(|(r, _)| r == "no x?y audio"),
+            "{:?}",
+            model.dropped_reasons
+        );
+        assert!(
+            model
+                .dropped_rows
+                .iter()
+                .any(|d| d.reasons.iter().any(|r| r == "no x?y audio")),
+            "{:?}",
+            model.dropped_rows
+        );
+        for (r, _) in &model.dropped_reasons {
+            assert!(!r.contains('\u{202e}'), "{r}");
+        }
+        for d in &model.dropped_rows {
+            assert!(d.reasons.iter().all(|r| !r.contains('\u{202e}')));
+        }
         Ok(())
     }
 

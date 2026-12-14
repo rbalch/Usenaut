@@ -10,6 +10,7 @@ use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
 use super::detail::{render_detail, why_title};
+use super::dropped::{PANEL_HEIGHT, render_dropped_list, render_dropped_panel};
 use super::input::{InputOutcome, LineInput, on_input_key};
 use super::theme::{self, component_colour};
 use super::{KeyCode, KeyEvent, PartView, RowView, ShortlistModel};
@@ -25,6 +26,10 @@ pub struct ViewState {
     pub pane: u16,
     /// The refine line, while it is open.
     pub refine: Option<LineInput>,
+    /// Is the dropped list in WHY's place?
+    pub dropped_open: bool,
+    /// How far the dropped list is scrolled.
+    pub dropped_scroll: u16,
 }
 
 /// What a key did.
@@ -41,10 +46,11 @@ pub enum KeyOutcome {
 }
 
 /// The key bar's keys and what they do.
-const KEYS: [(&str, &str); 7] = [
+const KEYS: [(&str, &str); 8] = [
     ("↑↓", "move"),
     ("enter", "get it"),
     ("w", "why"),
+    ("d", "dropped"),
     ("m", "more"),
     ("/", "refine"),
     ("t", "steps"),
@@ -67,6 +73,8 @@ const LIST_PERCENT: u16 = 58;
 const LIST_MIN: u16 = 8;
 /// The lines a panel's border takes.
 const BORDER: u16 = 2;
+/// The inner lines WHY keeps before the DROPPED panel is left out.
+const WHY_MIN: u16 = 3;
 /// Cells of the score bar's penalty zone, and the points one cell stands for.
 const PENALTY_CELLS: usize = 10;
 const POINTS_PER_CELL: i32 = 4;
@@ -139,17 +147,33 @@ fn split(body: Rect) -> (Rect, Rect) {
     }
 }
 
-/// Lines the WHY panel has inside its border on a screen `width` by `height`.
+/// The right column's two panels: WHY, and the DROPPED panel at its bottom when the column has
+/// the lines for it and for WHY's three inner ones.
+fn right_column(column: Rect) -> (Rect, Option<Rect>) {
+    if column.height < PANEL_HEIGHT + BORDER + WHY_MIN {
+        return (column, None);
+    }
+    let [why, dropped] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(PANEL_HEIGHT)]).areas(column);
+    (why, Some(dropped))
+}
+
+/// Lines the WHY panel has inside its border on a screen `width` by `height`; the dropped list,
+/// which takes its place, is as tall.
 pub fn pane_height(model: &ShortlistModel, state: &ViewState, width: u16, height: u16) -> u16 {
     let chrome = chrome(model, state, Rect::new(0, 0, width, height));
-    split(chrome.body).1.height.saturating_sub(BORDER)
+    right_column(split(chrome.body).1)
+        .0
+        .height
+        .saturating_sub(BORDER)
 }
 
 /// Draw the screen with the cursor on row `state.selected`.
 pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
     let chrome = chrome(model, state, frame.area());
     theme::header(frame, chrome.header, &clean(&model.command), stats(model));
-    let (list, why) = split(chrome.body);
+    let (list, right) = split(chrome.body);
+    let (why, dropped) = right_column(right);
     let [list, steps] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(match steps_height(model, state) {
@@ -165,13 +189,20 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
         frame.render_widget(block, steps);
         frame.render_widget(Paragraph::new(steps_text(&model.steps)), inner);
     }
-    let selected = model.rows.get(state.selected);
-    let title = selected.map_or_else(|| "WHY".to_owned(), why_title);
-    let block = theme::panel(&title);
-    let inner = block.inner(why);
-    frame.render_widget(block, why);
-    if let Some(row) = selected {
-        render_detail(frame, inner, row, &model.bar, state);
+    if state.dropped_open {
+        render_dropped_list(frame, why, model, state.dropped_scroll);
+    } else {
+        let selected = model.rows.get(state.selected);
+        let title = selected.map_or_else(|| "WHY".to_owned(), why_title);
+        let block = theme::panel(&title);
+        let inner = block.inner(why);
+        frame.render_widget(block, why);
+        if let Some(row) = selected {
+            render_detail(frame, inner, row, &model.bar, state);
+        }
+    }
+    if let Some(area) = dropped {
+        render_dropped_panel(frame, area, model);
     }
 
     let text = |lines: &[String]| {
@@ -194,13 +225,18 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
     theme::key_bar(frame, chrome.keys, &KEYS);
 }
 
-/// The header's stats: how many were ranked, the bar and how many meet it, the good 4K rows.
+/// The header's stats: how many were ranked and dropped, the bar and how many meet it, the good 4K rows.
 fn stats(model: &ShortlistModel) -> Vec<Span<'static>> {
     let dim = Style::new().fg(theme::DIM);
     let good = Style::new().fg(theme::RESOLUTION);
     let mut spans = vec![
         Span::styled(model.of.to_string(), good.add_modifier(Modifier::BOLD)),
         Span::styled(" ranked  ", dim),
+        Span::styled(
+            model.dropped.to_string(),
+            Style::new().fg(theme::PENALTY).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" dropped  ", dim),
         Span::styled("bar ", dim),
         Span::styled(clean(&model.bar), Style::new().fg(theme::AUDIO)),
         Span::raw("  "),
@@ -410,7 +446,7 @@ fn fit(spans: Vec<Span<'static>>, width: usize, background: Option<Color>) -> Li
 }
 
 /// The cells one character takes on screen.
-fn cells(c: char) -> usize {
+pub(super) fn cells(c: char) -> usize {
     Span::raw(c.to_string()).width()
 }
 
@@ -418,13 +454,16 @@ fn cells(c: char) -> usize {
 pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOutcome {
     let selected = state.selected;
     let last = model.rows.len().saturating_sub(1);
-    // A cursor move closes an open explanation: it only ever shows for the row it describes.
+    // A cursor move closes an open explanation or dropped list: the explanation only ever shows
+    // for the row it describes, and the list shares its place.
     let moved = |row: usize| {
-        if state.explaining {
+        if state.explaining || state.dropped_open {
             KeyOutcome::View(ViewState {
                 selected: row,
                 explaining: false,
                 scroll: 0,
+                dropped_open: false,
+                dropped_scroll: 0,
                 ..state.clone()
             })
         } else {
@@ -474,23 +513,34 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
         KeyCode::Char('x' | 'w') if selected < model.rows.len() => {
             KeyOutcome::Act(Action::Explain(selected))
         }
+        KeyCode::Char('d') if state.dropped_open => view(&|s| s.dropped_open = false),
+        KeyCode::Char('d') if model.dropped > 0 => view(&|s| {
+            s.explaining = false;
+            s.scroll = 0;
+            s.dropped_open = true;
+            s.dropped_scroll = 0;
+        }),
         KeyCode::Char('m') => KeyOutcome::Act(Action::More),
         KeyCode::Char('t') => view(&|s| s.steps_open = !s.steps_open),
+        KeyCode::PageDown if state.dropped_open => {
+            let furthest = u16::try_from(model.dropped_rows.len().saturating_sub(drawn(state)))
+                .unwrap_or(u16::MAX);
+            view(&|s| s.dropped_scroll = s.dropped_scroll.saturating_add(PAGE).min(furthest))
+        }
+        KeyCode::PageUp if state.dropped_open => {
+            view(&|s| s.dropped_scroll = s.dropped_scroll.saturating_sub(PAGE))
+        }
         KeyCode::PageDown if state.explaining => {
             // The last line the pane can scroll to: what it clamps to when drawn, in the lines
             // it was drawn with.
-            let drawn = if state.pane == 0 {
-                EXPLAINED
-            } else {
-                state.pane
-            };
+            let drawn = drawn(state);
             let furthest = model.rows.get(selected).map_or(0, |r| {
-                u16::try_from(r.breakdown.len().saturating_sub(usize::from(drawn)))
-                    .unwrap_or(u16::MAX)
+                u16::try_from(r.breakdown.len().saturating_sub(drawn)).unwrap_or(u16::MAX)
             });
             view(&|s| s.scroll = s.scroll.saturating_add(PAGE).min(furthest))
         }
         KeyCode::PageUp if state.explaining => view(&|s| s.scroll = s.scroll.saturating_sub(PAGE)),
+        KeyCode::Esc if state.dropped_open => view(&|s| s.dropped_open = false),
         KeyCode::Esc if state.steps_open => view(&|s| s.steps_open = false),
         KeyCode::Esc if state.explaining => view(&|s| {
             s.explaining = false;
@@ -499,6 +549,15 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
         KeyCode::Char('q' | 's') | KeyCode::Esc => KeyOutcome::Act(Action::Skip),
         _ => KeyOutcome::Ignored,
     }
+}
+
+/// The lines the pane was last drawn with, or the lines taken for it before a draw has said.
+fn drawn(state: &ViewState) -> usize {
+    usize::from(if state.pane == 0 {
+        EXPLAINED
+    } else {
+        state.pane
+    })
 }
 
 /// The cursor's first row: the preselected one, else the first.
@@ -539,7 +598,7 @@ pub(super) fn clean(text: &str) -> String {
 }
 
 /// `text` cut to `width` cells, ending in `…` when anything was cut.
-fn truncate(text: &str, width: usize) -> String {
+pub(super) fn truncate(text: &str, width: usize) -> String {
     if text.chars().map(cells).sum::<usize>() <= width {
         return text.to_owned();
     }

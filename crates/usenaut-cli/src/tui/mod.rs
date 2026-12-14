@@ -4,6 +4,7 @@
 
 pub mod detail;
 pub mod dialog;
+pub mod dropped;
 pub mod input;
 pub mod progress;
 pub mod season;
@@ -49,6 +50,13 @@ pub struct RowView {
     pub preselected: bool,
 }
 
+/// One dropped row as the dropped list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedView {
+    pub name: String,
+    pub reasons: Vec<String>,
+}
+
 /// What the shortlist screen shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShortlistModel {
@@ -68,4 +76,10 @@ pub struct ShortlistModel {
     pub met: usize,
     pub of: usize,
     pub good_4k: usize,
+    /// How many rows the hard filter dropped.
+    pub dropped: usize,
+    /// Each reason and how many dropped rows carry it, most common first.
+    pub dropped_reasons: Vec<(String, usize)>,
+    /// The dropped rows themselves, in the ranking's order.
+    pub dropped_rows: Vec<DroppedView>,
 }

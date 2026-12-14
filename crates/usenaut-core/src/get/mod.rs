@@ -316,6 +316,27 @@ impl Session {
         self.search.climb.as_ref()?.provenance.get(hash)
     }
 
+    /// Every row the hard filter dropped from the whole ranking, in the ranking's order.
+    pub fn dropped(&self) -> &[crate::rank::Dropped] {
+        &self.search.ranking.dropped
+    }
+
+    /// Each reason a row was dropped for, with how many dropped rows carry it, most common
+    /// first and alphabetical among equals. A row with two reasons counts under both.
+    pub fn dropped_reasons(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for reason in self.dropped().iter().flat_map(|d| &d.reasons) {
+            *counts.entry(reason.as_str()).or_default() += 1;
+        }
+        let mut counts: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(reason, n)| (reason.to_owned(), n))
+            .collect();
+        // BTreeMap order is by reason, and the sort is stable: equal counts stay alphabetical.
+        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        counts
+    }
+
     /// What the whole ranking says about the bar.
     pub fn bar_report(&self) -> &BarReport {
         &self.search.report
