@@ -31,6 +31,7 @@ use crate::history::{
     self, ChoiceRecord, DownloadRecord, History, MediaKind, PickedBy, PreviousDownload, ShownRow,
 };
 use crate::ladder::{self, Case, Climb, LLM_OFFLINE, Provenance, RowSource, Step, StepReport};
+use crate::learn;
 use crate::llm::{Advice, AdviceSource, LlmClient, RulesOnlyReason, Tripping, advise};
 use crate::metadata::tmdb::{Tmdb, TmdbSetup};
 use crate::metadata::tvmaze::Tvmaze;
@@ -1037,7 +1038,12 @@ impl Usenaut {
             picked_by: by,
         };
         let choice_id = match history.record_choice(&choice) {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                if choice.overrode {
+                    self.nudge(history);
+                }
+                Some(id)
+            }
             Err(e) => {
                 session.history_warning = Some(e.to_string());
                 None
@@ -1065,6 +1071,14 @@ impl Usenaut {
         };
         if let Err(e) = history.record_download(&download) {
             session.history_warning = Some(e.to_string());
+        }
+    }
+
+    /// After an override is recorded: one note when it completes a pattern the user has not
+    /// answered. Reading history can fail; that sends no note and never fails the get.
+    pub(crate) fn nudge(&self, history: &History) {
+        if let (Some(sink), Some(note)) = (&self.notes, learn::nudge(history, &self.prefs)) {
+            sink(note);
         }
     }
 

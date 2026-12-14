@@ -593,8 +593,14 @@ impl Run<'_> {
         let session = self.session;
         let at = history::now_utc();
         let choice = *locked(&self.choice).get_or_insert_with(|| {
-            match history.record_choice(&self.choice_record(&at)) {
-                Ok(id) => Some(id),
+            let record = self.choice_record(&at);
+            match history.record_choice(&record) {
+                Ok(id) => {
+                    if record.overrode {
+                        self.app.nudge(history);
+                    }
+                    Some(id)
+                }
                 Err(e) => {
                     *locked(&self.warning) = Some(e.to_string());
                     None

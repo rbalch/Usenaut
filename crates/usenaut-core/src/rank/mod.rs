@@ -18,6 +18,7 @@ use crate::request::Request;
 
 pub use archive::{ArchiveSet, Grouped, group_sets, rank_archive_rows, rank_sets};
 pub use bar::{BarReport, Grade, bar_report, effective_bar, grade};
+pub(crate) use candidate::codec_from_tag;
 pub(crate) use candidate::repost_key;
 pub use candidate::{Candidate, candidates};
 use filter::{TITLE_MISMATCH, year_part};

@@ -116,6 +116,27 @@ fn rig_llm(
     extra: &str,
     llm: Option<Arc<dyn LlmClient>>,
 ) -> Result<Rig, Box<dyn Error>> {
+    rig_prefs(
+        metadata,
+        search,
+        backend,
+        transport,
+        extra,
+        llm,
+        VideoPrefs::defaults()?,
+    )
+}
+
+/// As `rig_llm`, with the video `prefs`.
+fn rig_prefs(
+    metadata: impl Into<Arc<FakeMetadata>>,
+    search: Arc<FakeSearch>,
+    backend: Arc<dyn SearchBackend>,
+    transport: Arc<dyn Transport>,
+    extra: &str,
+    llm: Option<Arc<dyn LlmClient>>,
+    prefs: VideoPrefs,
+) -> Result<Rig, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let config = Config::from_toml_str(&format!(
         "[downloads]\ntv = \"{}/tv\"\n{extra}",
@@ -134,7 +155,7 @@ fn rig_llm(
     let app = Usenaut::new(
         config,
         secrets,
-        VideoPrefs::defaults()?,
+        prefs,
         Deps {
             search: backend,
             transport,
@@ -718,6 +739,95 @@ async fn one_choice_is_recorded_per_season_pick_with_the_plans_as_the_shortlist(
     assert_ne!(c.shown[0].score, c.shown[1].score, "{:?}", c.shown);
     assert_eq!(c.margin, Some(c.shown[0].score - c.shown[1].score));
     assert_eq!(c.top, c.shown[0]);
+    Ok(())
+}
+
+/// A B5 season get picking plan `picked_index` with `seeded` earlier overrides of the HEVC plan
+/// over the H.264 one in history: the `Usenaut noticed` notes it sent.
+async fn noticed_after_pick(
+    seeded: u32,
+    picked_index: usize,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    // The release of plan 2 is HEVC and plan 0's is H.264: with the two ranked apart in the
+    // prefs, picking the HEVC plan three times is a pattern worth a nudge.
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = Arc::new(FakeSearch::by_query(vec![(
+        "babylon 5 s05",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]));
+    let mut prefs = VideoPrefs::defaults()?;
+    prefs.quality.codecs = ["h264", "hevc"]
+        .map(|c| usenaut_core::prefs::CodecTier::One(c.to_owned()))
+        .to_vec();
+    let r = rig_prefs(
+        babylon5(),
+        search.clone(),
+        search,
+        transport,
+        "",
+        None,
+        prefs,
+    )?;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let Rig { app, search, tmp } = r;
+    let r = Rig {
+        app: app.with_notes(Arc::new(move |line| {
+            if let Ok(mut lines) = sink.lock() {
+                lines.push(line);
+            }
+        })),
+        search,
+        tmp,
+    };
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let (top, picked) = (s.plans[0].summary.clone(), s.plans[2].summary.clone());
+    let h = r.history()?;
+    for n in 1..=seeded {
+        let row = |name: &str| usenaut_core::history::ShownRow {
+            name: name.to_owned(),
+            score: 50,
+        };
+        h.record_choice(&usenaut_core::history::ChoiceRecord {
+            at: format!("2026-12-0{n} 10:00"),
+            request: "earlier".to_owned(),
+            shown: vec![row(&top), row(&picked)],
+            picked_rank: 1,
+            overrode: true,
+            top: row(&top),
+            margin: Some(1),
+            clear_winner: false,
+            on_clear_winner: usenaut_core::config::OnClearWinner::Ask,
+            authorisation: Authorisation::Asked,
+            picked_by: PickedBy::Typed,
+        })?;
+    }
+    let report = pick(s, &r, picked_index, false).await?;
+    assert!(!report.interrupted);
+    let lines = seen.lock().map_err(|_| "poisoned")?.clone();
+    Ok(lines
+        .into_iter()
+        .filter(|l| l.starts_with("Usenaut noticed:"))
+        .collect())
+}
+
+#[tokio::test]
+async fn an_episode_get_whose_override_completes_a_pattern_sends_the_nudge() -> TestResult {
+    let noticed = noticed_after_pick(2, 2).await?;
+    assert_eq!(
+        noticed.len(),
+        1,
+        "once per get, not per episode: {noticed:?}"
+    );
+    assert!(noticed[0].contains("3 times you picked"), "{}", noticed[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_get_that_is_not_an_override_sends_no_nudge() -> TestResult {
+    // Three earlier overrides already make the pattern; picking the top plan says nothing.
+    let noticed = noticed_after_pick(3, 0).await?;
+    assert!(noticed.is_empty(), "{noticed:?}");
     Ok(())
 }
 

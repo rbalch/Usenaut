@@ -210,7 +210,7 @@ fn resolution_from_width(xres: u32) -> u16 {
 }
 
 /// A video codec tag as the parser normalises it (`AVC1` is H.264, `H265` is HEVC).
-pub(super) fn codec_from_tag(tag: &str) -> Option<Codec> {
+pub(crate) fn codec_from_tag(tag: &str) -> Option<Codec> {
     match tag.to_ascii_lowercase().as_str() {
         "av1" => Some(Codec::Av1),
         "hevc" | "h265" | "x265" => Some(Codec::Hevc),
