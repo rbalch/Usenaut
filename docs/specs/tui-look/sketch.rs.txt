@@ -1,0 +1,343 @@
+//! Throwaway layout sketches for the Usenaut TUI polish plan. Sketch data, not live.
+use std::{env, thread, time::Duration};
+
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Gauge, Paragraph},
+};
+
+const RES: Color = Color::Green;
+const SRC: Color = Color::Cyan;
+const CODEC: Color = Color::Blue;
+const SIZE: Color = Color::Magenta;
+const AUDIO: Color = Color::Yellow;
+const PEN: Color = Color::Red;
+const DIM: Color = Color::DarkGray;
+
+struct Rel {
+    rank: u8,
+    score: i32,
+    name: &'static str,
+    res: &'static str,
+    meta: &'static str,
+    parts: &'static [(Color, i32, &'static str)],
+}
+
+const ROWS: &[Rel] = &[
+    Rel { rank: 1, score: 51, name: "Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv", res: "2160p", meta: "hevc · web-dl · kebab",
+        parts: &[(RES, 40, "resolution 2160p"), (SRC, 18, "source web-dl"), (CODEC, 10, "codec hevc"), (SIZE, 20, "size 8.3 GiB/h, web-dl band 3–10"), (PEN, -40, "hdr DV, no fallback"), (AUDIO, 3, "audio Atmos")] },
+    Rel { rank: 2, score: 37, name: "Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv", res: "1080p", meta: "h264 · no source · ildragonero2",
+        parts: &[(RES, 27, "resolution 1080p"), (SRC, 0, "source none"), (CODEC, 10, "codec h264")] },
+    Rel { rank: 3, score: 13, name: "Dune - Part two.avi", res: "720p", meta: "xvid · no source · no group",
+        parts: &[(RES, 13, "resolution 720p"), (SRC, 0, "source none"), (CODEC, 0, "codec xvid, not listed")] },
+];
+
+const DROPPED: &[(&str, u16)] = &[("title mismatch", 21), ("runtime", 13), ("sample", 7), ("blocked src ts", 2)];
+
+fn panel(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(DIM).add_modifier(Modifier::BOLD)))
+}
+
+/// Score as a stacked bar: penalties left of a zero axis, positive parts to its right.
+fn score_bar(parts: &[(Color, i32, &str)], neg_cells: usize) -> Vec<Span<'static>> {
+    let per = 4;
+    let neg: i32 = parts.iter().filter(|p| p.1 < 0).map(|p| -p.1).sum();
+    let n = (neg / per) as usize;
+    let mut v = vec![Span::raw(" ".repeat(neg_cells.saturating_sub(n)))];
+    if n > 0 {
+        v.push(Span::styled("░".repeat(n), Style::new().fg(PEN)));
+    }
+    v.push(Span::styled("│", Style::new().fg(DIM)));
+    for &(c, val, _) in parts.iter().filter(|p| p.1 > 0) {
+        let k = ((val + per / 2) / per).max(1) as usize;
+        v.push(Span::styled("█".repeat(k), Style::new().fg(c)));
+    }
+    v
+}
+
+fn header(f: &mut Frame, a: Rect, cmd: &str, right: Vec<Span<'static>>) {
+    let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(46)]).areas(a);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ◢ USENAUT ", Style::new().fg(RES).add_modifier(Modifier::BOLD)),
+            Span::styled(cmd.to_string(), Style::new().fg(DIM)),
+        ])),
+        l,
+    );
+    f.render_widget(Paragraph::new(Line::from(right)).right_aligned(), r);
+}
+
+fn keys(f: &mut Frame, a: Rect, ks: &[(&str, &str)]) {
+    let mut v = vec![Span::raw(" ")];
+    for (k, d) in ks {
+        v.push(Span::styled(k.to_string(), Style::new().fg(RES).add_modifier(Modifier::BOLD)));
+        v.push(Span::styled(format!(" {d}   "), Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(v)).style(Style::new().add_modifier(Modifier::REVERSED).fg(Color::Reset)), a);
+    // reverse looks heavy; redraw plain on a dim rule instead
+    f.render_widget(Paragraph::new(Line::from(Vec::<Span>::new())), a);
+    let mut v2 = vec![Span::raw(" ")];
+    for (k, d) in ks {
+        v2.push(Span::styled(k.to_string(), Style::new().fg(RES).add_modifier(Modifier::BOLD)));
+        v2.push(Span::styled(format!(" {d}   "), Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(v2)), a);
+}
+
+fn shortlist_keys(f: &mut Frame, a: Rect) {
+    keys(f, a, &[("↑↓", "move"), ("enter", "get it"), ("w", "why"), ("d", "dropped"), ("m", "more"), ("/", "refine"), ("t", "steps"), ("q", "abort")]);
+}
+
+fn stats() -> Vec<Span<'static>> {
+    vec![
+        Span::styled("3", Style::new().fg(RES).bold()), Span::styled(" ranked  ", Style::new().fg(DIM)),
+        Span::styled("43", Style::new().fg(PEN).bold()), Span::styled(" dropped  ", Style::new().fg(DIM)),
+        Span::styled("bar ", Style::new().fg(DIM)), Span::styled("1080p ", Style::new().fg(AUDIO)),
+        Span::styled("2/3 ", Style::new().fg(RES)),
+    ]
+}
+
+fn why_lines(r: &Rel) -> Vec<Line<'static>> {
+    let mut v: Vec<Line> = r.parts.iter().map(|&(c, val, t)| {
+        let (s, vc) = if val < 0 { (format!("{:>4}", format!("−{}", -val)), PEN) } else if val == 0 { (format!("{:>4}", "0"), DIM) } else { (format!("{:>4}", format!("+{val}")), Color::Reset) };
+        Line::from(vec![Span::styled(s, Style::new().fg(vc).bold()), Span::raw(" "), Span::styled("■", Style::new().fg(c)), Span::raw(format!(" {t}"))])
+    }).collect();
+    v.push(Line::from(vec![Span::styled(format!("{:>4}", format!("={}", r.score)), Style::new().fg(RES).bold()), Span::styled("   total", Style::new().fg(DIM))]));
+    v.push(Line::raw(""));
+    v.push(Line::from(vec![Span::styled("found by ", Style::new().fg(DIM)), Span::raw("\"dune part two\" (step 1, title)")]));
+    v.push(Line::from(vec![Span::styled("meets bar ", Style::new().fg(DIM)), Span::styled("yes", Style::new().fg(RES)), Span::styled("  good 4K ", Style::new().fg(DIM)), Span::styled("yes", Style::new().fg(RES))]));
+    v.push(Line::from(vec![Span::styled("llm ", Style::new().fg(DIM)), Span::styled("off (--no-llm)", Style::new().fg(DIM))]));
+    v
+}
+
+fn dropped(f: &mut Frame, a: Rect) {
+    let b = panel("43 DROPPED · top reasons");
+    let inner = b.inner(a);
+    f.render_widget(b, a);
+    let max = DROPPED.iter().map(|d| d.1).max().unwrap_or(1);
+    let barw = inner.width.saturating_sub(22) as u16;
+    let lines: Vec<Line> = DROPPED.iter().map(|(t, n)| {
+        let w = (barw * n / max).max(1) as usize;
+        Line::from(vec![Span::raw(format!("{t:<15}")), Span::styled("▆".repeat(w), Style::new().fg(PEN)), Span::styled(format!(" {n}"), Style::new().fg(DIM))])
+    }).collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn legend() -> Line<'static> {
+    let mut v = vec![Span::raw(" ")];
+    for (c, t) in [(RES, "resolution"), (SRC, "source"), (CODEC, "codec"), (SIZE, "size/h"), (AUDIO, "audio")] {
+        v.push(Span::styled("■ ", Style::new().fg(c)));
+        v.push(Span::styled(format!("{t}  "), Style::new().fg(DIM)));
+    }
+    v.push(Span::styled("░ ", Style::new().fg(PEN)));
+    v.push(Span::styled("penalty", Style::new().fg(DIM)));
+    Line::from(v)
+}
+
+/// A: list left, WHY + dropped stacked on the right.
+fn shortlist_side(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "get \"dune part two\" · step 1 of the ladder", stats());
+    let [left, right] = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+    let b = panel("SHORTLIST");
+    let inner = b.inner(left);
+    f.render_widget(b, left);
+    let mut lines = vec![legend(), Line::raw("")];
+    for r in ROWS {
+        let sel = r.rank == 1;
+        let mark = if sel { Span::styled("▌", Style::new().fg(RES)) } else { Span::raw(" ") };
+        let mut l1 = vec![mark.clone(), Span::styled(format!("{} ", r.rank), Style::new().fg(DIM)), Span::styled(if r.rank == 1 { "★" } else { " " }, Style::new().fg(AUDIO)), Span::styled(format!("{:>3} ", r.score), Style::new().bold())];
+        l1.extend(score_bar(r.parts, 10));
+        // File size as a right-aligned column with a bar scaled to the largest row.
+        let (size, gib) = match r.rank { 1 => ("23.0 GiB", 23.0f32), 2 => ("3.0 GiB", 3.0), _ => ("4.2 GiB", 4.2) };
+        let max_gib = 23.0f32;
+        let bw = 12usize;
+        let fill = ((gib / max_gib) * bw as f32).round().max(1.0) as usize;
+        let used: usize = l1.iter().map(|s| s.content.chars().count()).sum();
+        let tail = bw + 1 + 9 + 1;
+        l1.push(Span::raw(" ".repeat((inner.width as usize).saturating_sub(used + tail))));
+        l1.push(Span::styled("▬".repeat(fill), Style::new().fg(SIZE)));
+        l1.push(Span::styled("▬".repeat(bw - fill), Style::new().fg(DIM)));
+        l1.push(Span::styled(format!(" {size:>9} "), Style::new().fg(SIZE).bold()));
+        let mut l2 = vec![mark.clone(), Span::raw("      ")];
+        let name_style = if sel { Style::new().bold() } else { Style::new() };
+        l2.push(Span::styled(r.name, name_style));
+        let l3 = vec![mark, Span::raw("      "), Span::styled(format!("{} ", r.res), Style::new().fg(if r.res == "720p" { DIM } else { RES })), Span::styled(r.meta, Style::new().fg(DIM))];
+        let bg = if sel { Style::new().bg(Color::Black) } else { Style::new() };
+        lines.push(Line::from(l1).style(bg));
+        lines.push(Line::from(l2).style(bg));
+        lines.push(Line::from(l3).style(bg));
+        lines.push(Line::raw(""));
+    }
+    // The selected card's background spans the whole row, not just the text.
+    let sel_idx = ROWS.iter().position(|r| r.rank == 1).unwrap_or(0) as u16;
+    let card = Rect { y: inner.y + 2 + sel_idx * 4, height: 3, ..inner };
+    f.render_widget(Block::new().style(Style::new().bg(Color::Black)), card);
+    f.render_widget(Paragraph::new(lines), inner);
+    let [w, d] = Layout::vertical([Constraint::Fill(1), Constraint::Length(6)]).areas(right);
+    let b = panel("WHY #1 · kebab 2160p web-dl");
+    let inner = b.inner(w);
+    f.render_widget(b, w);
+    f.render_widget(Paragraph::new(why_lines(&ROWS[0])), inner);
+    dropped(f, d);
+    shortlist_keys(f, k);
+}
+
+/// B: full-width table with a bar column, WHY | dropped underneath.
+fn shortlist_stacked(f: &mut Frame) {
+    let [h, list, bottom, k] = Layout::vertical([Constraint::Length(1), Constraint::Length(9), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "get \"dune part two\" · step 1 of the ladder", stats());
+    let b = panel("SHORTLIST");
+    let inner = b.inner(list);
+    f.render_widget(b, list);
+    let mut lines = vec![Line::from(Span::styled("    #  pts  score, part by part                 release                                                          res", Style::new().fg(DIM)))];
+    for r in ROWS {
+        let sel = r.rank == 1;
+        let mut v = vec![if sel { Span::styled(" ▶ ", Style::new().fg(RES)) } else { Span::raw("   ") }, Span::styled(format!("{} ", r.rank), Style::new().fg(DIM)), Span::styled(if r.rank == 1 { "★" } else { " " }, Style::new().fg(AUDIO)), Span::styled(format!("{:>3}  ", r.score), Style::new().bold())];
+        let bar = score_bar(r.parts, 10);
+        let used: usize = bar.iter().map(|s| s.content.chars().count()).sum();
+        v.extend(bar);
+        v.push(Span::raw(" ".repeat(36usize.saturating_sub(used))));
+        v.push(Span::raw(format!("{:<64} ", r.name)));
+        v.push(Span::styled(r.res, Style::new().fg(if r.res == "720p" { DIM } else { RES })));
+        let st = if sel { Style::new().bg(Color::Black).bold() } else { Style::new() };
+        lines.push(Line::from(v).style(st));
+    }
+    lines.push(Line::raw(""));
+    lines.push(legend());
+    f.render_widget(Paragraph::new(lines), inner);
+    let [w, d] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(bottom);
+    let b = panel("WHY #1 · kebab 2160p web-dl");
+    let inner = b.inner(w);
+    f.render_widget(b, w);
+    f.render_widget(Paragraph::new(why_lines(&ROWS[0])), inner);
+    let [d1, _] = Layout::vertical([Constraint::Length(6), Constraint::Fill(1)]).areas(d);
+    dropped(f, d1);
+    shortlist_keys(f, k);
+}
+
+fn dig(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "get \"transformers revenge of the fallen\" · digging", vec![Span::styled("step 1 empty · descending until something meets ", Style::new().fg(DIM)), Span::styled("1080p ", Style::new().fg(AUDIO))]);
+    let [gauge, steps, tele] = Layout::horizontal([Constraint::Length(16), Constraint::Fill(1), Constraint::Length(36)]).areas(body);
+    let g = |d: &str, node: &str, c: Color, s: &str| Line::from(vec![Span::styled(format!("{d:>7} "), Style::new().fg(DIM)), Span::styled(node.to_string(), Style::new().fg(c)), Span::styled(format!(" {s}"), Style::new().fg(c).bold())]);
+    let rail = |c: Color| Line::from(vec![Span::raw("        "), Span::styled("┃", Style::new().fg(c))]);
+    let mut gl = vec![Line::raw(""), g("0 m", "◯", RES, "1")];
+    for _ in 0..6 { gl.push(rail(RES)); }
+    gl.push(g("−1 km", "◉", RES, "2a"));
+    for _ in 0..6 { gl.push(rail(DIM)); }
+    gl.push(g("−2 km", "◯", DIM, "2b"));
+    for _ in 0..6 { gl.push(rail(DIM)); }
+    gl.push(g("−5 km", "◯", DIM, "3"));
+    f.render_widget(Paragraph::new(gl), gauge);
+    let [s1, s2, s3, s4] = Layout::vertical([Constraint::Length(4), Constraint::Length(7), Constraint::Length(4), Constraint::Length(4)]).areas(steps);
+    let card = |f: &mut Frame, a: Rect, t: &str, c: Color, lines: Vec<Line<'static>>| {
+        let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(c)).title(Span::styled(format!(" {t} "), Style::new().fg(c).bold()));
+        let i = b.inner(a);
+        f.render_widget(b, a);
+        f.render_widget(Paragraph::new(lines), i);
+    };
+    let row = |l: &str, r: Span<'static>, dim: bool| Line::from(vec![Span::styled(format!("{l:<52}"), if dim { Style::new().fg(DIM) } else { Style::new() }), r]);
+    card(f, s1, "STEP 1 · your words", DIM, vec![row("\"transformers revenge of the fallen\"", Span::styled("0 candidates", Style::new().fg(PEN)), false)]);
+    card(f, s2, "STEP 2a · TMDB's other titles · STRUCK", RES, vec![
+        row("\"transformers 2 2009\"", Span::styled("4 new · 1 meets ✔", Style::new().fg(RES)), false),
+        row("\"transformers 2 revenge of the fallen 2009\"", Span::styled("0 new", Style::new().fg(DIM)), true),
+        row("\"transformers ii revenge of the fallen 2009\"", Span::styled("0 new", Style::new().fg(DIM)), true),
+        row("\"transformers 2009\"", Span::styled("0 new", Style::new().fg(DIM)), true),
+    ]);
+    card(f, s3, "STEP 2b · LLM phrases · not needed", DIM, vec![Line::styled("skipped: 2a met the bar", Style::new().fg(DIM))]);
+    card(f, s4, "STEP 3 · RAR sets · not needed", DIM, vec![Line::styled("skipped: 2a met the bar", Style::new().fg(DIM))]);
+    let [t1, t2] = Layout::vertical([Constraint::Length(8), Constraint::Length(6)]).areas(tele);
+    let kv = |k: &str, v: Span<'static>| Line::from(vec![Span::styled(format!("{k:<22}"), Style::new().fg(DIM)), v]);
+    let b = panel("TELEMETRY");
+    let i = b.inner(t1);
+    f.render_widget(b, t1);
+    f.render_widget(Paragraph::new(vec![kv("queries fired", Span::raw("5")), kv("rows ranked", Span::raw("4")), kv("rows dropped", Span::styled("297", Style::new().fg(PEN))), kv("meets 1080p", Span::styled("1", Style::new().fg(RES))), kv("good 4K", Span::styled("none", Style::new().fg(DIM)))]), i);
+    card(f, t2, "SURFACED ★ 37", RES, vec![Line::styled("Transformers 2 - Die Rache.mp4", Style::new().bold()), Line::styled("1080p · h264 · 4.2 GiB", Style::new().fg(DIM)), Line::styled("via TMDB alternative title", Style::new().fg(DIM))]);
+    keys(f, k, &[("enter", "see the shortlist"), ("t", "steps"), ("q", "abort")]);
+}
+
+fn docking(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "get \"dune part two\" · docking", vec![Span::styled("8 segments · cap 40 MB/s · resumable ", Style::new().fg(DIM))]);
+    let [title, bar, tiles, land, _] = Layout::vertical([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Fill(1)]).areas(body);
+    f.render_widget(Paragraph::new(vec![Line::raw(""), Line::from(vec![Span::raw(" "), Span::styled("Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv", Style::new().bold())]), Line::styled(" ★ 51 · 2160p · hevc · web-dl · 23.0 GiB", Style::new().fg(DIM))]), title);
+    let b = panel("PROGRESS");
+    f.render_widget(Gauge::default().block(b).gauge_style(Style::new().fg(RES).bg(Color::Black)).ratio(0.63).label("14.6 / 23.0 GiB · 63%"), bar);
+    let ts = Layout::horizontal([Constraint::Fill(1); 4]).split(tiles);
+    for (i, (t, big, c, small)) in [("FETCHED", "14.6 GiB", RES, "of 23.0 · 63%"), ("RATE", "38.4 MB/s", Color::Reset, "under the 40 MB/s cap"), ("ETA", "3 m 55 s", Color::Reset, "ctrl-c keeps the .part"), ("FILES", "1 / 1", Color::Reset, "plus 0 sisters")].into_iter().enumerate() {
+        let b = panel(t);
+        let inner = b.inner(ts[i]);
+        f.render_widget(b, ts[i]);
+        f.render_widget(Paragraph::new(vec![Line::styled(big, Style::new().fg(c).add_modifier(Modifier::BOLD)), Line::styled(small, Style::new().fg(DIM))]).centered(), inner);
+    }
+    let b = panel("LANDING ZONE");
+    let i = b.inner(land);
+    f.render_widget(b, land);
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("~/Downloads/movies/", Style::new().fg(DIM)), Span::raw("Dune Part Two (2024)/"), Span::styled("Dune Part Two (2024).mkv", Style::new().fg(RES))])), i);
+    keys(f, k, &[("ctrl-c", "stop, resume later")]);
+}
+
+fn season(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "get \"babylon 5 s05\" · season plan", vec![Span::styled("Babylon 5 (1993) · s05 · 22 episodes via TVmaze ", Style::new().fg(DIM))]);
+    let [plans, map] = Layout::horizontal([Constraint::Length(44), Constraint::Fill(1)]).areas(body);
+    let pl = [("grpm DVD h264", 22, 0), ("grpn + 4 filled", 18, 4), ("GRPO 1080p hevc", 4, 18), ("GRPO 1080p hevc (re-post)", 1, 21)];
+    let rows = Layout::vertical([Constraint::Length(4); 4]).split(plans);
+    for (i, (name, m, fl)) in pl.into_iter().enumerate() {
+        let sel = i == 1;
+        let b = Block::bordered().border_type(if sel { BorderType::Thick } else { BorderType::Rounded }).border_style(Style::new().fg(if sel { RES } else { DIM }));
+        let inner = b.inner(rows[i]);
+        f.render_widget(b, rows[i]);
+        let cnt = if m == 22 { Span::styled("22/22", Style::new().fg(RES)) } else { Span::styled(format!("{m}/22"), Style::new().fg(if sel { AUDIO } else { DIM })) };
+        let w = inner.width as usize;
+        let gm = m * w / 22;
+        f.render_widget(Paragraph::new(vec![
+            Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(DIM)), Span::raw(format!("{name:<w$}", w = w - 8)), cnt]),
+            Line::from(vec![Span::styled("━".repeat(gm), Style::new().fg(RES)), Span::styled("━".repeat(w - gm), Style::new().fg(if fl > 0 { AUDIO } else { DIM }))]),
+        ]), inner);
+    }
+    let [title, grid, leg, sum] = Layout::vertical([Constraint::Length(1), Constraint::Length(16), Constraint::Length(1), Constraint::Length(3)]).areas(map);
+    f.render_widget(Paragraph::new(Line::styled(" PLAN 2 · EPISODE MAP", Style::new().fg(DIM).bold())), title);
+    let filled = [5, 11, 12, 19];
+    let rws = Layout::vertical([Constraint::Length(4); 4]).split(grid);
+    for r in 0..4 {
+        let cols = Layout::horizontal([Constraint::Fill(1); 6]).split(rws[r]);
+        for c in 0..6 {
+            let n = r * 6 + c + 1;
+            if n > 22 { continue; }
+            let fil = filled.contains(&n);
+            let col = if fil { AUDIO } else { RES };
+            let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(col));
+            let i = b.inner(cols[c]);
+            f.render_widget(b, cols[c]);
+            f.render_widget(Paragraph::new(vec![Line::styled(format!("E{n:02}"), Style::new().fg(col).bold()), Line::styled(if fil { "filled 720p" } else { "grpn" }, Style::new().fg(DIM))]), i);
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled(" ■ ", Style::new().fg(RES)), Span::styled("one release (grpn)   ", Style::new().fg(DIM)), Span::styled("■ ", Style::new().fg(AUDIO)), Span::styled("filled from ranking   ", Style::new().fg(DIM)), Span::styled("▢ ", Style::new().fg(PEN)), Span::styled("missing", Style::new().fg(DIM))])), leg);
+    let b = panel("SUMMARY");
+    let i = b.inner(sum);
+    f.render_widget(b, sum);
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("18", Style::new().fg(RES).bold()), Span::raw(" matched   "), Span::styled("4", Style::new().fg(AUDIO).bold()), Span::raw(" diverged   "), Span::styled("0", Style::new().fg(DIM).bold()), Span::raw(" missing      "), Span::styled("tv/Babylon 5 (1993)/Season 05/", Style::new().fg(DIM))])), i);
+    keys(f, k, &[("↑↓ 1-4", "plan"), ("enter", "get all 22"), ("w", "why"), ("q", "abort")]);
+}
+
+fn main() {
+    let which = env::args().nth(1).unwrap_or_default();
+    let mut t = ratatui::init();
+    t.draw(|f| match which.as_str() {
+        "a" => shortlist_side(f),
+        "b" => shortlist_stacked(f),
+        "dig" => dig(f),
+        "dock" => docking(f),
+        _ => season(f),
+    }).unwrap();
+    thread::sleep(Duration::from_secs(4));
+    ratatui::restore();
+}
