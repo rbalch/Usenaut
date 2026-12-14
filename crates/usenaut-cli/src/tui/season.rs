@@ -1,15 +1,17 @@
-//! The season-plan screen: the ways to assemble a season, and the selected plan episode by episode.
+//! The season-plan screen: the ways to assemble a season as cards, and the selected plan as an
+//! episode map, one tile per episode.
 
 use std::collections::BTreeMap;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyModifiers;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::shortlist::clean;
+use super::theme;
 use super::{KeyCode, KeyEvent};
 
 /// One episode of a plan as shown.
@@ -96,22 +98,78 @@ pub enum SeasonOutcome {
     Pick(usize),
     /// Toggle the explanation of this plan.
     Explain(usize),
-    /// The pane's new first line.
+    /// The pane's new first tile row, or first line while the explanation shows.
     Scroll(u16),
     Skip,
     Ignored,
 }
 
-/// Lines one PgUp or PgDn moves the pane.
+/// Tile rows (or explanation lines) one PgUp or PgDn moves the pane; the loop's clamp keeps the
+/// result in range.
 pub const SEASON_PAGE: u16 = 10;
 
-const HELP: &str = "j/k move · Enter pick · 1-9 pick · x explain · PgUp/PgDn scroll · q skip";
-const MARKER: &str = "▶ ";
+const KEYS: [(&str, &str); 5] = [
+    ("↑↓", "plan"),
+    ("enter", "get it"),
+    ("1-9", "pick"),
+    ("w", "why"),
+    ("q", "quit"),
+];
 const ELLIPSIS: char = '…';
-/// Lines the pane keeps, whatever the table asks for.
-const PANE_MIN: u16 = 3;
-/// Columns of the table beside the summary: the marker, the number column and the spacing.
-const SUMMARY_FIXED: usize = 6;
+/// Columns of the plan cards when the screen is wide.
+const CARD_WIDTH: u16 = 44;
+/// Lines of one card, borders included.
+const CARD_HEIGHT: u16 = 4;
+/// The least the cards shrink to, and the most the map panel is given before they do.
+const CARD_MIN: u16 = 20;
+const MAP_WIDE: u16 = 50;
+/// Columns and lines of one tile, borders included, and the most tiles in a row.
+const TILE_WIDTH: u16 = 10;
+const TILE_HEIGHT: u16 = 4;
+/// The least lines a tile shows: its top edge and its label.
+const TILE_MIN_HEIGHT: u16 = 2;
+const TILES_PER_ROW: u16 = 6;
+/// Lines of the legend and of the SUMMARY panel under the map.
+const LEGEND_HEIGHT: u16 = 1;
+const SUMMARY_HEIGHT: u16 = 3;
+
+/// The colour of an episode that comes from the plan's one release, one that was filled in from
+/// the ranking, one already had, and one missing.
+const RELEASE: Color = Color::Green;
+const FILLED: Color = Color::Yellow;
+/// The colour of the banners above the cards.
+const BANNER: Color = Color::Yellow;
+const HAVE: Color = Color::DarkGray;
+const MISSING: Color = Color::Red;
+
+/// How an episode of a plan stands, in the order that decides it when more than one fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Have,
+    Release,
+    Filled,
+    Missing,
+}
+
+impl Status {
+    fn colour(self) -> Color {
+        match self {
+            Status::Release => RELEASE,
+            Status::Filled => FILLED,
+            Status::Have => HAVE,
+            Status::Missing => MISSING,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Status::Release => "release",
+            Status::Filled => "filled",
+            Status::Have => "have",
+            Status::Missing => "missing",
+        }
+    }
+}
 
 /// Apply one key.
 pub fn on_season_key(
@@ -141,7 +199,7 @@ pub fn on_season_key(
                 SeasonOutcome::Ignored
             }
         }
-        KeyCode::Char('x') if selected < plans => SeasonOutcome::Explain(selected),
+        KeyCode::Char('x' | 'w') if selected < plans => SeasonOutcome::Explain(selected),
         KeyCode::PageDown => SeasonOutcome::Scroll(scroll.saturating_add(SEASON_PAGE)),
         KeyCode::PageUp => SeasonOutcome::Scroll(scroll.saturating_sub(SEASON_PAGE)),
         KeyCode::Char('q' | 's') | KeyCode::Esc => SeasonOutcome::Skip,
@@ -159,120 +217,374 @@ fn cut(text: &str, width: usize) -> String {
     out
 }
 
-/// The pane's lines for plan `plan`: `E01  <name>` with its marks, then the missing line.
-fn episode_lines(plan: &PlanView, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = plan
-        .episodes
-        .iter()
-        .map(|e| {
-            let head = format!("E{:02}  ", e.episode);
-            if e.name.is_empty() && e.already_have {
-                return format!("{head}(already have)");
-            }
-            let mut marks = String::new();
-            if !e.from_primary {
-                marks.push_str("  filled");
-            }
+/// Every episode of the plan, once, in episode order, with its status: the union of the planned
+/// episodes and the missing ones.
+fn statuses(plan: &PlanView) -> Vec<(u32, Status)> {
+    let mut by_episode: BTreeMap<u32, Status> = BTreeMap::new();
+    let mut put = |episode: u32, status: Status| {
+        by_episode
+            .entry(episode)
+            .and_modify(|s| *s = (*s).min(status))
+            .or_insert(status);
+    };
+    for e in &plan.episodes {
+        put(
+            e.episode,
             if e.already_have {
-                marks.push_str("  have");
-            }
-            let room = width
-                .saturating_sub(head.chars().count() + marks.chars().count())
-                .max(1);
-            format!("{head}{}{marks}", cut(&clean(&e.name), room))
-        })
-        .collect();
-    if !plan.missing.is_empty() {
-        let list: Vec<String> = plan.missing.iter().map(|n| format!("E{n:02}")).collect();
-        lines.push(format!("missing: {}", list.join(", ")));
+                Status::Have
+            } else if e.from_primary {
+                Status::Release
+            } else {
+                Status::Filled
+            },
+        );
     }
-    lines
+    for &episode in &plan.missing {
+        put(episode, Status::Missing);
+    }
+    by_episode.into_iter().collect()
 }
 
-/// Lines the table gets on a screen `height` lines tall: its header and every plan, less what
-/// would leave the pane under its minimum, and never under the header and one row.
-fn table_height(model: &SeasonModel, height: u16) -> u16 {
+/// How many episodes of `all` have `status`.
+fn count(all: &[(u32, Status)], status: Status) -> usize {
+    all.iter().filter(|(_, s)| *s == status).count()
+}
+
+/// The parts of the screen.
+struct Areas {
+    header: Rect,
+    banners: Rect,
+    cards: Rect,
+    map: Rect,
+    legend: Rect,
+    summary: Rect,
+    keys: Rect,
+}
+
+fn areas(model: &SeasonModel, area: Rect) -> Areas {
     let banners = u16::try_from(model.banners.len()).unwrap_or(u16::MAX);
-    let room = height.saturating_sub(banners).saturating_sub(1);
-    u16::try_from(model.plans.len() + 1)
-        .unwrap_or(u16::MAX)
-        .min(room.saturating_sub(PANE_MIN))
-        .max(2)
+    let [header, banners, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(banners),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    // The cards keep their width while the map panel keeps 50; below that they shrink, to 20.
+    let cards_width = if body.width.saturating_sub(CARD_WIDTH) >= MAP_WIDE {
+        CARD_WIDTH
+    } else {
+        body.width.saturating_sub(MAP_WIDE).max(CARD_MIN)
+    };
+    let [cards, right] =
+        Layout::horizontal([Constraint::Length(cards_width), Constraint::Fill(1)]).areas(body);
+    let [map, legend, summary] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(LEGEND_HEIGHT),
+        Constraint::Length(SUMMARY_HEIGHT),
+    ])
+    .areas(right);
+    Areas {
+        header,
+        banners,
+        cards,
+        map,
+        legend,
+        summary,
+        keys,
+    }
 }
 
-/// Lines the pane gets on a screen `height` lines tall: what is left under the banners, the table
-/// and the help line. The renderer's layout and the loop's scroll limit both read this.
-pub fn season_pane_height(model: &SeasonModel, height: u16) -> u16 {
-    let banners = u16::try_from(model.banners.len()).unwrap_or(u16::MAX);
-    height
-        .saturating_sub(banners)
-        .saturating_sub(table_height(model, height))
-        .saturating_sub(1)
+/// The map panel on a screen `width` by `height`, less its border: the area the tiles (or the
+/// explanation) fill. The renderer and the pane functions share this.
+fn map_inner(model: &SeasonModel, width: u16, height: u16) -> Rect {
+    let map = areas(model, Rect::new(0, 0, width, height)).map;
+    Block::bordered().inner(map)
 }
 
-/// How many lines the pane holds for plan `selected`: the explanation's, or the episodes' and the
-/// missing line.
-pub fn season_pane_len(model: &SeasonModel, selected: usize) -> usize {
+/// Tiles in a row of a map panel whose inside is `inner_width` columns: as many as fit, at least
+/// one, at most six.
+fn tiles_per_row(inner_width: u16) -> usize {
+    usize::from((inner_width / TILE_WIDTH).clamp(1, TILES_PER_ROW))
+}
+
+/// Tile rows (or, while the explanation shows, lines) the pane gets on a screen `height` lines
+/// tall. The renderer's layout and the loop's scroll limit both read this.
+pub fn season_pane_height(model: &SeasonModel, width: u16, height: u16) -> u16 {
+    let inner = map_inner(model, width, height).height;
+    if model.explanation.is_some() {
+        inner
+    } else {
+        tile_rows_fit(inner)
+    }
+}
+
+/// Tile rows that fit in `inner` lines: none when not even a tile's label and word do, else at
+/// least one (a row cut short loses its bottom edge).
+fn tile_rows_fit(inner: u16) -> u16 {
+    if inner < TILE_MIN_HEIGHT {
+        0
+    } else {
+        (inner / TILE_HEIGHT).max(1)
+    }
+}
+
+/// How many tile rows the map holds for plan `selected` on a screen `width` columns wide, or the
+/// explanation's lines while it shows.
+pub fn season_pane_len(model: &SeasonModel, selected: usize, width: u16) -> usize {
     match (&model.explanation, model.plans.get(selected)) {
         (Some(why), _) => why.len(),
-        (None, Some(plan)) => plan.episodes.len() + usize::from(!plan.missing.is_empty()),
+        (None, Some(plan)) => {
+            // The height does not change how many tiles fit in a row.
+            let per_row = tiles_per_row(map_inner(model, width, 0).width);
+            statuses(plan).len().div_ceil(per_row)
+        }
         (None, None) => 0,
     }
 }
 
-/// The furthest the pane can scroll on a screen `height` lines tall: its lines less the ones the
-/// drawn pane shows. The loop limits PgDn to this.
-pub fn season_scroll_limit(model: &SeasonModel, selected: usize, height: u16) -> u16 {
-    let furthest = season_pane_len(model, selected)
-        .saturating_sub(usize::from(season_pane_height(model, height)));
+/// The furthest the pane can scroll on a screen `width` columns wide and `height` lines tall: its
+/// rows less the ones the drawn pane shows, and 0 when the pane shows none. The loop limits PgDn
+/// to this.
+pub fn season_scroll_limit(model: &SeasonModel, selected: usize, width: u16, height: u16) -> u16 {
+    if season_pane_height(model, width, height) == 0 {
+        return 0;
+    }
+    let furthest = season_pane_len(model, selected, width)
+        .saturating_sub(usize::from(season_pane_height(model, width, height)));
     u16::try_from(furthest).unwrap_or(u16::MAX)
 }
 
-/// Draw the plans with the cursor on `selected`, and below them the selected plan's pane (or the
-/// explanation), scrolled by `scroll` lines and clamped at the end.
+/// Draw the plans as cards with the cursor on `selected`, and beside them the selected plan's
+/// episode map (or the explanation), scrolled by `scroll` tile rows (or lines), clamped at the end.
 pub fn render_season(frame: &mut Frame, model: &SeasonModel, selected: usize, scroll: u16) {
-    let area = frame.area();
-    let rows_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    let table_height = table_height(model, area.height);
-    let banners = rows_of(model.banners.len());
-    let [banner_area, table_area, pane_area, help_area] = Layout::vertical([
-        Constraint::Length(banners),
-        Constraint::Length(table_height),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let a = areas(model, frame.area());
+    let plan = model.plans.get(selected);
+    let all = plan.map(statuses).unwrap_or_default();
 
-    let text: Vec<String> = model.banners.iter().map(|l| clean(l)).collect();
-    frame.render_widget(Paragraph::new(text.join("\n")), banner_area);
+    let stats = vec![Span::styled(
+        format!("{} plans · {} episodes ", model.plans.len(), all.len()),
+        Style::new().fg(theme::DIM),
+    )];
+    theme::header(frame, a.header, "season plan", stats);
 
-    let width = usize::from(table_area.width);
-    let header =
-        Row::new(["#", "Plan"].map(Cell::from)).style(Style::new().add_modifier(Modifier::BOLD));
-    let body = model.plans.iter().map(|p| {
-        Row::new([
-            Cell::from(p.number.to_string()),
-            Cell::from(cut(&clean(&p.summary), width.saturating_sub(SUMMARY_FIXED))),
-        ])
-    });
-    let table = Table::new(body, [Constraint::Length(3), Constraint::Min(1)])
-        .header(header)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(MARKER);
-    let mut state = TableState::default().with_selected(Some(selected));
-    frame.render_stateful_widget(table, table_area, &mut state);
+    let banners: Vec<Line> = model
+        .banners
+        .iter()
+        .map(|b| Line::styled(clean(b), Style::new().fg(BANNER)))
+        .collect();
+    frame.render_widget(Paragraph::new(banners), a.banners);
 
-    let lines: Vec<String> = match (&model.explanation, model.plans.get(selected)) {
-        (Some(why), _) => why
+    render_cards(frame, a.cards, model, selected);
+
+    match (&model.explanation, plan) {
+        (Some(why), Some(plan)) => render_why(frame, a.map, plan.number, why, scroll),
+        (None, Some(plan)) => render_map(frame, a.map, plan.number, &all, scroll),
+        _ => frame.render_widget(theme::panel("EPISODE MAP"), a.map),
+    }
+    render_legend(frame, a.legend);
+    render_summary(frame, a.summary, &all);
+    theme::key_bar(frame, a.keys, &KEYS);
+}
+
+/// The summary's colour: green when every episode is the release's or already had, yellow when
+/// any was filled, dim otherwise.
+fn summary_colour(all: &[(u32, Status)]) -> Color {
+    if all.iter().any(|(_, s)| *s == Status::Filled) {
+        FILLED
+    } else if !all.is_empty()
+        && all
             .iter()
-            .map(|l| cut(&clean(l), usize::from(pane_area.width)))
-            .collect(),
-        (None, Some(plan)) => episode_lines(plan, usize::from(pane_area.width)),
-        (None, None) => Vec::new(),
+            .all(|(_, s)| matches!(s, Status::Release | Status::Have))
+    {
+        RELEASE
+    } else {
+        theme::DIM
+    }
+}
+
+/// The cards, as many as fit, the selected one in view.
+fn render_cards(frame: &mut Frame, area: Rect, model: &SeasonModel, selected: usize) {
+    let visible = usize::from((area.height / CARD_HEIGHT).max(1));
+    let first = (selected + 1).saturating_sub(visible);
+    for (slot, plan) in model.plans.iter().skip(first).take(visible).enumerate() {
+        let y = area.y.saturating_add(
+            u16::try_from(slot)
+                .unwrap_or(u16::MAX)
+                .saturating_mul(CARD_HEIGHT),
+        );
+        let rect = Rect::new(area.x, y, area.width, CARD_HEIGHT).intersection(area);
+        let chosen = first + slot == selected;
+        let block = Block::bordered()
+            .border_type(if chosen {
+                BorderType::Thick
+            } else {
+                BorderType::Rounded
+            })
+            .border_style(Style::new().fg(if chosen {
+                theme::RESOLUTION
+            } else {
+                theme::DIM
+            }));
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        let all = statuses(plan);
+        let number = format!("{} ", plan.number);
+        let room = usize::from(inner.width).saturating_sub(number.chars().count());
+        let first_line = Line::from(vec![
+            Span::styled(number, Style::new().fg(theme::DIM)),
+            Span::styled(
+                cut(&clean(&plan.summary), room),
+                Style::new().fg(summary_colour(&all)),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(vec![first_line, bar(&all, usize::from(inner.width))]),
+            inner,
+        );
+    }
+}
+
+/// A bar of `━` `width` cells wide, split in proportion to the episodes of each status, in the
+/// order release, filled, have, missing.
+fn bar(all: &[(u32, Status)], width: usize) -> Line<'static> {
+    let total = all.len();
+    if total == 0 {
+        return Line::default();
+    }
+    let mut spans = Vec::new();
+    let mut seen = 0;
+    let mut drawn = 0;
+    for status in [
+        Status::Release,
+        Status::Filled,
+        Status::Have,
+        Status::Missing,
+    ] {
+        seen += count(all, status);
+        let end = (seen * width + total / 2) / total;
+        if end > drawn {
+            spans.push(Span::styled(
+                "━".repeat(end - drawn),
+                Style::new().fg(status.colour()),
+            ));
+            drawn = end;
+        }
+    }
+    Line::from(spans)
+}
+
+/// The map panel: one tile per episode, six to a row at most, from tile row `scroll`.
+fn render_map(frame: &mut Frame, area: Rect, number: usize, all: &[(u32, Status)], scroll: u16) {
+    let title = format!("PLAN {number} · EPISODE MAP");
+    let block = theme::panel(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let per_row = tiles_per_row(inner.width);
+    let rows = all.len().div_ceil(per_row);
+    let fit = usize::from(tile_rows_fit(inner.height));
+    let first = usize::from(scroll).min(rows.saturating_sub(fit));
+    for (row, chunk) in all.chunks(per_row).enumerate().skip(first).take(fit) {
+        let y = step_from(inner.y, row - first, TILE_HEIGHT);
+        for (col, (episode, status)) in chunk.iter().enumerate() {
+            let x = step_from(inner.x, col, TILE_WIDTH);
+            let tile = Rect::new(x, y, TILE_WIDTH, TILE_HEIGHT).intersection(inner);
+            render_tile(frame, tile, *episode, *status);
+        }
+    }
+}
+
+/// `origin` plus `index` steps of `step`, saturating: a tile's line from its row, or its column
+/// from its place in the row.
+fn step_from(origin: u16, index: usize, step: u16) -> u16 {
+    origin.saturating_add(
+        u16::try_from(index)
+            .unwrap_or(u16::MAX)
+            .saturating_mul(step),
+    )
+}
+
+fn render_tile(frame: &mut Frame, area: Rect, episode: u32, status: Status) {
+    // A tile cut short by the panel's end loses its bottom edge, so its two lines still show.
+    let borders = if area.height < TILE_HEIGHT {
+        Borders::TOP | Borders::LEFT | Borders::RIGHT
+    } else {
+        Borders::ALL
     };
-    let furthest = lines.len().saturating_sub(usize::from(pane_area.height));
+    let block = Block::bordered()
+        .borders(borders)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(status.colour()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let label = Line::styled(
+        format!("E{episode:02}"),
+        Style::new()
+            .fg(status.colour())
+            .add_modifier(Modifier::BOLD),
+    );
+    let word = Line::styled(status.word(), Style::new().fg(theme::DIM));
+    frame.render_widget(Paragraph::new(vec![label, word]), inner);
+}
+
+/// The explanation in place of the map, cut to the panel and scrolled by lines.
+fn render_why(frame: &mut Frame, area: Rect, number: usize, why: &[String], scroll: u16) {
+    let title = format!("WHY PLAN {number}");
+    let block = theme::panel(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines: Vec<Line> = why
+        .iter()
+        .map(|l| Line::raw(cut(&clean(l), usize::from(inner.width))))
+        .collect();
+    let furthest = lines.len().saturating_sub(usize::from(inner.height));
     let first = u16::try_from(usize::from(scroll).min(furthest)).unwrap_or(u16::MAX);
-    let lines: Vec<Line> = lines.into_iter().map(Line::raw).collect();
-    frame.render_widget(Paragraph::new(lines).scroll((first, 0)), pane_area);
-    frame.render_widget(Paragraph::new(HELP), help_area);
+    frame.render_widget(Paragraph::new(lines).scroll((first, 0)), inner);
+}
+
+fn render_legend(frame: &mut Frame, area: Rect) {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, (colour, label)) in [
+        (RELEASE, "one release"),
+        (FILLED, "filled from ranking"),
+        (MISSING, "missing"),
+        (HAVE, "already have"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled("■ ", Style::new().fg(colour)));
+        spans.push(Span::styled(label, Style::new().fg(theme::DIM)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// SUMMARY: how many episodes matched the release, diverged, are missing and are already had.
+fn render_summary(frame: &mut Frame, area: Rect, all: &[(u32, Status)]) {
+    let block = theme::panel("SUMMARY");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut spans = Vec::new();
+    let mut part = |status: Status, label: &str| {
+        if !spans.is_empty() {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(
+            count(all, status).to_string(),
+            Style::new()
+                .fg(status.colour())
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(format!(" {label}")));
+    };
+    part(Status::Release, "matched");
+    part(Status::Filled, "diverged");
+    part(Status::Missing, "missing");
+    if count(all, Status::Have) > 0 {
+        part(Status::Have, "have");
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
 }

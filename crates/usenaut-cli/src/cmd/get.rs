@@ -551,12 +551,11 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
     let mut selected = 0;
     let mut scroll = 0;
     loop {
-        // The drawn frame's height: what the scroll limit must be worked out from.
-        let height = terminal
+        // The drawn frame's size: what the scroll limit must be worked out from.
+        let drawn = terminal
             .draw(|frame| render_season(frame, &model, selected, scroll))
             .map_err(on_terminal)?
-            .area
-            .height;
+            .area;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -579,7 +578,12 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
             }
             SeasonOutcome::Scroll(to) => {
                 // Not past what the pane, as drawn, can show: PgUp then moves what PgDn moved.
-                scroll = to.min(season_scroll_limit(&model, selected, height));
+                scroll = to.min(season_scroll_limit(
+                    &model,
+                    selected,
+                    drawn.width,
+                    drawn.height,
+                ));
             }
             SeasonOutcome::Skip => return Ok(None),
             SeasonOutcome::Ignored => {}
