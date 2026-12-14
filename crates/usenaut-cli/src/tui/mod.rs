@@ -4,6 +4,7 @@
 
 pub mod detail;
 pub mod dialog;
+pub mod dig;
 pub mod dropped;
 pub mod input;
 pub mod progress;
@@ -64,8 +65,8 @@ pub struct ShortlistModel {
     pub preselected: Option<usize>,
     pub banners: Vec<String>,
     pub report: Vec<String>,
-    /// The title ladder's step lines.
-    pub steps: Vec<String>,
+    /// The dig screen: the title ladder as a descent.
+    pub dig: DigModel,
     /// A one-line notice, such as `no more candidates`.
     pub status: Option<String>,
     /// The header's command: `get "<what was typed>"`.
@@ -82,4 +83,43 @@ pub struct ShortlistModel {
     pub dropped_reasons: Vec<(String, usize)>,
     /// The dropped rows themselves, in the ranking's order.
     pub dropped_rows: Vec<DroppedView>,
+}
+
+/// What became of one rung of the title ladder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RungState {
+    /// The rung that found the row on top of the page.
+    Struck,
+    /// The rung ran.
+    Ran,
+    /// The rung did not run, and why.
+    Skipped(String),
+    /// The ladder stopped before it: no report.
+    NotNeeded,
+}
+
+/// One rung of the dig screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RungView {
+    pub id: String,
+    pub depth: String,
+    pub state: RungState,
+    /// Each query's text, rows it added and rows among them that met the bar.
+    pub queries: Vec<(String, usize, usize)>,
+    /// Names read and ranks changed, for the name-rescue rung.
+    pub rescue: Option<(usize, usize)>,
+}
+
+/// What the dig screen shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DigModel {
+    pub rungs: Vec<RungView>,
+    pub queries: usize,
+    pub ranked: usize,
+    pub dropped: usize,
+    pub met: usize,
+    pub bar: String,
+    pub good_4k: usize,
+    /// Row 1's name, its score, and `<res> · <codec> · <size>`.
+    pub surfaced: Option<(String, i32, String)>,
 }

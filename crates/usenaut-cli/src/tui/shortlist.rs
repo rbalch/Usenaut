@@ -10,6 +10,7 @@ use usenaut_core::get::Action;
 use usenaut_core::history::PickedBy;
 
 use super::detail::{render_detail, why_title};
+use super::dig::render_dig;
 use super::dropped::{PANEL_HEIGHT, render_dropped_list, render_dropped_panel};
 use super::input::{InputOutcome, LineInput, on_input_key};
 use super::theme::{self, component_colour};
@@ -20,6 +21,7 @@ use super::{KeyCode, KeyEvent, PartView, RowView, ShortlistModel};
 pub struct ViewState {
     pub selected: usize,
     pub explaining: bool,
+    /// Is the dig screen showing in place of the shortlist?
     pub steps_open: bool,
     pub scroll: u16,
     /// Lines the detail pane was last drawn with; 0 until a draw has said.
@@ -58,8 +60,6 @@ const KEYS: [(&str, &str); 8] = [
 ];
 /// Lines the WHY panel is taken to have before a draw has said.
 const EXPLAINED: u16 = 14;
-/// The most step lines the steps panel shows.
-const STEPS_MAX: u16 = 6;
 /// Lines one PgUp or PgDn moves a long breakdown.
 const PAGE: u16 = 5;
 /// Where the refine input's cursor is.
@@ -90,14 +90,6 @@ const CARD_STRIDE: usize = CARD + 1;
 /// The legend and the blank under it.
 const LEGEND: usize = 2;
 const MARK: &str = "▌";
-
-fn steps_height(model: &ShortlistModel, state: &ViewState) -> u16 {
-    if state.steps_open {
-        u16::try_from(model.steps.len()).map_or(STEPS_MAX, |n| n.min(STEPS_MAX))
-    } else {
-        0
-    }
-}
 
 /// The screen's lines, top to bottom.
 struct Chrome {
@@ -170,25 +162,15 @@ pub fn pane_height(model: &ShortlistModel, state: &ViewState, width: u16, height
 
 /// Draw the screen with the cursor on row `state.selected`.
 pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
+    if state.steps_open {
+        render_dig(frame, model);
+        return;
+    }
     let chrome = chrome(model, state, frame.area());
     theme::header(frame, chrome.header, &clean(&model.command), stats(model));
     let (list, right) = split(chrome.body);
     let (why, dropped) = right_column(right);
-    let [list, steps] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(match steps_height(model, state) {
-            0 => 0,
-            n => n + BORDER,
-        }),
-    ])
-    .areas(list);
     render_list(frame, list, model, state);
-    if state.steps_open {
-        let block = theme::panel("STEPS");
-        let inner = block.inner(steps);
-        frame.render_widget(block, steps);
-        frame.render_widget(Paragraph::new(steps_text(&model.steps)), inner);
-    }
     if state.dropped_open {
         render_dropped_list(frame, why, model, state.dropped_scroll);
     } else {
@@ -486,6 +468,14 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
             InputOutcome::Cancel => view(&|s| s.refine = None),
         };
     }
+    // The dig screen is look-only: it closes, skips, or ignores the key.
+    if state.steps_open {
+        return match key.code {
+            KeyCode::Char('t') | KeyCode::Esc => view(&|s| s.steps_open = false),
+            KeyCode::Char('q' | 's') => KeyOutcome::Act(Action::Skip),
+            _ => KeyOutcome::Ignored,
+        };
+    }
     match key.code {
         KeyCode::Char('r' | '/') => view(&|s| s.refine = Some(LineInput::default())),
         KeyCode::Char('j') | KeyCode::Down => moved((selected + 1).min(last)),
@@ -521,7 +511,7 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
             s.dropped_scroll = 0;
         }),
         KeyCode::Char('m') => KeyOutcome::Act(Action::More),
-        KeyCode::Char('t') => view(&|s| s.steps_open = !s.steps_open),
+        KeyCode::Char('t') => view(&|s| s.steps_open = true),
         KeyCode::PageDown if state.dropped_open => {
             let furthest = u16::try_from(model.dropped_rows.len().saturating_sub(drawn(state)))
                 .unwrap_or(u16::MAX);
@@ -541,7 +531,6 @@ pub fn on_key(model: &ShortlistModel, state: &ViewState, key: KeyEvent) -> KeyOu
         }
         KeyCode::PageUp if state.explaining => view(&|s| s.scroll = s.scroll.saturating_sub(PAGE)),
         KeyCode::Esc if state.dropped_open => view(&|s| s.dropped_open = false),
-        KeyCode::Esc if state.steps_open => view(&|s| s.steps_open = false),
         KeyCode::Esc if state.explaining => view(&|s| {
             s.explaining = false;
             s.scroll = 0;
@@ -566,22 +555,6 @@ pub fn start(model: &ShortlistModel) -> ViewState {
         selected: model.preselected.unwrap_or(0),
         ..ViewState::default()
     }
-}
-
-/// The steps panel's lines: all of them, or all but the last few and a `… N more` line.
-fn steps_text(steps: &[String]) -> String {
-    let room = usize::from(STEPS_MAX);
-    if steps.len() <= room {
-        return steps
-            .iter()
-            .map(|l| clean(l))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    let shown = room - 1;
-    let mut lines: Vec<String> = steps.iter().take(shown).map(|l| clean(l)).collect();
-    lines.push(format!("{ELLIPSIS} {} more", steps.len() - shown));
-    lines.join("\n")
 }
 
 /// Control and format (bidi, zero-width) characters become `?`: a model built by hand can never put an escape on screen.

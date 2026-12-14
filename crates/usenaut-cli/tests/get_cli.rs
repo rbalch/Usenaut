@@ -3229,6 +3229,17 @@ mod shortlist_view {
         refine: Option<&str>,
         prefs: Option<&str>,
     ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
+        session_titled("dune part two", kebab_as, advice, refine, prefs)
+    }
+
+    /// As [`session_refined`], for a request that typed `title`.
+    fn session_titled(
+        title: &str,
+        kebab_as: &str,
+        advice: Option<serde_json::Value>,
+        refine: Option<&str>,
+        prefs: Option<&str>,
+    ) -> Result<usenaut_core::get::Session, Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let (page, _) = fixture_with(&server.uri(), 1, Some(kebab_as))?;
@@ -3302,8 +3313,7 @@ mod shortlist_view {
             llm,
         )?;
         let app = Usenaut::new(config, secrets, VideoPrefs::load(&dir)?, deps);
-        let started =
-            rt.block_on(app.start_get("dune part two", Authorisation::Asked, Arc::new(|_| {})))?;
+        let started = rt.block_on(app.start_get(title, Authorisation::Asked, Arc::new(|_| {})))?;
         let Started::Single(session) = started else {
             return Err("expected a single session".into());
         };
@@ -3521,7 +3531,7 @@ mod shortlist_view {
         assert_eq!(model.status.as_deref(), Some("sta?tus"));
         assert_eq!(model.command, "get \"ty?ped\"");
         assert_eq!(model.banners.last().map(String::as_str), Some("ban?ner"));
-        for line in model.report.iter().chain(&model.steps) {
+        for line in model.report.iter() {
             assert!(!hostile(line), "{line}");
         }
         assert!(
@@ -3529,6 +3539,64 @@ mod shortlist_view {
             "the report names the hostile release: {:?}",
             model.report
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_dig_model_names_the_struck_rung_the_dropped_count_and_the_surfaced_row() -> TestResult {
+        let session = session("-Kebab")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
+        let dig = usenaut_cli::cmd::get::dig_model(&session);
+        assert_eq!(dig, model.dig, "the shortlist model carries the same dig");
+        let struck: Vec<&str> = dig
+            .rungs
+            .iter()
+            .filter(|r| r.state == usenaut_cli::tui::RungState::Struck)
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(struck, ["1"], "row 1 came from the title: {:?}", dig.rungs);
+        assert!(!session.dropped().is_empty(), "the fixture drops rows");
+        assert_eq!(dig.dropped, session.dropped().len());
+        let first = &model.rows[0];
+        assert_eq!(
+            dig.surfaced,
+            Some((
+                first.name.clone(),
+                session.shortlist[0].score,
+                format!("{} · {} · {}", first.resolution, first.codec, first.size),
+            ))
+        );
+        assert!(session.shortlist[0].score > 0 && !first.name.is_empty());
+        let report = session.bar_report();
+        assert_eq!(
+            (dig.ranked, dig.met, dig.good_4k),
+            (report.of, report.met, report.good_4k.len())
+        );
+        assert_eq!(dig.bar, report.bar.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn the_dig_carries_each_step_query_and_a_typed_title_never_puts_a_control_character_in_one()
+    -> TestResult {
+        // Core's `query_text`/`normalise_title` splits every rung's query on each
+        // non-alphanumeric character, so the override and the escape never reach a step
+        // query; `printable_steps`'s unit test covers the cleaning itself.
+        let session = session_titled("dune\u{202e} part\u{1b} two", "-Kebab", None, None, None)?;
+        let queries: Vec<&str> = session
+            .steps()
+            .iter()
+            .filter_map(|s| s.query.as_deref())
+            .collect();
+        assert!(!queries.is_empty());
+        assert!(queries.iter().all(|q| !q.contains(['\u{202e}', '\u{1b}'])));
+        let dig = usenaut_cli::cmd::get::dig_model(&session);
+        let drawn: Vec<&str> = dig
+            .rungs
+            .iter()
+            .flat_map(|r| r.queries.iter().map(|q| q.0.as_str()))
+            .collect();
+        assert_eq!(drawn, queries);
         Ok(())
     }
 
@@ -3546,7 +3614,7 @@ mod shortlist_view {
     }
 
     #[test]
-    fn the_model_carries_the_breakdown_for_the_explained_row_only_the_steps_and_the_status()
+    fn the_model_carries_the_breakdown_for_the_explained_row_only_the_dig_and_the_status()
     -> TestResult {
         let mut session = session("-Kebab")?;
         session.explanation = Some(vec![
@@ -3568,12 +3636,10 @@ mod shortlist_view {
         );
         assert!(model.rows[0].breakdown.is_empty() && model.rows[2].breakdown.is_empty());
         assert_eq!(model.status.as_deref(), Some("no more candidates"));
-        assert_eq!(model.steps.len(), session.steps().len());
-        assert!(!model.steps.is_empty(), "the ladder ran");
-        let bar = session.bar_report().bar;
-        for (line, step) in model.steps.iter().zip(session.steps()) {
-            assert_eq!(*line, step.line(bar));
-        }
+        assert!(!session.steps().is_empty(), "the ladder ran");
+        let fired = session.steps().iter().filter(|s| s.query.is_some()).count();
+        assert_eq!(model.dig.queries, fired);
+        assert!(!model.dig.rungs.is_empty(), "the dig screen has its rungs");
         Ok(())
     }
 
