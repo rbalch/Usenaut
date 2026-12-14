@@ -4,15 +4,28 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
+use usenaut_core::config::Config;
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs_edit::{self, EditError, EditOp, Target};
 
 use super::get::Terminals;
+use super::llm;
+use super::search::printable;
 
 #[derive(Debug, ClapArgs)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct Args {
+    /// With a sentence: write without asking (required when input is not a terminal).
+    #[arg(long)]
+    yes: bool,
+    /// With a sentence: do not ask the LLM, and say how to use `prefs set` instead.
+    #[arg(long)]
+    no_llm: bool,
     #[command(subcommand)]
-    action: Action,
+    action: Option<Action>,
+    /// What you want, in plain English: "I've gone off 2160p".
+    #[arg(required = true)]
+    text: Vec<String>,
 }
 
 /// The files `prefs show` can print.
@@ -55,8 +68,9 @@ pub fn run(
         Err(e) => return fail(err, &e.to_string(), 1),
     };
     let result = match &args.action {
-        Action::Show { which } => show(&dir, *which, out),
-        Action::Set { yes, key, value } => set(&dir, *yes, key, value, input, terminals, out),
+        Some(Action::Show { which }) => show(&dir, *which, out),
+        Some(Action::Set { yes, key, value }) => set(&dir, *yes, key, value, input, terminals, out),
+        None => sentence(&dir, args, input, terminals, out, err),
     };
     match result {
         Ok(()) => 0,
@@ -86,10 +100,14 @@ impl From<EditError> for Stop {
             | EditError::UnknownKey(_)
             | EditError::NotInList { .. }
             | EditError::Invalid(_) => 2,
-            EditError::ChangedOnDisk(_) | EditError::Io(_) => 1,
+            EditError::ChangedOnDisk(_)
+            | EditError::Io(_)
+            | EditError::NothingToChange(_)
+            | EditError::LlmUnavailable => 1,
         };
         Self {
-            message: e.to_string(),
+            // A key or value the LLM named may carry control characters.
+            message: printable(&e.to_string()),
             code,
         }
     }
@@ -146,17 +164,95 @@ fn set(
         writeln!(out, "{key} already has that value: nothing to change")?;
         return Ok(());
     }
+    confirm_and_write(&proposals, yes, None, input, terminals, out)
+}
+
+/// `prefs <sentence>`: ask the LLM for typed edits, then show them and ask, as `set` does.
+fn sentence(
+    dir: &Path,
+    args: &Args,
+    input: &mut dyn BufRead,
+    terminals: Terminals,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    let text = args.text.join(" ");
+    // A prefs-level flag turns subcommand parsing off, so `prefs --yes set k v` arrives here
+    // as a sentence: say where the flag goes instead of asking the LLM about it.
+    let first = text.split_whitespace().next().unwrap_or("");
+    if matches!(first, "show" | "set" | "suggest") {
+        return Err(Stop {
+            message: format!(
+                "`prefs {first}` is a subcommand: put its options after it, as in usenaut prefs {first} …"
+            ),
+            code: 2,
+        });
+    }
+    // `--no-llm` asks nothing and writes nothing: say so before anything else.
+    if args.no_llm {
+        return Err(EditError::LlmUnavailable.into());
+    }
+    // Refuse before the slow LLM call, not after it.
+    if !args.yes && !terminals.input {
+        return Err(Stop {
+            message: "refusing to write without a terminal: pass --yes".to_owned(),
+            code: 2,
+        });
+    }
+    let config = Config::load(dir)
+        .map_err(|e| Stop {
+            message: e.to_string(),
+            code: 1,
+        })?
+        .llm;
+    let (llm, ask) = llm::client(&config, false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let asked =
+        runtime.block_on(ask.during(err, prefs_edit::from_text(llm.as_deref(), dir, &text)));
+    let edit = match asked {
+        Ok(edit) => edit,
+        Err(EditError::NothingToChange(summary)) => {
+            writeln!(out, "{}", printable(&summary))?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    confirm_and_write(
+        &edit.proposals,
+        args.yes,
+        Some(&edit.summary),
+        input,
+        terminals,
+        out,
+    )
+}
+
+/// Refuse without a terminal unless `yes`, show the summary and each diff, ask per file,
+/// then write.
+fn confirm_and_write(
+    proposals: &[prefs_edit::Proposal],
+    yes: bool,
+    summary: Option<&str>,
+    input: &mut dyn BufRead,
+    terminals: Terminals,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
     if !yes && !terminals.input {
         return Err(Stop {
             message: "refusing to write without a terminal: pass --yes".to_owned(),
             code: 2,
         });
     }
-    for proposal in &proposals {
+    if let Some(summary) = summary.filter(|s| !s.is_empty()) {
+        writeln!(out, "{}", printable(summary))?;
+    }
+    for proposal in proposals {
         write!(out, "{}", proposal.diff())?;
     }
     if !yes {
-        for proposal in &proposals {
+        for proposal in proposals {
             write!(out, "Write {}? [y/N] ", proposal.path.display())?;
             out.flush()?;
             let mut line = String::new();
@@ -167,8 +263,8 @@ fn set(
             }
         }
     }
-    prefs_edit::apply(&proposals)?;
-    for proposal in &proposals {
+    prefs_edit::apply(proposals)?;
+    for proposal in proposals {
         writeln!(out, "wrote {}", proposal.path.display())?;
     }
     Ok(())

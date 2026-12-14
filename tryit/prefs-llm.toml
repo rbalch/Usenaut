@@ -1,0 +1,10 @@
+# The LLM's canned answer to `usenaut prefs "I've gone off 2160p"` (TP-06), as a second routes
+# file: pass it after `--routes tryit/routes.toml`. TOML has no null, so `value`, `at` and `to`
+# are left out; they read as null.
+[llm.prefs_edit]
+summary = "stop preferring 2160p"
+
+[[llm.prefs_edit.ops]]
+op = "remove"
+key = "quality.resolutions"
+item = "2160p"

@@ -98,6 +98,10 @@ scores 16 and sits below ildragonero2. `--no-llm` asks nothing and shows no flag
 `[llm.<name>]` tables are added, and a table of the same name replaces), so a task can keep its
 canned answers in a file of its own. Any `[llm.<name>]` table answers the schema called `<name>`.
 
+`tryit/prefs-llm.toml` is a second routes file holding `[llm.prefs_edit]`, the LLM's answer to `usenaut prefs "I've gone off
+2160p"`: one `remove` op for `"2160p"` in `quality.resolutions`, summarised as `stop preferring 2160p`. Start the server with
+`--routes tryit/routes.toml --routes tryit/prefs-llm.toml`. Work on a copy of the config, since `prefs` writes the file.
+
 ## Driving the full-screen UI (tmux)
 
 `usenaut get` on a terminal opens a full-screen table, so a Try it for it needs a terminal. `tmux` is in the devShell:
