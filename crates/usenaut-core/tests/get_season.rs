@@ -1365,6 +1365,182 @@ async fn progress_is_for_the_whole_season_and_ends_complete() -> TestResult {
     Ok(())
 }
 
+/// Pick plan 0 with two files at a time and a transport that takes turns; every event seen.
+async fn interleaved_events() -> Result<(Vec<ProgressEvent>, Vec<String>, u64), Box<dyn Error>> {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()).reporting(vec![300, 700, 1000]));
+    let r = gap_rig(transport, "concurrent_files = 2\n")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let total: u64 = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| e.candidate.row.raw_size)
+        .sum();
+    let releases: Vec<String> = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| {
+            format!(
+                "E{:02} {}{}",
+                e.episode, e.candidate.row.name, e.candidate.row.extension
+            )
+        })
+        .collect();
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    Ok((events, releases, total))
+}
+
+#[tokio::test]
+async fn two_episodes_in_flight_are_two_named_entries() -> TestResult {
+    let (events, releases, _) = interleaved_events().await?;
+    let both = events
+        .iter()
+        .find(|e| e.files.len() == 2)
+        .ok_or_else(|| format!("no event lists two files: {events:?}"))?;
+    assert_eq!(both.files[0].name, releases[0], "{both:?}");
+    assert_eq!(both.files[1].name, releases[1], "{both:?}");
+    assert!(both.files[0].name.starts_with("E01 "));
+    assert!(both.files[1].name.starts_with("E02 "));
+    assert!(events.iter().all(|e| e.files.len() <= 2), "{events:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases, _) = interleaved_events().await?;
+    let lists = |e: &ProgressEvent, name: &str| e.files.iter().any(|f| f.name == name);
+    for name in &releases {
+        let first = events.iter().position(|e| lists(e, name));
+        let last = events.iter().rposition(|e| lists(e, name));
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(format!("{name} is never listed").into());
+        };
+        // One run of events, then gone for good, and never past the last event of all.
+        assert!(
+            events[first..=last].iter().all(|e| lists(e, name)),
+            "{name} comes back after it left"
+        );
+    }
+    // E01 is gone while a later episode is still listed.
+    let e01 = &releases[0];
+    let gone = events
+        .iter()
+        .position(|e| !lists(e, e01) && !e.files.is_empty())
+        .ok_or("E01 never leaves the list while others run")?;
+    assert!(events[gone].files.iter().all(|f| f.name != *e01));
+    // The last event has nothing in flight.
+    let last = events.last().ok_or("no events")?;
+    assert!(last.files.is_empty(), "{last:?}");
+    Ok(())
+}
+
+/// One episode at a time, the first fetch failing with `error`: every event of the pick.
+async fn events_after_a_first_failure(
+    error: CoreError,
+) -> Result<(Vec<ProgressEvent>, Vec<String>), Box<dyn Error>> {
+    let transport = Arc::new(FakeTransport::failing(vec![error]).reporting(vec![300, 700, 1000]));
+    let r = gap_rig(transport, "concurrent_files = 1\n")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let releases: Vec<String> = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| {
+            format!(
+                "E{:02} {}{}",
+                e.episode, e.candidate.row.name, e.candidate.row.extension
+            )
+        })
+        .collect();
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    Ok((events, releases))
+}
+
+/// The first episode ended without finishing: it is in no event once the second is running,
+/// and nothing is in flight at the end.
+fn assert_first_episode_left(events: &[ProgressEvent], releases: &[String]) -> TestResult {
+    let lists = |e: &ProgressEvent, name: &String| e.files.iter().any(|f| f.name == *name);
+    let second = events
+        .iter()
+        .position(|e| lists(e, &releases[1]))
+        .ok_or_else(|| format!("the second episode is never listed: {events:?}"))?;
+    assert!(
+        events[second..].iter().all(|e| !lists(e, &releases[0])),
+        "the first episode is still listed: {events:?}"
+    );
+    let last = events.last().ok_or("no events")?;
+    assert!(last.files.is_empty(), "{last:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases) = events_after_a_first_failure(CoreError::EasynewsRequest {
+        message: "down".to_owned(),
+    })
+    .await?;
+    assert_first_episode_left(&events, &releases)
+}
+
+#[tokio::test]
+async fn an_interrupted_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases) = events_after_a_first_failure(CoreError::Interrupted {
+        bytes_done: 0,
+        total: 1000,
+    })
+    .await?;
+    assert_first_episode_left(&events, &releases)
+}
+
+#[tokio::test]
+async fn the_overall_totals_are_what_they_were_without_per_file_entries() -> TestResult {
+    let (events, _, total) = interleaved_events().await?;
+    assert!(events.iter().all(|e| e.total == total), "{events:?}");
+    let last = events.last().ok_or("no events")?;
+    assert_eq!(last.bytes_done, total);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].bytes_done <= w[1].bytes_done),
+        "progress never goes backwards: {events:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn when_tvmaze_knows_no_such_show_the_names_come_from_the_request() -> TestResult {
     let metadata = Arc::new(FakeMetadata::no_match());
