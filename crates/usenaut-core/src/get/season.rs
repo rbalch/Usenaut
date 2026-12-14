@@ -16,7 +16,7 @@ use std::task::Poll;
 
 use super::sisters::{SisterKey, sister_key_with, uncertain_posters};
 use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
-use crate::download::{CancelHandle, FetchedFile, ProgressEvent, ProgressSink};
+use crate::download::{CancelHandle, FetchedFile, FileProgress, ProgressEvent, ProgressSink};
 use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
 use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
@@ -479,21 +479,76 @@ async fn join_all<'a>(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + 
 struct Aggregate {
     total: u64,
     sink: ProgressSink,
-    /// Each episode's bytes done and current rate.
-    files: Mutex<HashMap<u32, (u64, f64)>>,
+    /// Every episode started so far.
+    files: Mutex<HashMap<u32, Started>>,
+}
+
+/// One episode of the pick, once it has started.
+struct Started {
+    /// `E<nn> <release name>`: the release as `record()` stores it, not the name it is saved as.
+    name: String,
+    total: u64,
+    bytes_done: u64,
+    bytes_per_sec: f64,
+    /// Finished, failed or interrupted: it counts in the sums but is no longer in flight.
+    finished: bool,
 }
 
 impl Aggregate {
+    /// `episode` is about to be fetched: `name` is shown for it until it ends.
+    fn start(&self, episode: u32, name: String, total: u64) {
+        locked(&self.files).insert(
+            episode,
+            Started {
+                name,
+                total,
+                bytes_done: 0,
+                bytes_per_sec: 0.0,
+                finished: false,
+            },
+        );
+    }
+
     fn set(&self, episode: u32, bytes_done: u64, bytes_per_sec: f64) {
+        self.report(episode, Some((bytes_done, bytes_per_sec)), false);
+    }
+
+    /// `episode` is over. `bytes_done`, when given, is what it ended with: the whole file for a
+    /// success. A file that failed or was interrupted keeps the bytes it had.
+    fn finish(&self, episode: u32, bytes_done: Option<u64>) {
+        self.report(episode, bytes_done.map(|d| (d, 0.0)), true);
+    }
+
+    fn report(&self, episode: u32, now: Option<(u64, f64)>, finished: bool) {
         let mut files = locked(&self.files);
-        files.insert(episode, (bytes_done, bytes_per_sec));
-        let (done, rate) = files.values().fold((0_u64, 0.0), |(d, r), (fd, fr)| {
-            (d.saturating_add(*fd), r + fr)
+        if let Some(entry) = files.get_mut(&episode) {
+            if let Some((bytes_done, bytes_per_sec)) = now {
+                entry.bytes_done = bytes_done;
+                entry.bytes_per_sec = bytes_per_sec;
+            }
+            if finished {
+                entry.bytes_per_sec = 0.0;
+                entry.finished = true;
+            }
+        }
+        let (done, rate) = files.values().fold((0_u64, 0.0), |(d, r), f| {
+            (d.saturating_add(f.bytes_done), r + f.bytes_per_sec)
         });
+        let mut flying: Vec<(&u32, &Started)> = files.iter().filter(|(_, f)| !f.finished).collect();
+        flying.sort_by_key(|(episode, _)| **episode);
+        let in_flight = flying
+            .into_iter()
+            .map(|(_, f)| FileProgress {
+                name: f.name.clone(),
+                bytes_done: f.bytes_done,
+                total: f.total,
+            })
+            .collect();
         (self.sink)(ProgressEvent {
             bytes_done: done.min(self.total),
             total: self.total,
             bytes_per_sec: rate,
+            files: in_flight,
         });
     }
 }
@@ -554,6 +609,11 @@ impl Run<'_> {
         target.file = naming::unused_name(&target.dir, &target.file);
         let progress = Arc::clone(&self.progress);
         let episode = planned.episode;
+        progress.start(
+            episode,
+            format!("E{episode:02} {}{}", row.name, row.extension),
+            row.raw_size,
+        );
         let sink: ProgressSink =
             Arc::new(move |e| progress.set(episode, e.bytes_done, e.bytes_per_sec));
         let fetched = app
@@ -561,7 +621,7 @@ impl Run<'_> {
             .await;
         match fetched {
             Ok(file) => {
-                self.progress.set(episode, row.raw_size, 0.0);
+                self.progress.finish(episode, Some(row.raw_size));
                 self.record(planned, &file);
                 if planned.from_primary {
                     EpisodeOutcome::Saved(file.path)
@@ -574,13 +634,17 @@ impl Run<'_> {
             }
             Err(Error::Interrupted { bytes_done, total }) => {
                 self.interrupted.store(true, Ordering::SeqCst);
+                self.progress.finish(episode, None);
                 let percent = bytes_done
                     .saturating_mul(100)
                     .checked_div(total)
                     .unwrap_or(100);
                 EpisodeOutcome::Failed(format!("interrupted at {percent}%"))
             }
-            Err(e) => EpisodeOutcome::Failed(e.to_string()),
+            Err(e) => {
+                self.progress.finish(episode, None);
+                EpisodeOutcome::Failed(e.to_string())
+            }
         }
     }
 
@@ -593,8 +657,14 @@ impl Run<'_> {
         let session = self.session;
         let at = history::now_utc();
         let choice = *locked(&self.choice).get_or_insert_with(|| {
-            match history.record_choice(&self.choice_record(&at)) {
-                Ok(id) => Some(id),
+            let record = self.choice_record(&at);
+            match history.record_choice(&record) {
+                Ok(id) => {
+                    if record.overrode {
+                        self.app.nudge(history);
+                    }
+                    Some(id)
+                }
                 Err(e) => {
                     *locked(&self.warning) = Some(e.to_string());
                     None

@@ -198,7 +198,12 @@ fn execute(
     }
     let (ranking, advice) = runtime.block_on(ask.during(
         err,
-        advised(llm.as_deref(), found.ranking.clone(), &config.behaviour),
+        advised(
+            llm.as_deref(),
+            found.ranking.clone(),
+            &config.behaviour,
+            &prefs.weights,
+        ),
     ));
     let late = banners_of(&parsed, advice.as_ref(), &found);
     write_banners(&new_lines(&late, &early), out).map_err(io_err)?;
@@ -427,6 +432,9 @@ fn print_ranking(
         if let Some(reason) = advice.and_then(|a| a.reason_for(i)) {
             writeln!(out, "      LLM: {}", printable(reason))?;
         }
+        if let Some(why) = advice.and_then(|a| a.suspicious_for(i)) {
+            writeln!(out, "      \u{26a0} suspicious: {}", printable(why))?;
+        }
         let hash = &scored.candidate.row.hash;
         if graded.climb.is_some_and(|c| c.unchecked.contains(hash)) {
             writeln!(out, "      LLM phrase, runtime unchecked")?;
@@ -490,7 +498,13 @@ pub(super) fn candidate_row(lead: &str, c: &Candidate) -> String {
 /// One line per score component, then the total.
 fn write_breakdown(scored: &Scored, out: &mut dyn Write) -> std::io::Result<()> {
     for p in &scored.parts {
-        writeln!(out, "      {:+} {} {}", p.points, p.component, p.detail)?;
+        writeln!(
+            out,
+            "      {:+} {} {}",
+            p.points,
+            p.component,
+            printable(&p.detail)
+        )?;
     }
     writeln!(out, "      = {} total", scored.score)
 }
@@ -510,7 +524,7 @@ pub(super) fn printable(text: &str) -> String {
 }
 
 /// Matches Unicode 15.1 general category Cf, listed explicitly to avoid a dependency.
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(u32::from(c),
         0x00AD
         | 0x0600..=0x0605

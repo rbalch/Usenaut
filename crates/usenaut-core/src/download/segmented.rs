@@ -22,7 +22,9 @@ use super::single::{
     CredentialHost, Farm, check_first_hop, create_part, drain, finalise, http_client, open_farm,
     open_hops,
 };
-use super::{CancelHandle, FetchRequest, FetchedFile, ProgressEvent, ProgressSink, Transport};
+use super::{
+    CancelHandle, FetchRequest, FetchedFile, FileProgress, ProgressEvent, ProgressSink, Transport,
+};
 use crate::easynews::{Clock, request_error};
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
@@ -237,6 +239,11 @@ impl Job {
             bytes_done: *bytes,
             total: self.req.expected_size,
             bytes_per_sec: if secs > 0.0 { moved as f64 / secs } else { 0.0 },
+            files: vec![FileProgress {
+                name: self.req.file_name.clone(),
+                bytes_done: *bytes,
+                total: self.req.expected_size,
+            }],
         });
     }
 
@@ -424,7 +431,7 @@ impl Job {
             resp,
             &mut file,
             &self.part,
-            total,
+            &self.req,
             &self.progress,
             &self.cancel,
             self.throttle.as_deref(),

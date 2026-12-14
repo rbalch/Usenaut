@@ -3,8 +3,9 @@
 use super::ScorePart;
 use super::candidate::{language_code, language_name};
 use super::{ArchiveSet, Candidate};
+use crate::llm::jobs::Rescued;
 use crate::prefs::VideoPrefs;
-use crate::release::{title_matches, title_year};
+use crate::release::{Source, title_matches, title_year};
 use crate::request::{Overrides, Request, RequestKind};
 
 /// The reason a row is dropped when its name does not begin with the request's title.
@@ -26,14 +27,10 @@ pub fn reasons(c: &Candidate, request: &Request, prefs: &VideoPrefs) -> Vec<Stri
     {
         out.push("sample".to_owned());
     }
-    if let Some(source) = c.parsed.source.map(|s| s.as_str())
-        && prefs
-            .sources
-            .block
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(source))
+    if let Some(source) = c.parsed.source
+        && source_blocked(source, prefs)
     {
-        out.push(format!("blocked source {source}"));
+        out.push(format!("blocked source {}", source.as_str()));
     }
     size_reasons(c, request, prefs, &mut out);
     if prefs.language.require
@@ -140,29 +137,58 @@ pub fn reasons_for_movie(
 /// is unknown is never excluded by a resolution limit. 480 stands for SD: every known
 /// resolution below 720.
 fn excluded_by_request(c: &Candidate, o: &Overrides) -> bool {
-    if let Some(height) = c.resolution {
-        let named = |limit: u16| {
-            if limit <= 480 {
-                height < 720
-            } else {
-                height == limit
-            }
-        };
-        if o.exclude_resolutions.iter().any(|&limit| named(limit)) {
-            return true;
+    c.resolution
+        .is_some_and(|height| resolution_excluded(height, o))
+        || o.max_size_gb.is_some_and(|max| c.size_gib > max)
+}
+
+/// Does the request exclude, or cap out, a resolution of `height`?
+fn resolution_excluded(height: u16, o: &Overrides) -> bool {
+    let named = |limit: u16| {
+        if limit <= 480 {
+            height < 720
+        } else {
+            height == limit
         }
-        let above_cap = |cap: u16| {
-            if cap <= 480 {
-                height >= 720
-            } else {
-                height > cap
-            }
-        };
-        if o.max_resolution.is_some_and(above_cap) {
-            return true;
+    };
+    let above_cap = |cap: u16| {
+        if cap <= 480 {
+            height >= 720
+        } else {
+            height > cap
         }
+    };
+    o.exclude_resolutions.iter().any(|&limit| named(limit))
+        || o.max_resolution.is_some_and(above_cap)
+}
+
+/// Do the prefs never accept `source`? The block list is compared without regard to case.
+fn source_blocked(source: Source, prefs: &VideoPrefs) -> bool {
+    prefs
+        .sources
+        .block
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(source.as_str()))
+}
+
+/// `rescued` without what the user's own limits rule out: a resolution the request excludes
+/// or caps out, and a source the prefs block. The LLM may fill a field; it may not fill one
+/// with a value the filters would have dropped a row for.
+pub(super) fn allowed(rescued: &Rescued, request: &Request, prefs: &VideoPrefs) -> Rescued {
+    let mut kept = rescued.clone();
+    if kept
+        .resolution
+        .is_some_and(|height| resolution_excluded(height, &request.overrides))
+    {
+        kept.resolution = None;
     }
-    o.max_size_gb.is_some_and(|max| c.size_gib > max)
+    if kept
+        .source
+        .is_some_and(|source| source_blocked(source, prefs))
+    {
+        kept.source = None;
+    }
+    kept
 }
 
 /// `too large` and `too small`, from the global limits with the media-kind overrides applied.

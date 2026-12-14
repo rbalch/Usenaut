@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use crate::config::BehaviourConfig;
 use crate::easynews::Row;
+use crate::llm::jobs::Rescued;
 use crate::llm::{Advice, AdviceSource};
 use crate::prefs::VideoPrefs;
 use crate::release::title_matches;
@@ -17,6 +18,7 @@ use crate::request::Request;
 
 pub use archive::{ArchiveSet, Grouped, group_sets, rank_archive_rows, rank_sets};
 pub use bar::{BarReport, Grade, bar_report, effective_bar, grade};
+pub(crate) use candidate::codec_from_tag;
 pub(crate) use candidate::repost_key;
 pub use candidate::{Candidate, candidates};
 use filter::{TITLE_MISMATCH, year_part};
@@ -101,15 +103,21 @@ pub struct TitleAlias {
 /// alias: the title check passes when the name starts with the request's title or with the
 /// alias, and a year right after the alias that differs from `alias.year` fails it. Every
 /// other rule applies to every row alike.
-pub fn rank_for_movie_aliased(
+///
+/// The kept rows named in `rescued` (by row hash) take what the LLM read from their names before
+/// they are scored. The filter has already run, on the rows as they were: a rescue changes a
+/// kept row's score and never whether it is kept. A rescued resolution the request excludes, or
+/// a source the prefs block, is left out: the row keeps that field unknown.
+pub fn rank_for_movie_rescued(
     rows: &[Row],
     request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
     movie_runtime_mins: Option<u32>,
     aliases: &HashMap<String, TitleAlias>,
+    rescued: &HashMap<String, Rescued>,
 ) -> Ranking {
-    rank_with(rows, request, prefs, behaviour, |c| {
+    let why = |c: &Candidate| {
         let mut why = reasons_for_movie(c, request, prefs, movie_runtime_mins);
         let alias = aliases.get(&c.row.hash);
         if let Some(alias) = alias
@@ -118,7 +126,8 @@ pub fn rank_for_movie_aliased(
             why.retain(|r| r != TITLE_MISMATCH);
         }
         why
-    })
+    };
+    rank_candidates(candidates(rows), request, prefs, behaviour, why, rescued)
 }
 
 /// Filter with `why`, score the survivors and sort them.
@@ -129,22 +138,34 @@ fn rank_with(
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
 ) -> Ranking {
-    rank_candidates(candidates(rows), request, prefs, behaviour, why)
+    rank_candidates(
+        candidates(rows),
+        request,
+        prefs,
+        behaviour,
+        why,
+        &HashMap::new(),
+    )
 }
 
-/// Filter `all` with `why`, score the survivors and sort them.
+/// Filter `all` with `why`, apply `rescued` to the survivors, score them and sort them. A dropped
+/// candidate is kept as it was.
 fn rank_candidates(
     all: Vec<Candidate>,
     request: &Request,
     prefs: &VideoPrefs,
     behaviour: &BehaviourConfig,
     why: impl Fn(&Candidate) -> Vec<String>,
+    rescued: &HashMap<String, Rescued>,
 ) -> Ranking {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for candidate in all {
+    for mut candidate in all {
         let why = why(&candidate);
         if why.is_empty() {
+            if let Some(rescued) = rescued.get(&candidate.row.hash) {
+                candidate.apply_rescue(&filter::allowed(rescued, request, prefs));
+            }
             let mut parts = score(&candidate, prefs);
             parts.extend(year_part(&candidate, request));
             kept.push(Scored {
@@ -234,21 +255,58 @@ pub fn near_ties(ranking: &Ranking, margin: f64, max_choices: usize) -> Vec<Scor
 }
 
 /// The advised candidates first, in `advice.order`, then the rest in rule order; `ranking`
-/// unchanged when `advice.source` is `RulesOnly`. Scores are not changed.
-pub fn apply_advice(ranking: Ranking, advice: &Advice) -> Ranking {
+/// unchanged when `advice.source` is `RulesOnly`.
+///
+/// A row the advice flags as suspicious is marked down by `penalty` (a `suspicious` score part
+/// carrying the reason) and moved to the end of the advised block, behind the unflagged rows
+/// and in advised order among the flagged. With a `penalty` of 0 the flag changes nothing but
+/// is kept. Rows outside the advised block never move and none is dropped.
+///
+/// Also returns the advice with `order`, `reasons` and `suspicious` permuted to match the
+/// rows, so that `reason_for(rank)` and `suspicious_for(rank)` describe the row at `rank`.
+pub fn apply_advice(ranking: Ranking, advice: &Advice, penalty: i32) -> (Ranking, Advice) {
     if advice.source != AdviceSource::Llm {
-        return ranking;
+        return (ranking, advice.clone());
     }
     // The advised rows are the leading rows of the ranking: `order` indexes into them.
     let mut taken = vec![false; ranking.candidates.len()];
-    let mut advised = Vec::new();
-    for &i in &advice.order {
+    // (row, index into the advice entries it came from)
+    let mut advised: Vec<(Scored, usize)> = Vec::new();
+    for (entry, &i) in advice.order.iter().enumerate() {
         if let Some(flag) = taken.get_mut(i)
             && !*flag
         {
             *flag = true;
-            advised.push(ranking.candidates[i].clone());
+            advised.push((ranking.candidates[i].clone(), entry));
         }
+    }
+    let flag_of = |entry: usize| advice.suspicious.get(entry).and_then(Option::as_deref);
+    let (clean, flagged): (Vec<_>, Vec<_>) = advised
+        .into_iter()
+        .partition(|(_, entry)| penalty == 0 || flag_of(*entry).is_none());
+    let mut kept = Advice {
+        source: advice.source,
+        order: Vec::new(),
+        reasons: Vec::new(),
+        suspicious: Vec::new(),
+    };
+    let mut candidates = Vec::with_capacity(ranking.candidates.len());
+    for (mut row, entry) in clean.into_iter().chain(flagged) {
+        if penalty != 0
+            && let Some(why) = flag_of(entry)
+        {
+            row.score -= penalty;
+            row.parts.push(ScorePart {
+                component: "suspicious".to_owned(),
+                points: -penalty,
+                detail: why.to_owned(),
+            });
+        }
+        kept.order.push(advice.order[entry]);
+        kept.reasons.extend(advice.reasons.get(entry).cloned());
+        kept.suspicious
+            .push(advice.suspicious.get(entry).cloned().flatten());
+        candidates.push(row);
     }
     let rest = ranking
         .candidates
@@ -256,9 +314,12 @@ pub fn apply_advice(ranking: Ranking, advice: &Advice) -> Ranking {
         .zip(&taken)
         .filter(|(_, taken)| !**taken)
         .map(|(s, _)| s.clone());
-    let candidates = advised.into_iter().chain(rest).collect();
-    Ranking {
-        candidates,
-        ..ranking
-    }
+    candidates.extend(rest);
+    (
+        Ranking {
+            candidates,
+            ..ranking
+        },
+        kept,
+    )
 }

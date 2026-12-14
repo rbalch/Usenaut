@@ -63,10 +63,10 @@ and external ids) and `GET /3/collection/<id>` answers `collection-<id>.json`. A
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
 `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of `routes.toml` (each is the
 object returned as `message.content`), chosen by the schema name the request asks for (`request`,
-`advice`, `did_you_mean`, `poster_names` or `title_phrases`). The canned title phrases are
+`advice`, `did_you_mean`, `poster_names` or `title_phrases`; any other `[llm.<name>]` table answers the schema `<name>`). The canned title phrases are
 `rotf 2009`. The Try-it config already
 points `[llm] base_url` at `http://127.0.0.1:8765/v1`. The canned request is the Movie
-`dune part two` without 2160p; the canned advice puts Kebab above ildragonero2, written for the
+`dune part two` without 2160p; the canned advice names Kebab first but flags it (see "The spam flag" below), written for the
 one near-tie that exists under `--scale 1000` (ildragonero2 37, Kebab 31, the 720p avi 13 outside
 the default margin of 10). Add `--llm off` to make the LLM path fail, so the offline banner shows;
 `--no-llm` on `get` and `search` skips the LLM from the CLI's side.
@@ -85,3 +85,49 @@ file name, `hbnvlqjagdtsigjmyzze66emwyxjiy6i`, with a hand-made page
 `fn` is that name in other case, three that only contain it), and the PRoDJi NZB's largest file stem
 (`transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji`: the search text turns every dot and dash into a space) with the 46 `dune part two`
 rows, none of which match. Every sig and sid in them is scrubbed.
+
+## The spam flag
+
+The canned `[llm.advice]` pick for `c2` carries a `suspicious` reason (TOML has no null, so `c1`
+omits the key, which reads as no flag). Under `--scale 1000` the near-tie is ildragonero2 (`c1`,
+37) and Kebab (`c2`, 31), so the canned flag lands on Kebab: `usenaut search "dune part two"`
+shows `⚠ suspicious: canned: DV-only release with no HDR10 fallback` under Kebab, which then
+scores 16 and sits below ildragonero2. `--no-llm` asks nothing and shows no flag.
+
+`--routes` may be given more than once; the files are merged (the later one's routes and
+`[llm.<name>]` tables are added, and a table of the same name replaces), so a task can keep its
+canned answers in a file of its own. Any `[llm.<name>]` table answers the schema called `<name>`.
+
+`tryit/prefs-llm.toml` is a second routes file holding `[llm.prefs_edit]`, the LLM's answer to `usenaut prefs "I've gone off
+2160p"`: one `remove` op for `"2160p"` in `quality.resolutions`, summarised as `stop preferring 2160p`. Start the server with
+`--routes tryit/routes.toml --routes tryit/prefs-llm.toml`. Work on a copy of the config, since `prefs` writes the file.
+
+## Driving the full-screen UI (tmux)
+
+`usenaut get` on a terminal opens a full-screen table, so a Try it for it needs a terminal. `tmux` is in the devShell:
+start the command in a detached session, send keys, and read the screen with `capture-pane -p`.
+
+    tmux -L tp new-session -d -s tp -x 160 -y 24 "./target/debug/usenaut get --no-llm 'dune part two'"
+    sleep 3; tmux -L tp capture-pane -p -t tp
+    tmux -L tp send-keys -t tp j          # a key; `Enter` and `Escape` are named keys
+    tmux -L tp kill-server 2>/dev/null    # when done
+
+Always use the private server (`-L tp`), started from the shell that has the setup exports above. A session
+started on an already-running tmux server takes that server's environment, not this shell's `XDG_*` and
+`USENAUT_*`, and would run against your real config. A fresh `-L tp` server inherits the shell that starts it, and
+`kill-server` ends it. Add `--plain` to `get` for the numbered prompt on a terminal.
+
+## Name rescue (step `r`)
+
+When nothing found by steps 1 and 2a meets the bar and a ranked row has a bare name (no resolution, codec or
+source the parser can read, such as `Transformers 2 - Die Rache.mp4`), the title ladder asks the LLM, in one call,
+to read those names, and says so in a `step r rescue: read <n> names, <k> changed rank, ...` line. The canned
+`[llm.name_rescue]` reads `n1` (the best-ranked bare row) as `web-dl` and `h264`; every field and id it leaves out
+reads as null. With `--no-llm`, or when something
+meets the bar, the step is silent; with `--llm off` it prints `step r skipped: LLM offline` and the climb goes on.
+
+    export USENAUT_TMDB_API_KEY=tryit
+    ./target/debug/usenaut get "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep '^step r'
+    # → step r rescue: read 4 names, <k> changed rank, none meets 2160p
+    ./target/debug/usenaut get --no-llm "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep -c '^step r'
+    # → 0

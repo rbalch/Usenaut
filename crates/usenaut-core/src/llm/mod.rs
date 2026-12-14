@@ -83,6 +83,9 @@ pub struct Advice {
     pub order: Vec<usize>,
     /// One per entry of `order`, in the same order.
     pub reasons: Vec<String>,
+    /// One per entry of `order`: why the LLM thinks that release is fake or spam, if it does.
+    /// Empty when `RulesOnly`.
+    pub suspicious: Vec<Option<String>>,
 }
 
 impl Advice {
@@ -92,6 +95,7 @@ impl Advice {
             source: AdviceSource::RulesOnly(reason),
             order: Vec::new(),
             reasons: Vec::new(),
+            suspicious: Vec::new(),
         }
     }
 
@@ -100,6 +104,14 @@ impl Advice {
     pub fn reason_for(&self, rank: usize) -> Option<&str> {
         match self.source {
             AdviceSource::Llm => self.reasons.get(rank).map(String::as_str),
+            AdviceSource::RulesOnly(_) => None,
+        }
+    }
+
+    /// The suspicion raised on the row at `rank` (0-based) of the order shown.
+    pub fn suspicious_for(&self, rank: usize) -> Option<&str> {
+        match self.source {
+            AdviceSource::Llm => self.suspicious.get(rank)?.as_deref(),
             AdviceSource::RulesOnly(_) => None,
         }
     }

@@ -4,6 +4,7 @@
 //! module under `cmd/`.
 
 pub mod cmd;
+pub mod tui;
 
 use std::io::{BufRead, Write};
 
@@ -47,6 +48,8 @@ enum Command {
     Indexer(cmd::indexer::Args),
     /// Explain why a downloaded file was picked.
     Why(cmd::why::Args),
+    /// Show or change the prefs files.
+    Prefs(cmd::prefs::Args),
 }
 
 /// Run the CLI with the given arguments (without the program name) and return the process
@@ -93,6 +96,7 @@ pub fn run_with_terminals(
         terminals: Terminals {
             input: input_is_tty,
             output: output_is_tty,
+            screen: false,
         },
         out,
         err,
@@ -135,5 +139,6 @@ pub fn run_with_cancel(
         Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
         Command::Indexer(args) => cmd::indexer::run(&args, env, out, err),
         Command::Why(args) => cmd::why::run(&args, env, out, err),
+        Command::Prefs(args) => cmd::prefs::run(&args, env, input, terminals, out, err),
     }
 }

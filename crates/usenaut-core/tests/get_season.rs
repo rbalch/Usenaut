@@ -116,6 +116,27 @@ fn rig_llm(
     extra: &str,
     llm: Option<Arc<dyn LlmClient>>,
 ) -> Result<Rig, Box<dyn Error>> {
+    rig_prefs(
+        metadata,
+        search,
+        backend,
+        transport,
+        extra,
+        llm,
+        VideoPrefs::defaults()?,
+    )
+}
+
+/// As `rig_llm`, with the video `prefs`.
+fn rig_prefs(
+    metadata: impl Into<Arc<FakeMetadata>>,
+    search: Arc<FakeSearch>,
+    backend: Arc<dyn SearchBackend>,
+    transport: Arc<dyn Transport>,
+    extra: &str,
+    llm: Option<Arc<dyn LlmClient>>,
+    prefs: VideoPrefs,
+) -> Result<Rig, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let config = Config::from_toml_str(&format!(
         "[downloads]\ntv = \"{}/tv\"\n{extra}",
@@ -134,7 +155,7 @@ fn rig_llm(
     let app = Usenaut::new(
         config,
         secrets,
-        VideoPrefs::defaults()?,
+        prefs,
         Deps {
             search: backend,
             transport,
@@ -721,6 +742,95 @@ async fn one_choice_is_recorded_per_season_pick_with_the_plans_as_the_shortlist(
     Ok(())
 }
 
+/// A B5 season get picking plan `picked_index` with `seeded` earlier overrides of the HEVC plan
+/// over the H.264 one in history: the `Usenaut noticed` notes it sent.
+async fn noticed_after_pick(
+    seeded: u32,
+    picked_index: usize,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    // The release of plan 2 is HEVC and plan 0's is H.264: with the two ranked apart in the
+    // prefs, picking the HEVC plan three times is a pattern worth a nudge.
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let search = Arc::new(FakeSearch::by_query(vec![(
+        "babylon 5 s05",
+        fixture_page("season-babylon5-s05-p1.json")?,
+    )]));
+    let mut prefs = VideoPrefs::defaults()?;
+    prefs.quality.codecs = ["h264", "hevc"]
+        .map(|c| usenaut_core::prefs::CodecTier::One(c.to_owned()))
+        .to_vec();
+    let r = rig_prefs(
+        babylon5(),
+        search.clone(),
+        search,
+        transport,
+        "",
+        None,
+        prefs,
+    )?;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let Rig { app, search, tmp } = r;
+    let r = Rig {
+        app: app.with_notes(Arc::new(move |line| {
+            if let Ok(mut lines) = sink.lock() {
+                lines.push(line);
+            }
+        })),
+        search,
+        tmp,
+    };
+    let s = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    let (top, picked) = (s.plans[0].summary.clone(), s.plans[2].summary.clone());
+    let h = r.history()?;
+    for n in 1..=seeded {
+        let row = |name: &str| usenaut_core::history::ShownRow {
+            name: name.to_owned(),
+            score: 50,
+        };
+        h.record_choice(&usenaut_core::history::ChoiceRecord {
+            at: format!("2026-12-0{n} 10:00"),
+            request: "earlier".to_owned(),
+            shown: vec![row(&top), row(&picked)],
+            picked_rank: 1,
+            overrode: true,
+            top: row(&top),
+            margin: Some(1),
+            clear_winner: false,
+            on_clear_winner: usenaut_core::config::OnClearWinner::Ask,
+            authorisation: Authorisation::Asked,
+            picked_by: PickedBy::Typed,
+        })?;
+    }
+    let report = pick(s, &r, picked_index, false).await?;
+    assert!(!report.interrupted);
+    let lines = seen.lock().map_err(|_| "poisoned")?.clone();
+    Ok(lines
+        .into_iter()
+        .filter(|l| l.starts_with("Usenaut noticed:"))
+        .collect())
+}
+
+#[tokio::test]
+async fn an_episode_get_whose_override_completes_a_pattern_sends_the_nudge() -> TestResult {
+    let noticed = noticed_after_pick(2, 2).await?;
+    assert_eq!(
+        noticed.len(),
+        1,
+        "once per get, not per episode: {noticed:?}"
+    );
+    assert!(noticed[0].contains("3 times you picked"), "{}", noticed[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_get_that_is_not_an_override_sends_no_nudge() -> TestResult {
+    // Three earlier overrides already make the pattern; picking the top plan says nothing.
+    let noticed = noticed_after_pick(3, 0).await?;
+    assert!(noticed.is_empty(), "{noticed:?}");
+    Ok(())
+}
+
 // --- Ctrl-C -----------------------------------------------------------------------------------
 
 /// The first fetch finishes and then cancels; every later one waits for the cancel, leaves a
@@ -1243,6 +1353,182 @@ async fn progress_is_for_the_whole_season_and_ends_complete() -> TestResult {
     .await?;
     let events = events.lock().map_err(|_| "poisoned")?.clone();
     assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e.total == total), "{events:?}");
+    let last = events.last().ok_or("no events")?;
+    assert_eq!(last.bytes_done, total);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].bytes_done <= w[1].bytes_done),
+        "progress never goes backwards: {events:?}"
+    );
+    Ok(())
+}
+
+/// Pick plan 0 with two files at a time and a transport that takes turns; every event seen.
+async fn interleaved_events() -> Result<(Vec<ProgressEvent>, Vec<String>, u64), Box<dyn Error>> {
+    let transport = Arc::new(FakeTransport::failing(Vec::new()).reporting(vec![300, 700, 1000]));
+    let r = gap_rig(transport, "concurrent_files = 2\n")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let total: u64 = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| e.candidate.row.raw_size)
+        .sum();
+    let releases: Vec<String> = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| {
+            format!(
+                "E{:02} {}{}",
+                e.episode, e.candidate.row.name, e.candidate.row.extension
+            )
+        })
+        .collect();
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    Ok((events, releases, total))
+}
+
+#[tokio::test]
+async fn two_episodes_in_flight_are_two_named_entries() -> TestResult {
+    let (events, releases, _) = interleaved_events().await?;
+    let both = events
+        .iter()
+        .find(|e| e.files.len() == 2)
+        .ok_or_else(|| format!("no event lists two files: {events:?}"))?;
+    assert_eq!(both.files[0].name, releases[0], "{both:?}");
+    assert_eq!(both.files[1].name, releases[1], "{both:?}");
+    assert!(both.files[0].name.starts_with("E01 "));
+    assert!(both.files[1].name.starts_with("E02 "));
+    assert!(events.iter().all(|e| e.files.len() <= 2), "{events:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases, _) = interleaved_events().await?;
+    let lists = |e: &ProgressEvent, name: &str| e.files.iter().any(|f| f.name == name);
+    for name in &releases {
+        let first = events.iter().position(|e| lists(e, name));
+        let last = events.iter().rposition(|e| lists(e, name));
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(format!("{name} is never listed").into());
+        };
+        // One run of events, then gone for good, and never past the last event of all.
+        assert!(
+            events[first..=last].iter().all(|e| lists(e, name)),
+            "{name} comes back after it left"
+        );
+    }
+    // E01 is gone while a later episode is still listed.
+    let e01 = &releases[0];
+    let gone = events
+        .iter()
+        .position(|e| !lists(e, e01) && !e.files.is_empty())
+        .ok_or("E01 never leaves the list while others run")?;
+    assert!(events[gone].files.iter().all(|f| f.name != *e01));
+    // The last event has nothing in flight.
+    let last = events.last().ok_or("no events")?;
+    assert!(last.files.is_empty(), "{last:?}");
+    Ok(())
+}
+
+/// One episode at a time, the first fetch failing with `error`: every event of the pick.
+async fn events_after_a_first_failure(
+    error: CoreError,
+) -> Result<(Vec<ProgressEvent>, Vec<String>), Box<dyn Error>> {
+    let transport = Arc::new(FakeTransport::failing(vec![error]).reporting(vec![300, 700, 1000]));
+    let r = gap_rig(transport, "concurrent_files = 1\n")?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let releases: Vec<String> = s.plans[0]
+        .episodes
+        .iter()
+        .map(|e| {
+            format!(
+                "E{:02} {}{}",
+                e.episode, e.candidate.row.name, e.candidate.row.extension
+            )
+        })
+        .collect();
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let events = events.clone();
+        Arc::new(move |e| {
+            if let Ok(mut all) = events.lock() {
+                all.push(e);
+            }
+        })
+    };
+    s.pick(
+        0,
+        PickedBy::Typed,
+        false,
+        &r.app,
+        sink,
+        &CancelHandle::new(),
+    )
+    .await?;
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    Ok((events, releases))
+}
+
+/// The first episode ended without finishing: it is in no event once the second is running,
+/// and nothing is in flight at the end.
+fn assert_first_episode_left(events: &[ProgressEvent], releases: &[String]) -> TestResult {
+    let lists = |e: &ProgressEvent, name: &String| e.files.iter().any(|f| f.name == *name);
+    let second = events
+        .iter()
+        .position(|e| lists(e, &releases[1]))
+        .ok_or_else(|| format!("the second episode is never listed: {events:?}"))?;
+    assert!(
+        events[second..].iter().all(|e| !lists(e, &releases[0])),
+        "the first episode is still listed: {events:?}"
+    );
+    let last = events.last().ok_or("no events")?;
+    assert!(last.files.is_empty(), "{last:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases) = events_after_a_first_failure(CoreError::EasynewsRequest {
+        message: "down".to_owned(),
+    })
+    .await?;
+    assert_first_episode_left(&events, &releases)
+}
+
+#[tokio::test]
+async fn an_interrupted_episode_is_no_longer_listed() -> TestResult {
+    let (events, releases) = events_after_a_first_failure(CoreError::Interrupted {
+        bytes_done: 0,
+        total: 1000,
+    })
+    .await?;
+    assert_first_episode_left(&events, &releases)
+}
+
+#[tokio::test]
+async fn the_overall_totals_are_what_they_were_without_per_file_entries() -> TestResult {
+    let (events, _, total) = interleaved_events().await?;
     assert!(events.iter().all(|e| e.total == total), "{events:?}");
     let last = events.last().ok_or("no events")?;
     assert_eq!(last.bytes_done, total);

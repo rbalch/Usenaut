@@ -19,6 +19,7 @@ fn main() {
     watch_ctrl_c(cancel.clone());
     let stdin = std::io::stdin();
     let input_is_tty = stdin.is_terminal();
+    let output_is_tty = std::io::stdout().is_terminal();
     let code = usenaut_cli::run_with_cancel(
         &args,
         &usenaut_core::paths::process_env,
@@ -26,7 +27,9 @@ fn main() {
             input: &mut stdin.lock(),
             terminals: Terminals {
                 input: input_is_tty,
-                output: std::io::stdout().is_terminal(),
+                output: output_is_tty,
+                // Only here may Usenaut take over the screen.
+                screen: input_is_tty && output_is_tty,
             },
             out: &mut std::io::stdout(),
             err: &mut std::io::stderr(),

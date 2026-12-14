@@ -662,6 +662,61 @@ fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestR
 }
 
 #[test]
+fn a_flagged_near_tie_shows_its_suspicion_under_that_row_only_and_sinks_below_the_other()
+-> TestResult {
+    let advice = serde_json::json!({"picks": [
+        {"id": "c1", "reason": "A reason", "suspicious": "fake: .exe\u{1b}[2J inside"},
+        {"id": "c2", "reason": "B reason", "suspicious": null}
+    ]});
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(advice),
+    };
+    let cfg = "[behaviour]\nclear_winner_margin = 20.0\n";
+    let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
+    assert!(lines[0].contains("ildragonero2"), "{}", o.out);
+    assert_eq!(lines[1], "      LLM: B reason");
+    assert!(lines[2].contains("Kebab"), "{}", o.out);
+    assert_eq!(lines[3], "      LLM: A reason");
+    assert_eq!(lines[4], "      \u{26a0} suspicious: fake: .exe?[2J inside");
+    assert_eq!(
+        o.out.matches("suspicious:").count(),
+        1,
+        "only the flagged row: {}",
+        o.out
+    );
+    // Kebab (51) lost the default penalty of 15.
+    assert_eq!(row_score(lines[2])?, 36, "{}", o.out);
+    Ok(())
+}
+
+#[test]
+fn why_prints_a_flag_reason_with_its_control_characters_replaced() -> TestResult {
+    let advice = serde_json::json!({"picks": [
+        {"id": "c1", "reason": "A reason", "suspicious": "fake \u{1b}[31m inside"},
+        {"id": "c2", "reason": "B reason", "suspicious": null}
+    ]});
+    let llm = Llm::Serves {
+        request: None,
+        advice: Some(advice),
+    };
+    let cfg = "[behaviour]\nclear_winner_margin = 20.0\n";
+    let got = run_search_llm(llm, &["search", "dune part two", "--why"], cfg)?;
+    let o = &got.out;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("-15 suspicious fake ?[31m inside"),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains('\u{1b}'), "{:?}", o.out);
+    Ok(())
+}
+
+#[test]
 fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult {
     let got = run_search_llm(Llm::Closed, &["search", "dune part two but not 4k"], "")?;
     let o = &got.out;
@@ -1218,6 +1273,11 @@ fn run_ladder(
                                 "message": {"role": "assistant",
                                     "content": "{\"titles\": [\"transformers revenge of the fallen\"]}"}}]}),
                         ),
+                        // The bare names of the results are read, and nothing is found in them.
+                        Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"choices": [{"finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "{\"names\": []}"}}]}),
+                        ),
                         // Near-ties are advised on: both rows, as given.
                         Some("advice") => ResponseTemplate::new(200).set_body_json(
                             serde_json::json!({"choices": [{"finish_reason": "stop",
@@ -1477,7 +1537,8 @@ fn a_dune_search_that_meets_the_bar_in_step_one_prints_one_step_line() -> TestRe
 }
 
 #[test]
-fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm() -> TestResult {
+fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm_for_phrases()
+-> TestResult {
     let got = run_ladder(
         &[(ROTF, hard_fixture("movie-transformers-rotf.json")?)],
         Tmdb::NoKey,
@@ -1490,6 +1551,7 @@ fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm() ->
         step_lines(&o.out),
         [
             "step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p",
+            "step r rescue: read 2 names, 0 changed rank, none meets 1080p",
             "step 2b skipped: no film facts",
             "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p"
         ],

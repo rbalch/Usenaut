@@ -155,6 +155,8 @@ a clean state (each command as `nix develop --command <cmd>`, fresh data directo
 agreement between you, the reviewer and the human about what this task built: green
 tests with a failing Try it is **not done**. Capture the real output, verbatim. If a
 step cannot run as written, report it as a planning finding; do not rewrite the step.
+When the brief names a `PORT`, `ROOT` and `SOCK`, set up as `tryit/PARALLEL.md` says; using
+them in place of the defaults is not a rewrite.
 
 ## Report back
 

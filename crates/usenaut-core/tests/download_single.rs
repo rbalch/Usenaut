@@ -134,6 +134,11 @@ async fn a_302_then_a_200_lands_byte_identical_with_auth_on_the_first_hop_only()
     assert_eq!((last.bytes_done, last.total), (100_000, 100_000));
     assert!(got.windows(2).all(|w| w[0].bytes_done <= w[1].bytes_done));
     assert!(got.iter().all(|e| e.total == 100_000));
+    for e in &got {
+        assert_eq!(e.files.len(), 1, "{e:?}");
+        assert_eq!(e.files[0].bytes_done, e.bytes_done, "{e:?}");
+        assert_eq!(e.files[0].name, "Movie (2024).mkv", "{e:?}");
+    }
     assert!(
         got.iter()
             .all(|e| e.bytes_per_sec.is_finite() && e.bytes_per_sec >= 0.0)
