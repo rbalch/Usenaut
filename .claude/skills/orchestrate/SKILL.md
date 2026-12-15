@@ -785,7 +785,18 @@ closes nothing. A landing PR kept as a draft for live checks (below) is exempt f
 **The landing PR comes from the epic itself.** There is no second branch. Merge
 `origin/develop` into the epic if it moved (section 0), run
 `nix develop <wt> --command make -C <wt> check` in the epic worktree (section 0), confirm the
-epic's tip is green as section 8 checks it, and open
+epic's tip is green as section 8 checks it, then run the epic's one mutation run,
+`nix develop <wt> --command make -C <wt> mutants BASE=origin/develop`, and record the epic commit
+it ran on (P-1214-mutation-testing-runs-once-per-epic-before-it-lands; tasks run none), unless the
+human holds mutation runs (section 1): then skip it and put `make mutants: held by the human` in
+the landing body. Its survivors (`build/mutants.out/missed.txt` in the epic worktree) go to one
+`reviewer`, which judges each real or equivalent. The real ones are a task PR into the epic, through
+sections 0 to 8 like any other, that kills them; its red is each named mutant missed before its
+tests and caught after (the targeted run), not a failing commit, and its triage logs them. Wait
+for that PR and its triage check-in to merge (section 8) and the epic's tip to be green before
+going on: once a landing PR is ready the epic is frozen, and a survivor fix opened later is not a
+fix for it. If `develop` moved meanwhile, merge it in and re-run `make check`. List the
+equivalent ones, one line each, in the landing body. Then open
 `gh pr create --base develop --head epic-<slug>` with step 3's reviewers (a landing with live checks still open is a draft with no reviewer: see the *Live checks* bullet below), titled
 `epic-<slug>: <what it delivers>` (not `<id>:`, which `make tasks` would read as a task).
 This is the only PR of the epic that waits on a human approval. **While it is ready for review (not a draft) the
@@ -821,7 +832,7 @@ until it is marked ready. The body, in this order:
   note the open checks in the recap. A draft is not up for review, so the epic is NOT frozen while it
   waits: other PRs merge as usual, and the draft's **Pieces** list is refreshed whenever
   the epic gains a PR. The human is reminded of the open checks in each run's recap. When the
-  checks can actually run, or the human asks to merge sooner, mark it ready: first merge `develop` into the epic if it moved, re-run `make check` and refresh the **Pieces** list; then `gh pr ready <n>`; then request the human reviewers with `gh pr edit <n> --add-reviewer <login>` (`<n>` is the landing PR's number, since you sit on `develop`). The
+  checks can actually run, or the human asks to merge sooner, mark it ready: first merge `develop` into the epic if it moved, re-run `make check`, and, if Rust merged into the epic since the mutation run, run it again over only that Rust: `make mutants BASE=origin/develop MUTANTS_ARGS="$(git -C <wt> diff --name-only <the epic commit the last run used>..HEAD -- '*.rs' | sed 's/^/-f /' | tr '\n' ' ')"` (the epic's own Rust, limited to files changed since the run; a `-f` file under `MUTANTS_EXCLUDE` (the drawing code, P-1214-mutation-testing-runs-once-per-epic-before-it-lands) yields no mutants, as intended; a `BASE` of the recorded commit would also mutate what `develop` merged in), handling its survivors as above; refresh the **Pieces** list; then `gh pr ready <n>`; then request the human reviewers with `gh pr edit <n> --add-reviewer <login>` (`<n>` is the landing PR's number, since you sit on `develop`). The
   freeze starts then (only fixes for the landing merge), and only the human decides when
   it merges. A fix a failed live check needs is a fix for this landing PR, so it merges
   into the epic (section 8);

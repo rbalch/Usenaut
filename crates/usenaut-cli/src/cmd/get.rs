@@ -106,6 +106,14 @@ struct Ctx {
     notes: Mutex<UnboundedReceiver<String>>,
     /// The lines of the title ladder's steps, as the core reports them while it climbs.
     steps: Mutex<UnboundedReceiver<String>>,
+    /// What the user typed after `get`, for the dock screen's header.
+    typed: String,
+    /// `[downloads] segments`, for the dock screen.
+    segments: u32,
+    /// The rate limit that applies, for the dock screen.
+    rate_cap: Option<String>,
+    /// The home directory, shown as `~` where a folder is under it.
+    home: PathBuf,
 }
 
 impl Ctx {
@@ -177,6 +185,65 @@ impl Stop {
     }
 }
 
+/// What the dock screen shows besides the progress itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockHeader {
+    /// The command as typed: `get "<text>"`, through `printable`.
+    pub command: String,
+    pub facts: Option<String>,
+    pub segments: u32,
+    pub rate_cap: Option<String>,
+    /// The folder the files land in, `~` for the home directory, no trailing `/`.
+    pub landing: Option<String>,
+}
+
+/// `get "<text>"`, the command as the dock's header shows it.
+fn dock_command(text: &str) -> String {
+    format!("get \"{}\"", printable(text))
+}
+
+/// The limit that applies: `--limit-rate` when given, else `bandwidth_limit`.
+fn rate_cap(flag: Option<&str>, configured: Option<&str>) -> Option<String> {
+    flag.or(configured).map(str::to_owned)
+}
+
+/// `dir` with `home` shown as `~`, through `printable`, with no trailing `/`.
+fn landing_text(dir: &std::path::Path, home: &std::path::Path) -> String {
+    let under_home = if home.as_os_str().is_empty() {
+        None
+    } else {
+        dir.strip_prefix(home).ok()
+    };
+    let shown = match under_home {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => dir.display().to_string(),
+    };
+    let trimmed = shown.trim_end_matches('/');
+    printable(if trimmed.is_empty() { &shown } else { trimmed })
+}
+
+/// `<n> episodes · <plan summary>`, through `printable`.
+fn season_facts(count: usize, summary: &str) -> String {
+    let noun = if count == 1 { "episode" } else { "episodes" };
+    format!("{count} {noun} · {}", printable(summary))
+}
+
+/// `★ <score> · <res> · <codec> · <source> · <size>` for row `index` of the page on show, with
+/// the tokens the shortlist's rows show.
+pub fn dock_facts(session: &Session, index: usize) -> Option<String> {
+    let scored = session.shortlist.get(index)?;
+    let cells = row_cells(&scored.candidate);
+    Some(format!(
+        "★ {} · {} · {} · {} · {}",
+        scored.score,
+        cells.resolution,
+        cells.codec,
+        cells.source,
+        size_text(&scored.candidate)
+    ))
+}
+
 /// The exit code of a download stopped by Ctrl-C: 128 + SIGINT.
 const INTERRUPTED: i32 = 130;
 
@@ -239,6 +306,12 @@ fn execute(
         None => PathBuf::new(),
     };
     let on_clear_winner = config.behaviour.on_clear_winner;
+    let segments = config.downloads.segments;
+    let cap = rate_cap(
+        args.limit_rate.as_deref(),
+        config.downloads.bandwidth_limit.as_deref(),
+    );
+    let shown_home = home.clone();
     let (llm, ask) = llm::client(&config.llm, args.no_llm);
     let deps = Deps::production(
         &config,
@@ -285,6 +358,10 @@ fn execute(
         cancel,
         notes: Mutex::new(notes_rx),
         steps: Mutex::new(steps_rx),
+        typed: args.text.join(" "),
+        segments,
+        rate_cap: cap,
+        home: shown_home,
     };
     // History is a convenience: without it `get` carries on, saying so once.
     let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
@@ -427,7 +504,7 @@ async fn drive(
         }
     }
     if on_screen {
-        screen_loop(app, &mut session, ctx, out, err).await?;
+        screen_loop(app, &mut session, ctx, &text, out, err).await?;
     } else {
         prompt_loop(app, &mut session, input, ctx, out, err).await?;
     }
@@ -505,10 +582,22 @@ async fn drive_season(
     };
     let report = match held {
         Some(held) => {
-            let title = format!("{} — {}", args.text.join(" "), season.plans[index].summary);
+            let plan = &season.plans[index];
+            let title = format!("{} — {}", args.text.join(" "), plan.summary);
+            let fetching = season.fetch_count(index, args.redownload);
+            let dock = DockHeader {
+                command: dock_command(&ctx.typed),
+                facts: Some(season_facts(fetching, &plan.summary)),
+                segments: ctx.segments,
+                rate_cap: ctx.rate_cap.clone(),
+                landing: app
+                    .season_destination(&season, index)
+                    .map(|dir| landing_text(&dir, &ctx.home)),
+            };
             with_progress_screen(
                 held,
                 title,
+                dock,
                 ctx,
                 out,
                 Waiting {
@@ -551,12 +640,11 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
     let mut selected = 0;
     let mut scroll = 0;
     loop {
-        // The drawn frame's height: what the scroll limit must be worked out from.
-        let height = terminal
+        // The drawn frame's size: what the scroll limit must be worked out from.
+        let drawn = terminal
             .draw(|frame| render_season(frame, &model, selected, scroll))
             .map_err(on_terminal)?
-            .area
-            .height;
+            .area;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -579,7 +667,12 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
             }
             SeasonOutcome::Scroll(to) => {
                 // Not past what the pane, as drawn, can show: PgUp then moves what PgDn moved.
-                scroll = to.min(season_scroll_limit(&model, selected, height));
+                scroll = to.min(season_scroll_limit(
+                    &model,
+                    selected,
+                    drawn.width,
+                    drawn.height,
+                ));
             }
             SeasonOutcome::Skip => return Ok(None),
             SeasonOutcome::Ignored => {}
@@ -874,13 +967,14 @@ async fn screen_loop(
     app: &Usenaut,
     session: &mut Session,
     ctx: &Ctx,
+    command: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
     while session.state == State::Choosing {
         // What the screen may not print while it is up waits here until it is left.
         let mut deferred = Vec::new();
-        let chosen = choose_on_screen(app, session, ctx, &mut deferred).await;
+        let chosen = choose_on_screen(app, session, ctx, command, &mut deferred).await;
         // A pick keeps its screen up: what waited for it is written once it is gone.
         match chosen? {
             (Action::Pick(i), Some(held)) => {
@@ -943,22 +1037,23 @@ async fn choose_on_screen(
     app: &Usenaut,
     session: &mut Session,
     ctx: &Ctx,
+    command: &str,
     deferred: &mut Vec<u8>,
 ) -> Result<Chosen, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
     let (mut terminal, _screen) = enter_screen()?;
-    let mut model = shortlist_model(session, None, None);
+    let mut model = shortlist_model(session, None, None, command);
     let mut state = start(&model);
     loop {
-        let height = terminal
+        let size = terminal
             .draw(|frame| render(frame, &model, &state))
             .map_err(on_terminal)?
-            .area
-            .height;
+            .area;
+        let (width, height) = (size.width, size.height);
         // What on_key needs to know of the drawing: how tall the detail pane came out.
-        state.pane = crate::tui::shortlist::pane_height(&model, &state, height);
+        state.pane = crate::tui::shortlist::pane_height(&model, &state, width, height);
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -978,17 +1073,21 @@ async fn choose_on_screen(
             KeyOutcome::View(next) => state = next,
             KeyOutcome::Act(Action::Explain(row)) => {
                 act(app, session, Action::Explain(row)).await?;
-                model = shortlist_model(session, Some(row), None);
+                model = shortlist_model(session, Some(row), None, command);
                 state.selected = row;
                 state.explaining = true;
                 state.scroll = 0;
+                state.dropped_open = false;
+                state.dropped_scroll = 0;
             }
             KeyOutcome::Act(Action::More) => {
                 let status = (!more(app, session).await?).then(|| NO_MORE.to_owned());
-                model = shortlist_model(session, None, status);
+                model = shortlist_model(session, None, status, command);
                 state.selected = state.selected.min(model.rows.len().saturating_sub(1));
                 state.explaining = false;
                 state.scroll = 0;
+                state.dropped_open = false;
+                state.dropped_scroll = 0;
             }
             KeyOutcome::Act(Action::Refine(text)) => {
                 // Nothing may write to stderr while the screen is up: the pane's status line is
@@ -1008,7 +1107,7 @@ async fn choose_on_screen(
                     .await?;
                 ctx.note_session(session, deferred);
                 let status = take_note(&mut session.banners, &note);
-                model = shortlist_model(session, None, status);
+                model = shortlist_model(session, None, status, command);
                 state = start(&model);
             }
             KeyOutcome::Act(action) => {
@@ -1060,7 +1159,16 @@ async fn pick_on_screen(
         Some(scored) => scored.candidate.name().to_owned(),
         None => String::new(),
     };
-    with_progress_screen(held, title, ctx, out, deferred, |sink| {
+    let dock = DockHeader {
+        command: dock_command(&ctx.typed),
+        facts: dock_facts(session, index),
+        segments: ctx.segments,
+        rate_cap: ctx.rate_cap.clone(),
+        landing: app
+            .destination(session, index)
+            .map(|dir| landing_text(&dir, &ctx.home)),
+    };
+    with_progress_screen(held, title, dock, ctx, out, deferred, |sink| {
         app.act(session, Action::PickVia(index, by), sink)
     })
     .await
@@ -1077,6 +1185,7 @@ async fn pick_on_screen(
 async fn with_progress_screen<T, F>(
     mut held: Held,
     title: String,
+    dock: DockHeader,
     ctx: &Ctx,
     out: &mut dyn Write,
     deferred: Waiting<'_>,
@@ -1100,6 +1209,11 @@ where
         title,
         event: None,
         stopping: false,
+        command: dock.command,
+        facts: dock.facts,
+        segments: dock.segments,
+        rate_cap: dock.rate_cap,
+        landing: dock.landing,
     };
     let mut notes: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(TICK);
@@ -1379,54 +1493,138 @@ fn found_by(session: &Session, index: usize) -> Option<String> {
     }
 }
 
+/// A candidate's name and extension as `candidate_row` prints them: a RAR set by its set name,
+/// with no extension.
+fn name_parts(c: &usenaut_core::rank::Candidate) -> (&str, &str) {
+    match &c.archive {
+        Some(set) => (set.name.as_str(), ""),
+        None => (c.row.name.as_str(), c.row.extension.as_str()),
+    }
+}
+
+/// The name a shortlist row and a dropped row show, through `printable`.
+fn display_name(c: &usenaut_core::rank::Candidate) -> String {
+    let (name, extension) = name_parts(c);
+    format!("{}{}", printable(name), printable(extension))
+}
+
+/// The dig screen's model: the session's ladder steps, the rung that found row 1, and the
+/// telemetry. Query texts and reasons go through `printable`.
+pub fn dig_model(session: &Session) -> crate::tui::DigModel {
+    let steps = printable_steps(session.steps());
+    let surfaced = session.shortlist.first().map(|scored| {
+        let cells = row_cells(&scored.candidate);
+        let size = size_text(&scored.candidate);
+        (
+            display_name(&scored.candidate),
+            scored.score,
+            format!("{} · {} · {size}", cells.resolution, cells.codec),
+        )
+    });
+    crate::tui::DigModel::build(
+        &steps,
+        session.provenance(0),
+        session.bar_report(),
+        session.dropped().len(),
+        surfaced,
+    )
+}
+
+/// A candidate's size as the shortlist shows it.
+fn size_text(c: &usenaut_core::rank::Candidate) -> String {
+    format!(
+        "{:.1} GiB",
+        c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
+    )
+}
+
+/// The ladder's reports with the texts a user or an Easynews name can reach made printable.
+fn printable_steps(
+    steps: &[usenaut_core::ladder::StepReport],
+) -> Vec<usenaut_core::ladder::StepReport> {
+    steps
+        .iter()
+        .map(|step| usenaut_core::ladder::StepReport {
+            query: step.query.as_deref().map(printable),
+            skipped: step.skipped.as_deref().map(printable),
+            ..step.clone()
+        })
+        .collect()
+}
+
+/// The tokens a shortlist row shows beside its name, through `printable`: `-` when unknown.
+struct RowCells {
+    resolution: String,
+    codec: String,
+    source: String,
+    group: String,
+}
+
+/// A candidate's name parsed once into its cells.
+fn row_cells(c: &usenaut_core::rank::Candidate) -> RowCells {
+    let parsed = parse(name_parts(c).0);
+    let tag = |s: String| printable(&if s.is_empty() { "-".to_owned() } else { s });
+    RowCells {
+        resolution: tag(c
+            .resolution
+            .or(parsed.resolution)
+            .map(|r| format!("{r}p"))
+            .unwrap_or_default()),
+        codec: tag(parsed
+            .codec
+            .map(|c| c.as_str().to_owned())
+            .unwrap_or_default()),
+        source: tag(parsed
+            .source
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default()),
+        group: tag(parsed.group.unwrap_or_default()),
+    }
+}
+
 /// The shortlist as the full-screen view shows it: each cell is the token the plain row
-/// prints for the same field, through `printable`.
+/// prints for the same field, through `printable`. `command` is what the user typed after
+/// `get`; the header shows it quoted, with no flags.
 pub fn shortlist_model(
     session: &Session,
     explained: Option<usize>,
     status: Option<String>,
+    command: &str,
 ) -> crate::tui::ShortlistModel {
     let grades = session.grades();
-    let or_dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+    let report = session.bar_report();
     let rows = session
         .shortlist
         .iter()
         .enumerate()
         .map(|(i, scored)| {
             let c = &scored.candidate;
-            // A RAR set shows its set name and no extension, as `candidate_row` prints it.
-            let (name, extension) = match &c.archive {
-                Some(set) => (set.name.as_str(), ""),
-                None => (c.row.name.as_str(), c.row.extension.as_str()),
-            };
-            let parsed = parse(name);
-            let tag = |s: String| printable(&or_dash(s));
+            let cells = row_cells(c);
             crate::tui::RowView {
                 number: i + 1,
                 score: scored.score,
-                name: format!("{}{}", printable(name), printable(extension)),
-                resolution: tag(c
-                    .resolution
-                    .or(parsed.resolution)
-                    .map(|r| format!("{r}p"))
-                    .unwrap_or_default()),
-                codec: tag(parsed
-                    .codec
-                    .map(|c| c.as_str().to_owned())
-                    .unwrap_or_default()),
-                source: tag(parsed
-                    .source
-                    .map(|s| s.as_str().to_owned())
-                    .unwrap_or_default()),
-                group: tag(parsed.group.clone().unwrap_or_default()),
-                size: format!(
-                    "{:.1} GiB",
-                    c.row.raw_size as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
+                name: display_name(c),
+                resolution: cells.resolution,
+                codec: cells.codec,
+                source: cells.source,
+                group: cells.group,
+                size: size_text(c),
                 grade: grades.get(i).map_or(String::new(), ToString::to_string),
                 reason: session.reason(i).map(printable),
                 suspicious: session.suspicious(i).map(printable),
                 found_by: found_by(session, i),
+                parts: scored
+                    .parts
+                    .iter()
+                    .map(|p| crate::tui::PartView {
+                        component: printable(&p.component),
+                        points: p.points,
+                        detail: printable(&p.detail),
+                    })
+                    .collect(),
+                size_bytes: c.row.raw_size,
+                meets_bar: grades.get(i).is_some_and(|g| g.meets(report.bar)),
+                preselected: session.preselected == Some(i),
                 breakdown: if explained == Some(i) {
                     session
                         .explanation
@@ -1444,21 +1642,28 @@ pub fn shortlist_model(
         rows,
         preselected: session.preselected,
         banners: session.banners.iter().map(|b| printable(b)).collect(),
-        report: session
-            .bar_report()
-            .lines()
-            .iter()
-            .map(|l| printable(l))
-            .collect(),
-        steps: {
-            let bar = session.bar_report().bar;
-            session
-                .steps()
-                .iter()
-                .map(|step| printable(&step.line(bar)))
-                .collect()
-        },
+        report: report.lines().iter().map(|l| printable(l)).collect(),
+        dig: dig_model(session),
         status: status.map(|s| printable(&s)),
+        command: format!("get \"{}\"", printable(command)),
+        bar: report.bar.to_string(),
+        met: report.met,
+        of: report.of,
+        good_4k: report.good_4k.len(),
+        dropped: session.dropped().len(),
+        dropped_reasons: session
+            .dropped_reasons()
+            .into_iter()
+            .map(|(reason, n)| (printable(&reason), n))
+            .collect(),
+        dropped_rows: session
+            .dropped()
+            .iter()
+            .map(|d| crate::tui::DroppedView {
+                name: display_name(&d.candidate),
+                reasons: d.reasons.iter().map(|r| printable(r)).collect(),
+            })
+            .collect(),
     }
 }
 
@@ -1466,6 +1671,78 @@ pub fn shortlist_model(
 mod tests {
     use super::*;
     use usenaut_core::get::EpisodeOutcome;
+
+    #[test]
+    fn the_dock_command_is_the_typed_text_quoted_and_printable() {
+        assert_eq!(dock_command("dune part two"), "get \"dune part two\"");
+        assert_eq!(dock_command("a\u{202e}b\u{1b}c"), "get \"a?b?c\"");
+    }
+
+    #[test]
+    fn the_cap_is_the_flag_when_given_else_the_configured_limit() {
+        assert_eq!(
+            rate_cap(Some("5MB/s"), Some("40MB/s")).as_deref(),
+            Some("5MB/s")
+        );
+        assert_eq!(rate_cap(None, Some("40MB/s")).as_deref(), Some("40MB/s"));
+        assert_eq!(rate_cap(Some("5MB/s"), None).as_deref(), Some("5MB/s"));
+        assert_eq!(rate_cap(None, None), None);
+    }
+
+    #[test]
+    fn the_landing_folder_shows_home_as_a_tilde_and_ends_without_a_slash() {
+        let home = std::path::Path::new("/home/u");
+        let show = |dir: &str| landing_text(std::path::Path::new(dir), home);
+        assert_eq!(
+            show("/home/u/Downloads/movies/X (2024)"),
+            "~/Downloads/movies/X (2024)"
+        );
+        assert_eq!(
+            show("/home/u/Downloads/movies/X (2024)/"),
+            "~/Downloads/movies/X (2024)"
+        );
+        assert_eq!(show("/home/u"), "~");
+        // Only whole path components are home.
+        assert_eq!(show("/home/u2/x"), "/home/u2/x");
+        assert_eq!(show("/tmp/m/X"), "/tmp/m/X");
+        assert_eq!(show("/tmp/m/X (2024)/"), "/tmp/m/X (2024)");
+        assert_eq!(show("/tmp/a\u{202e}b\u{1b}c"), "/tmp/a?b?c");
+        // No home known: nothing is `~`.
+        let none = landing_text(std::path::Path::new("/tmp/m"), std::path::Path::new(""));
+        assert_eq!(none, "/tmp/m");
+        assert_eq!(landing_text(std::path::Path::new("/"), home), "/");
+    }
+
+    #[test]
+    fn the_season_facts_count_the_episodes_and_carry_the_plan_summary() {
+        assert_eq!(
+            season_facts(22, "22/22 from mmi DVD h264"),
+            "22 episodes · 22/22 from mmi DVD h264"
+        );
+        assert_eq!(season_facts(1, "1/1 from x"), "1 episode · 1/1 from x");
+        assert_eq!(season_facts(2, "a\u{202e}b"), "2 episodes · a?b");
+    }
+
+    #[test]
+    fn a_step_query_and_a_skip_reason_are_made_printable() {
+        let step = |query: Option<&str>, skipped: Option<&str>| usenaut_core::ladder::StepReport {
+            step: "2b".to_owned(),
+            query: query.map(str::to_owned),
+            new_rows: 3,
+            met: 1,
+            skipped: skipped.map(str::to_owned),
+            rescue: None,
+        };
+        let out = printable_steps(&[
+            step(Some("q\u{202e}x\u{1b}[2J"), None),
+            step(None, Some("why\u{202e}not")),
+        ]);
+        assert_eq!(out[0].query.as_deref(), Some("q?x?[2J"));
+        assert_eq!(out[0].skipped, None);
+        assert_eq!((out[0].new_rows, out[0].met), (3, 1));
+        assert_eq!(out[1].skipped.as_deref(), Some("why?not"));
+        assert_eq!(out[1].query, None);
+    }
 
     #[test]
     fn a_note_from_an_earlier_refine_is_not_taken_for_this_ones() {

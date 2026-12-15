@@ -10,3 +10,5 @@ date: '2026-12-10'
   OOM kills during G-05's mutation run: "pause your work please i think you're gobbling up ram",
   then "hold off the world gobbling mutant stuff until i say so". The memory cap and `JOBS` in
   `make mutants` (#54, #55) were the orchestrator's own response, not part of this preference.
+  The mutation hold was lifted on 2026-12-14 in favour of one run per epic
+  (P-1214-mutation-testing-runs-once-per-epic-before-it-lands).

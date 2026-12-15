@@ -128,6 +128,7 @@ Skipping triage means running the experiment while discarding the data.
 | `control-author` (agent) | Turn a thrice-sighted Bin 2 finding into a decision plus control. |
 | `ledger-ops` (skill) | Harness mechanics: author, supersede, add a control, debug a red gate. |
 | `tasks/README.md` | The task file format. |
+| `docs/reference.md` | How Usenaut behaves: ranking, the ladder, the config files, the LLM's limits. A change that alters one of those updates it in the same PR. |
 
 ### When not to use the loop
 

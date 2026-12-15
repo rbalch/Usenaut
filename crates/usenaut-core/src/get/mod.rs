@@ -316,6 +316,27 @@ impl Session {
         self.search.climb.as_ref()?.provenance.get(hash)
     }
 
+    /// Every row the hard filter dropped from the whole ranking, in the ranking's order.
+    pub fn dropped(&self) -> &[crate::rank::Dropped] {
+        &self.search.ranking.dropped
+    }
+
+    /// Each reason a row was dropped for, with how many dropped rows carry it, most common
+    /// first and alphabetical among equals. A row with two reasons counts under both.
+    pub fn dropped_reasons(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for reason in self.dropped().iter().flat_map(|d| &d.reasons) {
+            *counts.entry(reason.as_str()).or_default() += 1;
+        }
+        let mut counts: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(reason, n)| (reason.to_owned(), n))
+            .collect();
+        // BTreeMap order is by reason, and the sort is stable: equal counts stay alphabetical.
+        counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        counts
+    }
+
     /// What the whole ranking says about the bar.
     pub fn bar_report(&self) -> &BarReport {
         &self.search.report
@@ -1082,6 +1103,66 @@ impl Usenaut {
         }
     }
 
+    /// The folder row `index` of the page on show ends up in, or `None` when there is no such
+    /// row. For a RAR set it is the folder the set is unpacked into, not where its volumes land.
+    /// The file inside is not known before the set is fetched, so a set's folder is worked out
+    /// with the fallback extension (`mkv`); that matters only to a template with `{ext}` in
+    /// its folder.
+    ///
+    /// Read-only, and worked out by the code the fetch itself uses.
+    pub fn destination(&self, session: &Session, index: usize) -> Option<PathBuf> {
+        let pick = session.shortlist.get(index)?;
+        let found = &session.search;
+        let target = if pick.candidate.archive.is_some() {
+            self.movie_target(&found.title, found.year, archive::FALLBACK_EXTENSION)
+        } else {
+            self.pick_target(found, &pick.candidate.row.extension)
+        };
+        Some(target.dir)
+    }
+
+    /// Where a movie lands under the download root, by the configured template.
+    fn movie_target(&self, title: &str, year: Option<u16>, extension: &str) -> naming::Target {
+        let downloads = &self.config.downloads;
+        naming::movie_target(
+            &downloads.templates.movie,
+            &expand_tilde(&downloads.movies, &self.deps.home),
+            title,
+            year,
+            extension,
+        )
+    }
+
+    /// Where an episode lands under the download root, by the configured template.
+    fn tv_target(
+        &self,
+        show: &str,
+        year: Option<u16>,
+        episode: (u32, u32),
+        extension: &str,
+    ) -> naming::Target {
+        let downloads = &self.config.downloads;
+        naming::tv_target(
+            &downloads.templates.tv,
+            &expand_tilde(&downloads.tv, &self.deps.home),
+            show,
+            year,
+            episode,
+            extension,
+        )
+    }
+
+    /// Where the file `found` is about is saved: an episode's place for a TV get, a movie's
+    /// otherwise.
+    fn pick_target(&self, found: &Found, extension: &str) -> naming::Target {
+        match &found.tv {
+            Some(tv) => {
+                self.tv_target(&found.title, found.year, (tv.season, tv.episode), extension)
+            }
+            None => self.movie_target(&found.title, found.year, extension),
+        }
+    }
+
     fn page_size(&self) -> usize {
         self.config.behaviour.max_choices.max(1)
     }
@@ -1098,24 +1179,7 @@ impl Usenaut {
         if let Some(set) = &pick.candidate.archive {
             return self.fetch_archive(found, set, &source, progress).await;
         }
-        let downloads = &self.config.downloads;
-        let mut target = match &found.tv {
-            Some(tv) => naming::tv_target(
-                &downloads.templates.tv,
-                &expand_tilde(&downloads.tv, &self.deps.home),
-                &found.title,
-                found.year,
-                (tv.season, tv.episode),
-                &row.extension,
-            ),
-            None => naming::movie_target(
-                &downloads.templates.movie,
-                &expand_tilde(&downloads.movies, &self.deps.home),
-                &found.title,
-                found.year,
-                &row.extension,
-            ),
-        };
+        let mut target = self.pick_target(found, &row.extension);
         target.file = naming::unused_name(&target.dir, &target.file);
         self.fetch_from(&target, &source, row, self.timed(progress))
             .await

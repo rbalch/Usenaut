@@ -28,7 +28,7 @@ const PARTIAL: &str = ".usenaut-partial";
 const UNPACKING: &str = ".unpacking.tmp";
 
 /// The extension a file gets when the set's inner file has none.
-const FALLBACK_EXTENSION: &str = "mkv";
+pub(super) const FALLBACK_EXTENSION: &str = "mkv";
 
 fn cannot_unpack(set: &str, why: impl std::fmt::Display) -> Error {
     Error::Unsupported {
@@ -111,13 +111,7 @@ impl Usenaut {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or(FALLBACK_EXTENSION);
-        let mut target = naming::movie_target(
-            &downloads.templates.movie,
-            &root,
-            &found.title,
-            found.year,
-            extension,
-        );
+        let mut target = self.movie_target(&found.title, found.year, extension);
         target.file = naming::unused_name(&target.dir, &target.file);
         let unpacked = dir.join(UNPACKING);
         let (volumes, out) = (paths.clone(), unpacked.clone());
