@@ -1,0 +1,8 @@
+# Repo defaults. Managed policy and explicit session settings take precedence.
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+
+# Keep network restrictions; Auto-review handles eligible access requests.
+[sandbox_workspace_write]
+network_access = false

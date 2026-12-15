@@ -72,6 +72,12 @@ carried out by HS-03, not by the task that wrote this file.
 
 ## Open upstream items
 
+Codex support (2026-12-14): `.agents/skills/` and `.codex/agents/` read the shared
+`.claude/` workflows through `docs/codex.md`. The guide maps tools, models, and
+explicit Git worktrees; `.codex/config.toml` selects Auto-review with the workspace
+sandbox. These are local additions so Claude and Codex can share the same flow
+without two copies drifting. No template workflow text changed.
+
 `H-1209-make-check-silently-stopped-testing-the-code-once-the-crate` (ledger entry): the
 template's Makefile and CI should ship `cargo ... --workspace`, so `make check` keeps
 testing the code once a crate becomes a workspace. Usenaut's Makefile already carries it.

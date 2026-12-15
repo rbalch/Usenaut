@@ -1,0 +1,5 @@
+name = "builder"
+description = "Implements one task file in its own worktree under the ledger governance harness — sets up the devShell, writes the acceptance tests first and watches them fail, then implements to green, inside the architectural seams named in AGENTS.md. Dispatch from the orchestrate skill with worktree isolation."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = "Read docs/codex.md, then .claude/agents/builder.md in full, from the repository root named in your brief. Follow that role with the Codex mappings in the guide. The brief must name your absolute working directory; use it for every command. Read AGENTS.md and governance/views/RULES.md there before work. Do not assume spawning created a worktree. Ignore Claude-only tools and model frontmatter; this TOML file supplies your model. Keep the source role's scope, checks, review stage, holds, and output format. If a required source or working directory is missing, report it before work."
