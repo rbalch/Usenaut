@@ -106,6 +106,14 @@ struct Ctx {
     notes: Mutex<UnboundedReceiver<String>>,
     /// The lines of the title ladder's steps, as the core reports them while it climbs.
     steps: Mutex<UnboundedReceiver<String>>,
+    /// What the user typed after `get`, for the dock screen's header.
+    typed: String,
+    /// `[downloads] segments`, for the dock screen.
+    segments: u32,
+    /// The rate limit that applies, for the dock screen.
+    rate_cap: Option<String>,
+    /// The home directory, shown as `~` where a folder is under it.
+    home: PathBuf,
 }
 
 impl Ctx {
@@ -177,6 +185,65 @@ impl Stop {
     }
 }
 
+/// What the dock screen shows besides the progress itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockHeader {
+    /// The command as typed: `get "<text>"`, through `printable`.
+    pub command: String,
+    pub facts: Option<String>,
+    pub segments: u32,
+    pub rate_cap: Option<String>,
+    /// The folder the files land in, `~` for the home directory, no trailing `/`.
+    pub landing: Option<String>,
+}
+
+/// `get "<text>"`, the command as the dock's header shows it.
+fn dock_command(text: &str) -> String {
+    format!("get \"{}\"", printable(text))
+}
+
+/// The limit that applies: `--limit-rate` when given, else `bandwidth_limit`.
+fn rate_cap(flag: Option<&str>, configured: Option<&str>) -> Option<String> {
+    flag.or(configured).map(str::to_owned)
+}
+
+/// `dir` with `home` shown as `~`, through `printable`, with no trailing `/`.
+fn landing_text(dir: &std::path::Path, home: &std::path::Path) -> String {
+    let under_home = if home.as_os_str().is_empty() {
+        None
+    } else {
+        dir.strip_prefix(home).ok()
+    };
+    let shown = match under_home {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => dir.display().to_string(),
+    };
+    let trimmed = shown.trim_end_matches('/');
+    printable(if trimmed.is_empty() { &shown } else { trimmed })
+}
+
+/// `<n> episodes · <plan summary>`, through `printable`.
+fn season_facts(count: usize, summary: &str) -> String {
+    let noun = if count == 1 { "episode" } else { "episodes" };
+    format!("{count} {noun} · {}", printable(summary))
+}
+
+/// `★ <score> · <res> · <codec> · <source> · <size>` for row `index` of the page on show, with
+/// the tokens the shortlist's rows show.
+pub fn dock_facts(session: &Session, index: usize) -> Option<String> {
+    let scored = session.shortlist.get(index)?;
+    let cells = row_cells(&scored.candidate);
+    Some(format!(
+        "★ {} · {} · {} · {} · {}",
+        scored.score,
+        cells.resolution,
+        cells.codec,
+        cells.source,
+        size_text(&scored.candidate)
+    ))
+}
+
 /// The exit code of a download stopped by Ctrl-C: 128 + SIGINT.
 const INTERRUPTED: i32 = 130;
 
@@ -239,6 +306,12 @@ fn execute(
         None => PathBuf::new(),
     };
     let on_clear_winner = config.behaviour.on_clear_winner;
+    let segments = config.downloads.segments;
+    let cap = rate_cap(
+        args.limit_rate.as_deref(),
+        config.downloads.bandwidth_limit.as_deref(),
+    );
+    let shown_home = home.clone();
     let (llm, ask) = llm::client(&config.llm, args.no_llm);
     let deps = Deps::production(
         &config,
@@ -285,6 +358,10 @@ fn execute(
         cancel,
         notes: Mutex::new(notes_rx),
         steps: Mutex::new(steps_rx),
+        typed: args.text.join(" "),
+        segments,
+        rate_cap: cap,
+        home: shown_home,
     };
     // History is a convenience: without it `get` carries on, saying so once.
     let opened = paths::data_dir(env).and_then(|dir| History::open_in(&dir));
@@ -505,10 +582,22 @@ async fn drive_season(
     };
     let report = match held {
         Some(held) => {
-            let title = format!("{} — {}", args.text.join(" "), season.plans[index].summary);
+            let plan = &season.plans[index];
+            let title = format!("{} — {}", args.text.join(" "), plan.summary);
+            let fetching = season.fetch_count(index, args.redownload);
+            let dock = DockHeader {
+                command: dock_command(&ctx.typed),
+                facts: Some(season_facts(fetching, &plan.summary)),
+                segments: ctx.segments,
+                rate_cap: ctx.rate_cap.clone(),
+                landing: app
+                    .season_destination(&season, index)
+                    .map(|dir| landing_text(&dir, &ctx.home)),
+            };
             with_progress_screen(
                 held,
                 title,
+                dock,
                 ctx,
                 out,
                 Waiting {
@@ -1070,7 +1159,16 @@ async fn pick_on_screen(
         Some(scored) => scored.candidate.name().to_owned(),
         None => String::new(),
     };
-    with_progress_screen(held, title, ctx, out, deferred, |sink| {
+    let dock = DockHeader {
+        command: dock_command(&ctx.typed),
+        facts: dock_facts(session, index),
+        segments: ctx.segments,
+        rate_cap: ctx.rate_cap.clone(),
+        landing: app
+            .destination(session, index)
+            .map(|dir| landing_text(&dir, &ctx.home)),
+    };
+    with_progress_screen(held, title, dock, ctx, out, deferred, |sink| {
         app.act(session, Action::PickVia(index, by), sink)
     })
     .await
@@ -1087,6 +1185,7 @@ async fn pick_on_screen(
 async fn with_progress_screen<T, F>(
     mut held: Held,
     title: String,
+    dock: DockHeader,
     ctx: &Ctx,
     out: &mut dyn Write,
     deferred: Waiting<'_>,
@@ -1110,6 +1209,11 @@ where
         title,
         event: None,
         stopping: false,
+        command: dock.command,
+        facts: dock.facts,
+        segments: dock.segments,
+        rate_cap: dock.rate_cap,
+        landing: dock.landing,
     };
     let mut notes: Vec<String> = Vec::new();
     let mut tick = tokio::time::interval(TICK);
@@ -1567,6 +1671,57 @@ pub fn shortlist_model(
 mod tests {
     use super::*;
     use usenaut_core::get::EpisodeOutcome;
+
+    #[test]
+    fn the_dock_command_is_the_typed_text_quoted_and_printable() {
+        assert_eq!(dock_command("dune part two"), "get \"dune part two\"");
+        assert_eq!(dock_command("a\u{202e}b\u{1b}c"), "get \"a?b?c\"");
+    }
+
+    #[test]
+    fn the_cap_is_the_flag_when_given_else_the_configured_limit() {
+        assert_eq!(
+            rate_cap(Some("5MB/s"), Some("40MB/s")).as_deref(),
+            Some("5MB/s")
+        );
+        assert_eq!(rate_cap(None, Some("40MB/s")).as_deref(), Some("40MB/s"));
+        assert_eq!(rate_cap(Some("5MB/s"), None).as_deref(), Some("5MB/s"));
+        assert_eq!(rate_cap(None, None), None);
+    }
+
+    #[test]
+    fn the_landing_folder_shows_home_as_a_tilde_and_ends_without_a_slash() {
+        let home = std::path::Path::new("/home/u");
+        let show = |dir: &str| landing_text(std::path::Path::new(dir), home);
+        assert_eq!(
+            show("/home/u/Downloads/movies/X (2024)"),
+            "~/Downloads/movies/X (2024)"
+        );
+        assert_eq!(
+            show("/home/u/Downloads/movies/X (2024)/"),
+            "~/Downloads/movies/X (2024)"
+        );
+        assert_eq!(show("/home/u"), "~");
+        // Only whole path components are home.
+        assert_eq!(show("/home/u2/x"), "/home/u2/x");
+        assert_eq!(show("/tmp/m/X"), "/tmp/m/X");
+        assert_eq!(show("/tmp/m/X (2024)/"), "/tmp/m/X (2024)");
+        assert_eq!(show("/tmp/a\u{202e}b\u{1b}c"), "/tmp/a?b?c");
+        // No home known: nothing is `~`.
+        let none = landing_text(std::path::Path::new("/tmp/m"), std::path::Path::new(""));
+        assert_eq!(none, "/tmp/m");
+        assert_eq!(landing_text(std::path::Path::new("/"), home), "/");
+    }
+
+    #[test]
+    fn the_season_facts_count_the_episodes_and_carry_the_plan_summary() {
+        assert_eq!(
+            season_facts(22, "22/22 from mmi DVD h264"),
+            "22 episodes · 22/22 from mmi DVD h264"
+        );
+        assert_eq!(season_facts(1, "1/1 from x"), "1 episode · 1/1 from x");
+        assert_eq!(season_facts(2, "a\u{202e}b"), "2 episodes · a?b");
+    }
 
     #[test]
     fn a_step_query_and_a_skip_reason_are_made_printable() {
