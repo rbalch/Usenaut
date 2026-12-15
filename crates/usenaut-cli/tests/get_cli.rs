@@ -3353,6 +3353,27 @@ mod shortlist_view {
     }
 
     #[test]
+    fn the_dock_facts_use_the_tokens_of_the_shortlist_row() -> TestResult {
+        let session = session("")?;
+        let model = usenaut_cli::cmd::get::shortlist_model(&session, None, None, "");
+        for (i, row) in model.rows.iter().enumerate() {
+            assert_eq!(
+                usenaut_cli::cmd::get::dock_facts(&session, i),
+                Some(format!(
+                    "★ {} · {} · {} · {} · {}",
+                    row.score, row.resolution, row.codec, row.source, row.size
+                )),
+                "row {i}"
+            );
+        }
+        assert_eq!(
+            usenaut_cli::cmd::get::dock_facts(&session, model.rows.len()),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn hostile_names_and_banners_reach_the_model_as_question_marks() -> TestResult {
         // U+202E (a bidi override) and ESC in the name; JSON escapes keep the fixture valid.
         let mut session = session("-Ke\\u202ebab\\u001bX")?;

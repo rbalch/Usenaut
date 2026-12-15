@@ -22,7 +22,6 @@ use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
 use crate::llm::{LlmClient, jobs::throwaway_posters};
 use crate::metadata::METADATA_UNAVAILABLE_BANNER;
-use crate::paths::expand_tilde;
 use crate::prefs::TvPrefs;
 use crate::rank::{Candidate, Scored, rank_for_episode};
 use crate::request::{ParsedRequest, Request};
@@ -49,6 +48,16 @@ pub struct SeasonPlan {
     /// Aired episodes history says were already downloaded. Planning leaves them in
     /// `episodes`; a pick without `redownload` skips them.
     pub already_have: Vec<u32>,
+}
+
+impl SeasonPlan {
+    /// The planned episodes a pick fetches: all of them, less those history has unless
+    /// `redownload`. The one rule for the queue and for any count of it.
+    fn fetching(&self, redownload: bool) -> impl Iterator<Item = &PlannedEpisode> {
+        self.episodes
+            .iter()
+            .filter(move |p| redownload || !self.already_have.contains(&p.episode))
+    }
 }
 
 /// How a release key did over the season.
@@ -348,6 +357,13 @@ fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
 }
 
 impl SeasonSession {
+    /// How many episodes picking plan `plan` (0-based) fetches; 0 when there is no such plan.
+    pub fn fetch_count(&self, plan: usize, redownload: bool) -> usize {
+        self.plans
+            .get(plan)
+            .map_or(0, |p| p.fetching(redownload).count())
+    }
+
     /// One line per episode of plan `i` and its source; empty when there is no such plan.
     pub fn explain(&self, i: usize) -> Vec<String> {
         let Some(plan) = self.plans.get(i) else {
@@ -412,10 +428,8 @@ impl SeasonSession {
         }
         for planned in &plan.episodes {
             outcomes.insert(planned.episode, EpisodeOutcome::NotStarted);
-            if redownload || !plan.already_have.contains(&planned.episode) {
-                queue.push_back(planned);
-            }
         }
+        queue.extend(plan.fetching(redownload));
         if !redownload {
             for &n in &plan.already_have {
                 outcomes.insert(n, EpisodeOutcome::AlreadyHave);
@@ -597,10 +611,7 @@ impl Run<'_> {
             return EpisodeOutcome::Failed(Error::ReleaseGone.to_string());
         };
         let app = self.app;
-        let downloads = &app.config.downloads;
-        let mut target = naming::tv_target(
-            &downloads.templates.tv,
-            &expand_tilde(&downloads.tv, &app.deps.home),
+        let mut target = app.tv_target(
             &self.session.title,
             self.session.year,
             (self.session.season, planned.episode),
@@ -744,6 +755,19 @@ impl SeasonSession {
 }
 
 impl Usenaut {
+    /// The folder of plan `plan`'s first planned episode (0-based), or `None` when there is no
+    /// such plan or it plans no episodes.
+    pub fn season_destination(&self, season: &SeasonSession, plan: usize) -> Option<PathBuf> {
+        let first = season.plans.get(plan)?.episodes.first()?;
+        let target = self.tv_target(
+            &season.title,
+            season.year,
+            (season.season, first.episode),
+            &first.candidate.row.extension,
+        );
+        Some(target.dir)
+    }
+
     /// Search and plan a whole season, from `parsed`, a request of kind `Season`.
     ///
     /// The show and the season's aired episodes come from metadata first, and nothing is

@@ -43,6 +43,9 @@ pub fn panel(title: &str) -> Block<'_> {
         ))
 }
 
+/// The brand at the left of the header.
+pub const BRAND: &str = " ◢ USENAUT ";
+
 /// The top line: the brand in bold green, `command` dim, and `stats` right-aligned.
 pub fn header(frame: &mut Frame, area: Rect, command: &str, stats: Vec<Span<'static>>) {
     let stats_width: usize = stats.iter().map(|s| s.content.chars().count()).sum();
@@ -50,7 +53,7 @@ pub fn header(frame: &mut Frame, area: Rect, command: &str, stats: Vec<Span<'sta
     let [left, right] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(stats_width)]).areas(area);
     let brand = Span::styled(
-        " ◢ USENAUT ",
+        BRAND,
         Style::new().fg(RESOLUTION).add_modifier(Modifier::BOLD),
     );
     let command = Span::styled(command.to_owned(), Style::new().fg(DIM));
