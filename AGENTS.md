@@ -50,6 +50,11 @@ disagreement.
 
 ## How work gets done here
 
+**Codex:** project skills live in `.agents/skills/` and roles in `.codex/agents/`.
+Read `docs/codex.md` for tool, model, worktree, and permission mappings before
+running the shared workflows in `.claude/`. That guide changes client mechanics,
+not the project's review or governance rules.
+
 Two skills, in order. **`planner`** turns a conversation into a spec and task files.
 **`orchestrate`** turns task files into reviewed, squashed PRs against the spec's epic
 branch, merges them there, lands the epic on `develop`, and feeds every
