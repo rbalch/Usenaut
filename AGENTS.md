@@ -50,6 +50,14 @@ disagreement.
 
 ## How work gets done here
 
+**Codex:** project skills live in `.agents/skills/` and roles in `.codex/agents/`.
+Read `docs/codex.md` for tool, model, worktree, and permission mappings before
+running the shared workflows in `.claude/`. For Codex only,
+`docs/codex-review.md` replaces the shared scoring, duplicate-check, and repeat-review
+instructions where it says so. Both clients keep this base contract; Claude keeps
+its workflow. Live governance rules, security requirements, and human approvals
+still apply.
+
 Two skills, in order. **`planner`** turns a conversation into a spec and task files.
 **`orchestrate`** turns task files into reviewed, squashed PRs against the spec's epic
 branch, merges them there, lands the epic on `develop`, and feeds every

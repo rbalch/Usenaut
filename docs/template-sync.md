@@ -72,6 +72,19 @@ carried out by HS-03, not by the task that wrote this file.
 
 ## Open upstream items
 
+Codex review experiment (2026-12-14): `docs/codex-review.md` defines evidence for
+5/5, shared full-suite results with an independent Try it, and focused fix reviews.
+Codex roles and skills read it after the shared source. `AGENTS.md` names this
+Codex-only exception; `.claude/` stays unchanged for comparison. The user chose
+to keep the outside-feedback risk threshold and use one fresh reviewer after two
+unsuccessful rounds on a disputed finding. No CI control or model change.
+
+Codex support (2026-12-14): `.agents/skills/` and `.codex/agents/` read the shared
+`.claude/` workflows through `docs/codex.md`. The guide maps tools, models, and
+explicit Git worktrees; `.codex/config.toml` selects Auto-review with the workspace
+sandbox. These are local additions so Claude and Codex can share the same flow
+without two copies drifting. No template workflow text changed.
+
 `H-1209-make-check-silently-stopped-testing-the-code-once-the-crate` (ledger entry): the
 template's Makefile and CI should ship `cargo ... --workspace`, so `make check` keeps
 testing the code once a crate becomes a workspace. Usenaut's Makefile already carries it.
