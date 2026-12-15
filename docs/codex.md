@@ -2,8 +2,9 @@
 
 Codex reads `AGENTS.md` for the project contract. Project skills live in
 `.agents/skills/`; agent roles and settings live in `.codex/`. The skill and role
-entry points read the existing `.claude/` files so both clients use one workflow.
-Keep those source files when using Codex.
+entry points read the existing `.claude/` files as their base. Codex then applies
+[its review policy](codex-review.md); Claude keeps its own process. Keep those
+source files when using Codex; do not edit them to tune Codex.
 
 Start a new Codex session after installing these files. Trust this repo to load
 its project settings. Invoke `$planner`, `$orchestrate tasks/<slug>`,
@@ -26,15 +27,17 @@ Follow `P-1214-routine-agent-work-proceeds-without-prompts` for when to ask.
 
 ## Tool and model mappings
 
-These mappings replace only Claude-specific mechanics in the source workflows.
-Their scope, test-first checks, review stages, triage, and human decisions still
+Read the shared role or skill, then `docs/codex-review.md`. Its named replacements
+take precedence over the shared scoring, check repetition, and fix-loop wording,
+including older instructions to preserve every source check. Other requirements,
+including test-first checks, review stages, triage, and human decisions, still
 apply. Reading a workflow to maintain it does not start that workflow.
 
 | Claude instruction | Codex action |
 |---|---|
 | `Agent`, `subagent_type: <role>` | Spawn the matching role in `.codex/agents/<role>.toml`. |
 | `SendMessage` | Send a message to a running worker; use the follow-up/resume tool to start an idle worker again. |
-| `AskUserQuestion` | Use the available user-question tool. If it is asynchronous, wait for the answer before dependent work. |
+| `AskUserQuestion` | In Plan mode, prefer the native `request_user_input` picker when available. Otherwise use the available question tool, preferably `request_user_input_async`. Put the recommended choice first and label it `(Recommended)`; keep the client's free-text answer available. Wait for an answer before dependent work. |
 | `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write` | Use file reads, `rg`, shell commands, and patch tools available in this session. |
 | `isolation: "worktree"`, `EnterWorktree` | Create and name a Git worktree before dispatch; see below. |
 | Session scratchpad | Make a unique directory under `/tmp` for the run; give each worker its own subfolder. |
@@ -56,6 +59,11 @@ can take precedence over a spawn override. Never send Claude model names.
 Respect the session's worker limit. Queue work when slots are full; do not drop
 reviewers. A role's read-only wording is a work constraint, not a separate OS
 sandbox: workers inherit the parent's permissions.
+
+The app controls keyboard navigation and the question widget. Do not claim the
+fallback has the native picker's arrow-key interface. Repo files cannot switch a
+running chat's mode. Do not send repeated test questions once the user has picked
+their preferred interface.
 
 ## Worktrees
 

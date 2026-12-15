@@ -4,6 +4,9 @@ description: Sort a human's dislike of agent output into already-lintable, artic
 ---
 
 Read `docs/codex.md` first, then read `.claude/skills/finding-triage/SKILL.md` in full.
-Follow that workflow with the Codex tool, model, and worktree mappings in the guide.
+Then read `docs/codex-review.md`; its named Codex-only replacements take precedence
+over shared scoring, check repetition, and repeat-review instructions. Follow the
+remaining workflow with the guide's tool, model, and worktree mappings. Pass the
+review policy to every worker brief; do not edit `.claude/` to tune Codex.
 Resolve both paths from the repository root, not this skill's folder.
 When the workflow calls another skill, use its entry under `.agents/skills/`.
