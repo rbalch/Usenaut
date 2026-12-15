@@ -128,7 +128,7 @@ Run no `make mutants` on a task: mutation testing runs once per epic, before it 
 (P-1214-mutation-testing-runs-once-per-epic-before-it-lands). Prove your tests bite by planting
 defects by hand in what you changed, reverting each, and report `make mutants: runs at landing`.
 When a brief is a fix for mutants that survived the landing run, it names them: add a test that
-kills each, or say why it is equivalent (a mutant that cannot change behaviour), and re-run only
+kills each, in the mutated crate (`make mutants` runs only that crate's tests), or say why it is equivalent (a mutant that cannot change behaviour), and re-run only
 those functions, `make mutants BASE=origin/develop MUTANTS_ARGS='-F <fn> -F <fn>'` (bare names, methods too; an
 unanchored regex over the mutant name and path). Such a task's red is each named mutant missed
 before your tests and caught after (that targeted run, before and after), not a failing commit:
