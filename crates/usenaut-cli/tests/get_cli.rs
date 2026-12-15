@@ -3500,6 +3500,8 @@ mod shortlist_view {
                 assert_eq!(view.detail, part.detail, "detail {i}");
             }
             assert_eq!(row.size_bytes, scored.candidate.row.raw_size, "size {i}");
+            let gib = scored.candidate.row.raw_size as f64 / (1u64 << 30) as f64;
+            assert_eq!(row.size, format!("{gib:.1} GiB"), "size text {i}");
             assert_eq!(row.meets_bar, grades[i].meets(bar), "meets {i}");
             assert_eq!(row.preselected, session.preselected == Some(i), "star {i}");
         }
@@ -3736,6 +3738,7 @@ mod shortlist_view {
                 row.group.as_str(),
                 row.size.as_str(),
             ] {
+                assert!(!cell.is_empty(), "row {}: an empty cell", i + 1);
                 let at = line[from..]
                     .find(cell)
                     .ok_or_else(|| format!("row {}: {cell:?} not in order in {line:?}", i + 1))?;
