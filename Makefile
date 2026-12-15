@@ -112,7 +112,14 @@ MEMCAP ?= 12G
 # MUTANTS_ARGS goes to cargo-mutants as written: -F is an unanchored regex over the mutant name
 # and file path (`-F prompt_loop`; a method by its bare name, `-F timed`), so it may select
 # extra mutants but never drops a function's own; a literal $ must be written $$.
-JOBS ?= 4
+# Mutants run gently by default (the human, 2026-12-14): 2 at once, CPU capped at MUTANTS_CPU,
+# lowest CPU and IO priority, and each mutant runs only its own crate's tests, so a test that
+# kills a mutant must live in the mutated crate (core code tested only from the CLI reads as missed).
+# The screen-drawing code (tui/) is left out: hand plants and the screen tests cover it, and it
+# was ~85% of the mutants of a TUI epic. Set MUTANTS_EXCLUDE= to include it.
+JOBS ?= 2
+MUTANTS_CPU ?= 800%
+MUTANTS_EXCLUDE ?= crates/usenaut-cli/src/tui/**
 MEMCAP_RUN = $(shell systemd-run --user --scope -q true >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=$(MEMCAP) -p MemorySwapMax=0 -p OOMPolicy=continue --)
 
 mutants: export MUTANTS_BASE = $(BASE)
@@ -126,7 +133,7 @@ mutants: ## Mutation-test Rust code changed since BASE (default origin/develop)
 		printf 'mutants: nothing to mutate (no Rust change since %s)\n' "$$MUTANTS_BASE"; \
 	else \
 		$(if $(MEMCAP_RUN),,echo 'mutants: no user systemd; running without a memory cap' >&2;) \
-		$(MEMCAP_RUN) cargo mutants --workspace --jobs $(JOBS) --in-diff build/mutants.diff --output build/ $(MUTANTS_ARGS); rc=$$?; \
+		$(if $(MEMCAP_RUN),$(MEMCAP_RUN:--=-p CPUQuota=$(MUTANTS_CPU) --),) nice -n 19 ionice -c3 cargo mutants --workspace --test-workspace=false $(if $(MUTANTS_EXCLUDE),--exclude '$(MUTANTS_EXCLUDE)') --jobs $(JOBS) --in-diff build/mutants.diff --output build/ $(MUTANTS_ARGS); rc=$$?; \
 		if [ $$rc -ne 0 ]; then echo "mutants: cargo-mutants exited $$rc (2 missed, 3 timeout, 4 baseline failed)" >&2; fi; \
 		exit $$rc; \
 	fi

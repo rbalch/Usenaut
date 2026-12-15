@@ -1,0 +1,38 @@
+ ◢ USENAUT get "dune part two" · step 1 of the ladder                                                   3 ranked  43 dropped  bar 1080p 2/3
+╭ SHORTLIST ────────────────────────────────────────────────────────────────────╮╭ WHY #1 · kebab 2160p web-dl ────────────────────────────╮
+│ ■ resolution  ■ source  ■ codec  ■ size/h  ■ audio  ░ penalty                 ││ +40 ■ resolution 2160p                                  │
+│                                                                               ││ +18 ■ source web-dl                                     │
+│▌1 ★ 51 ░░░░░░░░░░│████████████████████████             ▬▬▬▬▬▬▬▬▬▬▬▬  23.0 GiB ││ +10 ■ codec hevc                                        │
+│▌      Dune.Part.Two.2160p.MAX.WEB-DL.DDP5.1.Atmos.DV.H.265-Kebab.mkv          ││ +20 ■ size 8.3 GiB/h, web-dl band 3–10                  │
+│▌      2160p hevc · web-dl · kebab                                             ││ −40 ■ hdr DV, no fallback                               │
+│                                                                               ││  +3 ■ audio Atmos                                       │
+│ 2   37           │██████████                           ▬▬▬▬▬▬▬▬▬▬▬▬   3.0 GiB ││ =51   total                                             │
+│       Dune_Part_Two-2025-1080p_x264_eng_sub_ita_eng_ac3-ildragonero2.mkv      ││                                                         │
+│       1080p h264 · no source · ildragonero2                                   ││found by "dune part two" (step 1, title)                 │
+│                                                                               ││meets bar yes  good 4K yes                               │
+│ 3   13           │███                                  ▬▬▬▬▬▬▬▬▬▬▬▬   4.2 GiB ││llm off (--no-llm)                                       │
+│       Dune - Part two.avi                                                     ││                                                         │
+│       720p xvid · no source · no group                                        ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               ││                                                         │
+│                                                                               │╰─────────────────────────────────────────────────────────╯
+│                                                                               │╭ 43 DROPPED · top reasons ───────────────────────────────╮
+│                                                                               ││title mismatch ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆ 21    │
+│                                                                               ││runtime        ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆ 13                  │
+│                                                                               ││sample         ▆▆▆▆▆▆▆▆▆▆▆ 7                             │
+│                                                                               ││blocked src ts ▆▆▆ 2                                     │
+╰───────────────────────────────────────────────────────────────────────────────╯╰─────────────────────────────────────────────────────────╯
+ ↑↓ move   enter get it   w why   d dropped   m more   / refine   t steps   q abort

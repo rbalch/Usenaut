@@ -1,0 +1,38 @@
+ ◢ USENAUT get "transformers revenge of the fallen" · digging                                 step 1 empty · descending until something meet
+                ╭ STEP 1 · your words ─────────────────────────────────────────────────────────────────╮╭ TELEMETRY ───────────────────────╮
+    0 m ◯ 1     │"transformers revenge of the fallen"                0 candidates                      ││queries fired         5           │
+        ┃       │                                                                                      ││rows ranked           4           │
+        ┃       ╰──────────────────────────────────────────────────────────────────────────────────────╯│rows dropped          297         │
+        ┃       ╭ STEP 2a · TMDB's other titles · STRUCK ──────────────────────────────────────────────╮│meets 1080p           1           │
+        ┃       │"transformers 2 2009"                               4 new · 1 meets ✔                 ││good 4K               none        │
+        ┃       │"transformers 2 revenge of the fallen 2009"         0 new                             ││                                  │
+        ┃       │"transformers ii revenge of the fallen 2009"        0 new                             │╰──────────────────────────────────╯
+  −1 km ◉ 2a    │"transformers 2009"                                 0 new                             │╭ SURFACED ★ 37 ───────────────────╮
+        ┃       │                                                                                      ││Transformers 2 - Die Rache.mp4    │
+        ┃       ╰──────────────────────────────────────────────────────────────────────────────────────╯│1080p · h264 · 4.2 GiB            │
+        ┃       ╭ STEP 2b · LLM phrases · not needed ──────────────────────────────────────────────────╮│via TMDB alternative title        │
+        ┃       │skipped: 2a met the bar                                                               ││                                  │
+        ┃       │                                                                                      │╰──────────────────────────────────╯
+        ┃       ╰──────────────────────────────────────────────────────────────────────────────────────╯
+  −2 km ◯ 2b    ╭ STEP 3 · RAR sets · not needed ──────────────────────────────────────────────────────╮
+        ┃       │skipped: 2a met the bar                                                               │
+        ┃       │                                                                                      │
+        ┃       ╰──────────────────────────────────────────────────────────────────────────────────────╯
+        ┃
+        ┃
+        ┃
+  −5 km ◯ 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+ enter see the shortlist   t steps   q abort
