@@ -243,18 +243,22 @@ you overrode the winner, and the score breakdown.
   writes nothing and never suggests that change again. Anything else writes nothing and asks
   again next time. `prefs suggest --all` lists every answered suggestion.
 
-## Commands that behave in ways `--help` does not say
+## Commands
 
-- **`get` refuses without a terminal** unless given `--pick N`, or `--yes` where
-  `on_clear_winner = "auto"` and #1 is a clear winner that meets the quality bar. A `--yes`
-  that does not apply says so and still opens the shortlist.
-- **`usenaut doctor`** checks secrets, config, prefs, download directories and the optional
-  TMDB and NZBGeek keys, and exits non-zero on any failure. `usenaut doctor --live` also runs
-  one Easynews search, one NZBGeek search and probes the LLM.
-- **`usenaut search`** runs the same search, filter, rank and ladder as `get` and stops at the
-  report. It downloads nothing. `--why` adds the score breakdown and which query found each
-  row, and `--dropped` lists the filtered rows with every reason.
-- **`usenaut parse`** runs the release-name parser alone, with no network.
+| Command | What it does |
+|---|---|
+| `usenaut "<text>"`, `usenaut get "<text>"` | Search and open the shortlist or season plans. Without a terminal, pass `--pick N` or use `--yes` with `on_clear_winner = "auto"` and a clear winner that meets the bar. If `--yes` does not apply, Usenaut says why and still offers the shortlist. |
+| `usenaut --list "<text>"`, `usenaut search "<text>"` | Print the full ranking or the season plans and their explanations. `--why` adds score breakdowns and source queries. `--dropped` lists filtered rows and reasons. `--raw` and `--type audio` print rows as found. Lists never prompt or download. |
+| `usenaut doctor` | Check secrets, config, prefs, download directories and optional TMDB and NZBGeek keys. Exit non-zero on failure. `--live` searches Easynews and NZBGeek once each and probes the LLM. |
+| `usenaut parse` | Run the release-name parser without network calls. |
+
+A list reads one result page for a film or episode by default. Set `--pages N` to
+change that limit. The bare request and `get` read up to three pages. Season and
+sister-episode searches keep their three-page limit in all forms.
+
+Running `usenaut` alone gives clap's missing `TEXT` error. A subcommand name takes
+precedence over request text. `usenaut doctor` runs the health check, and
+`usenaut "doctor who"` searches for Doctor Who.
 
 ## The NZBGeek lookup
 

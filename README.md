@@ -9,6 +9,10 @@ Ask for a film, an episode or a whole season in plain words. Usenaut searches
 files, shows where every point came from, and downloads what you pick. It runs on your own
 machine, for one user, and is written in Rust.
 
+Run `usenaut "dune part two"` to choose a release, or
+`usenaut --list "dune part two"` to list the results. `get` is an alias for the bare
+request and `search` is an alias for `--list`.
+
 <br clear="right">
 
 ## What it does for you
@@ -41,12 +45,12 @@ machine, for one user, and is written in Rust.
  ↑↓ move   enter get it   w why   d dropped   m more   / refine   t steps   q quit
 ```
 
-This is the shortlist screen of `usenaut get "dune part two"`, trimmed to its left half.
+This is the shortlist screen of `usenaut "dune part two"`, trimmed to its left half.
 The right half explains the highlighted row.
 
 ## The screens
 
-On a terminal, `usenaut get` opens four full-screen views. `--plain` keeps the numbered
+On a terminal, `usenaut "<text>"` opens full-screen views. `--plain` keeps the numbered
 prompt, and so does piping the output.
 
 - **Shortlist.** The ranked releases as cards, with a bar for each score part. A side panel

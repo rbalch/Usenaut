@@ -1672,7 +1672,11 @@ async fn with_the_llm_down_the_clause_is_ignored_one_banner_says_so_and_pick_sti
         .await?
         .into_session()?;
     assert_eq!(r.search.queries(), ["dune part two"]);
-    assert_eq!(s.banners, [format!("{OFFLINE} (ignored: \"but not 4k\")")]);
+    assert_eq!(
+        s.listing().lead,
+        [format!("{OFFLINE} (ignored: \"but not 4k\")")]
+    );
+    assert!(!s.banners.iter().any(|line| line.starts_with(OFFLINE)));
     assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
     assert_eq!(
         names(&s).first(),
@@ -1842,7 +1846,11 @@ async fn a_down_llm_costs_one_call_for_the_whole_session() -> TestResult {
         1,
         "the advice and the Refine calls are skipped"
     );
-    assert_eq!(s.banners.len(), 1, "{:?}", s.banners);
+    assert_eq!(
+        s.listing().lead,
+        [format!("{OFFLINE} (ignored: \"but not 4k\")")]
+    );
+    assert!(!s.banners.iter().any(|line| line.starts_with(OFFLINE)));
     assert_eq!(
         s.advice.as_ref().map(|a| a.source),
         Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))

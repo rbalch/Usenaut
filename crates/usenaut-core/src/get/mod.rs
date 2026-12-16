@@ -179,6 +179,24 @@ pub enum Authorisation {
     PreAuthorised,
 }
 
+/// The whole ranking for a movie or episode.
+pub struct Listing<'a> {
+    pub ranking: &'a Ranking,
+    /// One grade for each candidate in the full ranking, in the same order.
+    pub grades: &'a [Grade],
+    pub page: (u32, u32),
+    pub climb: Option<&'a Climb>,
+    pub film_runtime: Option<u32>,
+    /// Banners raised while reading the request.
+    pub lead: &'a [String],
+    /// Request notes and lookup notices, printed before the step lines.
+    pub before_steps: &'a [String],
+    /// The first LLM failure after parsing, if there was one.
+    pub after_steps: Option<&'a str>,
+    /// Every search came back empty.
+    pub nothing_found: bool,
+}
+
 /// One `get` in progress.
 pub struct Session {
     /// The page on show, at most `behaviour.max_choices` long.
@@ -187,6 +205,9 @@ pub struct Session {
     pub preselected: Option<usize>,
     /// Notices to show before the shortlist.
     pub banners: Vec<String>,
+    lead: Vec<String>,
+    listing_before_steps: Vec<String>,
+    listing_after_steps: Option<String>,
     /// What the LLM advised about the near-ties, when there were near-ties to advise on.
     pub advice: Option<Advice>,
     /// The clause of the request the rules could not read and left out of the search; the
@@ -231,6 +252,7 @@ struct Found {
     /// found it.
     climb: Option<Climb>,
     ranking: Ranking,
+    nothing_found: bool,
     offset: usize,
     /// Who said "go" for this get; history records it. `Asked` after a title swap, whatever
     /// the caller said.
@@ -273,6 +295,21 @@ impl Found {
 }
 
 impl Session {
+    /// The full ranking, its source and the notices in listing order.
+    pub fn listing(&self) -> Listing<'_> {
+        Listing {
+            ranking: &self.search.ranking,
+            grades: &self.search.grades,
+            page: (self.search.page.page, self.search.page.num_pages),
+            climb: self.search.climb.as_ref(),
+            film_runtime: self.search.movie.as_ref().and_then(|m| m.runtime_mins),
+            lead: &self.lead,
+            before_steps: &self.listing_before_steps,
+            after_steps: self.listing_after_steps.as_deref(),
+            nothing_found: self.search.nothing_found,
+        }
+    }
+
     /// Did the title change because TMDB did not know the typed one? Then nothing downloads
     /// without a pick, whatever `--yes` and the user's preference say.
     pub fn title_swapped(&self) -> bool {
@@ -367,6 +404,7 @@ impl Session {
         }
         if let Some(line) = reason.banner(ignored) {
             self.llm_failure_noted = true;
+            self.listing_after_steps = Some(line.clone());
             self.banners.insert(0, line);
         }
     }
@@ -414,6 +452,7 @@ pub struct Usenaut {
     step_notes: Option<NoteSink>,
     /// The furthest step of the ladder a movie `get` climbs.
     max_step: Step,
+    pages: u32,
 }
 
 /// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
@@ -439,6 +478,14 @@ pub async fn advised(
 }
 
 impl Usenaut {
+    /// Result pages a film or single-episode search reads at most.
+    pub fn with_pages(self, pages: u32) -> Usenaut {
+        Usenaut {
+            pages: pages.max(1),
+            ..self
+        }
+    }
+
     pub fn new(config: Config, secrets: Secrets, prefs: VideoPrefs, deps: Deps) -> Usenaut {
         Usenaut {
             config,
@@ -451,6 +498,7 @@ impl Usenaut {
             notes: None,
             step_notes: None,
             max_step: Step::Archives,
+            pages: SEARCH_PAGES,
         }
     }
 
@@ -628,7 +676,7 @@ impl Usenaut {
                 search_all(
                     &*self.deps.search,
                     &SearchQuery::new(query.clone(), self.file_type),
-                    SEARCH_PAGES,
+                    self.pages,
                 )
                 .await?,
             );
@@ -666,10 +714,31 @@ impl Usenaut {
             Some(c) => c.video_rows().to_vec(),
             None => page.rows.clone(),
         };
+        let lead: Vec<_> = parsed
+            .degraded
+            .and_then(|reason| reason.banner(parsed.ignored_clause.as_deref()))
+            .into_iter()
+            .collect();
+        let llm_failure_noted = !lead.is_empty();
+        let mut listing_before_steps = parsed.notes.clone();
+        if let Some(error) = looked_up.metadata_error {
+            // A listing stays quiet when TMDB was never configured.
+            if self.secrets.tmdb_api_key.is_some() {
+                listing_before_steps.push(format!("metadata unavailable: {error}"));
+            }
+        } else {
+            listing_before_steps.extend(looked_up.banners.iter().cloned());
+        }
+        if facts_failed {
+            listing_before_steps.push(FILM_FACTS_UNAVAILABLE_BANNER.to_owned());
+        }
         let mut session = Session {
             shortlist: Vec::new(),
             preselected,
             banners: Vec::new(),
+            lead,
+            listing_before_steps,
+            listing_after_steps: None,
             advice,
             ignored_clause: parsed.ignored_clause.clone(),
             state,
@@ -678,7 +747,7 @@ impl Usenaut {
             history_warning: None,
             confirmed: false,
             llm,
-            llm_failure_noted: false,
+            llm_failure_noted,
             title_swapped: swapped,
             search: Found {
                 request: request.clone(),
@@ -704,6 +773,7 @@ impl Usenaut {
                 page,
                 climb,
                 ranking,
+                nothing_found,
                 offset: 0,
                 auth,
                 movie: looked_up.found,
@@ -712,9 +782,6 @@ impl Usenaut {
             },
         };
         session.show(0, self.page_size());
-        if let Some(reason) = parsed.degraded {
-            session.note_llm_failure(reason, parsed.ignored_clause.as_deref());
-        }
         if let Some(reason) = looked_up.llm_failure {
             session.note_llm_failure(reason, None);
         }
@@ -743,8 +810,13 @@ impl Usenaut {
 
         if let Some(r) = resolved.filter(|r| r.degraded) {
             session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
+            session
+                .listing_before_steps
+                .push(METADATA_UNAVAILABLE_BANNER.to_owned());
             if let Some(why) = r.reason {
-                session.note(format!("TVmaze: {why}"));
+                let line = format!("TVmaze: {why}");
+                session.note(line.clone());
+                session.listing_before_steps.push(line);
             }
         }
         if session.state == State::Choosing {
@@ -886,7 +958,7 @@ impl Usenaut {
             &*self.deps.search,
             llm,
             &case,
-            SEARCH_PAGES,
+            self.pages,
             None,
             &mut progress,
         )

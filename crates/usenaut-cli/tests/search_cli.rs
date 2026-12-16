@@ -1,5 +1,7 @@
 //! Acceptance tests for G-01: `usenaut search`, driving `run` in-process against wiremock.
 
+mod support;
+
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -50,6 +52,7 @@ fn run_search_with(
     let rt = tokio::runtime::Runtime::new()?;
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        support::mount_tvmaze(&server).await;
         Mock::given(method("GET"))
             .and(path("/2.0/search/solr-search/advanced"))
             .respond_with(ResponseTemplate::new(status).set_body_raw(body, "text/html"))
@@ -62,8 +65,8 @@ fn run_search_with(
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n{extra_config}",
-            server.uri()
+            "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n{extra_config}",
+            uri = server.uri()
         ),
     )?;
     if let Some(prefs) = video_prefs {
@@ -441,19 +444,18 @@ fn the_users_prefs_file_drives_the_ranking() -> TestResult {
 }
 
 #[test]
-fn a_season_request_ranks_the_season_and_a_bad_prefs_file_is_one_error_line() -> TestResult {
+fn a_season_request_lists_plans_and_a_bad_prefs_file_is_one_error_line() -> TestResult {
     let o = run_search(
         200,
         fixture("season-babylon5-s05-p1.json")?,
         &["search", "babylon 5 s05"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
-    let rows = ranked_rows(&o.out);
-    assert!(!rows.is_empty(), "{}", o.out);
-    assert!(rows.iter().all(|r| r.contains("S05")), "{}", o.out);
     assert!(
-        rows.iter().any(|r| r.contains("RARBG")),
-        "the S05 pack: {}",
+        o.out
+            .lines()
+            .any(|line| line.starts_with("  1  22/22 from ")),
+        "{}",
         o.out
     );
     let bad = run_search_with(
@@ -1199,6 +1201,7 @@ fn run_ladder(
     let hostile = HOSTILE.get();
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        support::mount_tvmaze(&server).await;
         for (query, body) in routes {
             Mock::given(method("GET"))
                 .and(path("/2.0/search/solr-search/advanced"))
@@ -1306,7 +1309,7 @@ fn run_ladder(
         cfg.path().join("usenaut/config.toml"),
         format!(
             "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
-             [metadata]\ntmdb_base_url = \"{uri}/3\"\n",
+             [metadata]\ntmdb_base_url = \"{uri}/3\"\ntvmaze_base_url = \"{uri}\"\n",
             uri = server.uri()
         ),
     )?;
@@ -1940,5 +1943,20 @@ fn hostile_titles_and_phrases_reach_search_output_neutralised() -> TestResult {
         "the hostile phrase reached the step line: {}",
         o.out
     );
+    Ok(())
+}
+
+#[test]
+fn both_listing_forms_send_the_confirmed_title_first() -> TestResult {
+    for command in ["search", "--list"] {
+        let got = run_ladder(
+            &rotf_routes()?,
+            Tmdb::Typo,
+            Ladder::Phrases,
+            &[command, "transformers revenge of the falen"],
+        )?;
+        assert_eq!(got.out.code, 0, "{}", got.out.err);
+        assert_eq!(got.queries.first().map(String::as_str), Some(ROTF));
+    }
     Ok(())
 }

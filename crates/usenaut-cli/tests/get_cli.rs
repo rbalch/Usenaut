@@ -3,6 +3,8 @@
 //! `rawSize` is divided by 1000 so a body can be served, which moves rows across the size
 //! bands: these tests check what `get` does, not which row the ranking puts first.
 
+mod support;
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::Cursor;
@@ -2043,13 +2045,6 @@ mod season {
         Ok(json.to_string())
     }
 
-    fn tvmaze_file(name: String) -> ResponseTemplate {
-        match std::fs::read(docs(&format!("get/fixtures/tvmaze/{name}"))) {
-            Ok(bytes) => ResponseTemplate::new(200).set_body_raw(bytes, "application/json"),
-            Err(_) => ResponseTemplate::new(404),
-        }
-    }
-
     fn run(args: &[&str], input: &str, tty: bool) -> Result<Run, Box<dyn Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
@@ -2087,28 +2082,7 @@ mod season {
                 })
                 .mount(&server)
                 .await;
-            // TVmaze, by slug, from the recorded captures.
-            Mock::given(method("GET"))
-                .and(path("/search/shows"))
-                .respond_with(|r: &Request| {
-                    let q = r
-                        .url
-                        .query_pairs()
-                        .find(|(k, _)| k == "q")
-                        .map(|(_, v)| v.trim().to_lowercase().replace(' ', "-"))
-                        .unwrap_or_default();
-                    tvmaze_file(format!("search-{q}.json"))
-                })
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .and(path_regex(r"^/shows/\d+/episodes$"))
-                .respond_with(|r: &Request| {
-                    let id = r.url.path().split('/').nth(2).unwrap_or("");
-                    tvmaze_file(format!("show-{id}-episodes.json"))
-                })
-                .mount(&server)
-                .await;
+            crate::support::mount_tvmaze(&server).await;
             Mock::given(method("GET"))
                 .and(path_regex("^/dl/"))
                 .respond_with(move |r: &Request| {
