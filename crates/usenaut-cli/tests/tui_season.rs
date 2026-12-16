@@ -51,6 +51,7 @@ mod season_screen {
         PlanView {
             number,
             summary: summary.to_owned(),
+            inkling: None,
             episodes,
             missing,
         }
@@ -113,6 +114,25 @@ mod season_screen {
         word: String,
         x: usize,
         y: usize,
+    }
+
+    #[test]
+    fn inkling_reasons_fit_the_second_card_line() -> Result<(), Box<dyn std::error::Error>> {
+        for (reason, shown) in [
+            ("a".repeat(33), format!("inkling: {}", "a".repeat(33))),
+            ("b".repeat(120), format!("inkling: {}…", "b".repeat(32))),
+            ("界".repeat(33), format!("inkling: {}…", "界 ".repeat(16))),
+        ] {
+            let mut m = model();
+            m.plans[0].inkling = Some(reason);
+            let lines = draw(&m, 0, 0, 140, 38);
+            let summary = lines
+                .iter()
+                .position(|l| l.contains("22/22 from mmi"))
+                .ok_or("no card")?;
+            assert!(lines[summary + 1].contains(&shown), "{lines:?}");
+        }
+        Ok(())
     }
 
     fn grid(ls: &[String]) -> Vec<Vec<char>> {

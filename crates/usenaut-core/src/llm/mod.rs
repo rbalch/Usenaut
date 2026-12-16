@@ -23,6 +23,7 @@ pub use jobs::advise;
 pub enum Job {
     ReadRequest,
     OrderNearTies(usize),
+    OrderPlans(usize),
     ReadPosterNames(usize),
     SuggestTitles,
     ReadOddNames(usize),
@@ -35,6 +36,7 @@ impl std::fmt::Display for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ReadRequest => f.write_str("reading the request"),
+            Self::OrderPlans(n) => write!(f, "ranking {n} close plans"),
             Self::OrderNearTies(n) => write!(f, "ranking {n} close releases"),
             Self::ReadPosterNames(n) => write!(f, "reading {n} uploader names"),
             Self::SuggestTitles => f.write_str("thinking of other titles"),

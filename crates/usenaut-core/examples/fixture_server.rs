@@ -1,7 +1,7 @@
 //! An offline stand-in for the Easynews search endpoint, for the Try it steps.
 //!
 //! ```text
-//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off]
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off] [--plan-order-delay-ms N]
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
@@ -121,6 +121,7 @@ struct Chat {
     routes: LlmRoutes,
     /// `--llm off`: every call fails.
     off: bool,
+    plan_order_delay: Duration,
 }
 
 impl Respond for Chat {
@@ -129,16 +130,20 @@ impl Respond for Chat {
             return ResponseTemplate::new(503);
         }
         let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-        let canned = sent["response_format"]["json_schema"]["name"]
-            .as_str()
-            .and_then(|name| self.routes.answer(name));
+        let name = sent["response_format"]["json_schema"]["name"].as_str();
+        let canned = name.and_then(|name| self.routes.answer(name));
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
             return ResponseTemplate::new(404);
         };
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "choices": [{"index": 0, "finish_reason": "stop",
                 "message": {"role": "assistant", "content": content}}]
-        }))
+        }));
+        if name == Some("plan_order") {
+            response.set_delay(self.plan_order_delay)
+        } else {
+            response
+        }
     }
 }
 
@@ -533,6 +538,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut scale: u64 = 1;
     let mut rate: Option<u64> = None;
     let mut llm_off = false;
+    let mut plan_order_delay = Duration::ZERO;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -551,6 +557,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
                 );
             }
+            "--plan-order-delay-ms" => {
+                plan_order_delay = Duration::from_millis(
+                    args.next()
+                        .ok_or("--plan-order-delay-ms needs a value")?
+                        .parse()?,
+                );
+            }
             "--llm" => {
                 llm_off = match args.next().ok_or("--llm needs on or off")?.as_str() {
                     "on" => false,
@@ -563,7 +576,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if routes_files.is_empty() {
         return Err(
-            "usage: fixture_server --routes <file>... [--port N] [--scale N] [--rate R] [--llm on|off]"
+            "usage: fixture_server --routes <file>... [--port N] [--scale N] [--rate R] [--llm on|off] [--plan-order-delay-ms N]"
                 .into(),
         );
     }
@@ -646,6 +659,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .respond_with(Chat {
             routes: routes.llm,
             off: llm_off,
+            plan_order_delay,
         })
         .mount(&server)
         .await;
