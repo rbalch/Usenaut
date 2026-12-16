@@ -14,6 +14,7 @@ a config key or a limit on the LLM updates this file in the same PR.
   are a deterministic filter. Nothing after it, the LLM included, brings a dropped release back.
 - **The local LLM advises. It never decides and never supplies facts.** It may:
   - re-order a near-tie and say why, and flag a release that looks fake or spam;
+  - re-order close season plans and say why;
   - parse your wording into a request;
   - turn a sentence about your taste into a proposed edit;
   - suggest search phrases;
@@ -52,7 +53,9 @@ serves lookup while downloads stay on Easynews HTTPS is
 4. **Clear winner.** #1 is starred when it leads #2 by at least `clear_winner_margin`.
 5. **Advise.** One batched LLM call may re-order only the near-tie set and say why. It cannot
    add a dropped row, change a score or pick outside the set. When it is down, the report
-   says so and the rule order stands.
+   says so and the rule order stands. For a season, close plans have the same coverage tier
+   and a mean score gap below `clear_winner_margin`. A plan outside that run stays in place.
+   Partial answers can move the plans they name. With no valid answer, the rules order stands.
 
 ### The quality bar
 

@@ -141,3 +141,9 @@ file = "docs/specs/hard-to-find/fixtures/on-easynews/page.json"
 [[route]]
 query = "transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji"
 file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"
+
+[llm.plan_order]
+order = [
+  { id = "p2", reason = "canned: Ivy includes episode titles" },
+  { id = "p1", reason = "canned: Kontrast covers the whole season" },
+]

@@ -718,6 +718,13 @@ pub(super) fn write_plans(
     for (i, plan) in season.plans.iter().enumerate() {
         let notes = plan_notes(plan.already_have.len(), plan.missing.len());
         writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary))?;
+        if let Some(reason) = season
+            .plan_advice
+            .as_ref()
+            .and_then(|advice| advice.reason(i))
+        {
+            writeln!(out, "  inkling: {}", printable(reason))?;
+        }
         if explain {
             for line in season.explain(i) {
                 writeln!(out, "      {}", printable(&line))?;

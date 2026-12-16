@@ -52,8 +52,8 @@ use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 
 pub use choice::{Action, State};
 pub use season::{
-    EpisodeOutcome, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession, plan_season,
-    plan_season_with,
+    EpisodeOutcome, PlanAdvice, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession,
+    advised_plans, close_plans, plan_season, plan_season_with,
 };
 pub use sisters::{SisterKey, sister_key, sister_key_with};
 

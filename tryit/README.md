@@ -45,6 +45,12 @@ responses and in what is served. Scaled sizes fall outside the size bands, so th
 `--scale` can differ from the unscaled one; use scaled runs to check naming and bytes, not which
 row wins. Downloads land under `/tmp/usenaut-tryit/`; `rm -rf` it for a clean start.
 
+For the season advice walkthrough, start the fixture server with `--scale 1000`. The
+first two plans for `the bear s02` are close. The `[llm.plan_order]` reply puts Ivy before
+Kontrast, and the listing shows a separate reason beneath each. Add
+`--plan-order-delay-ms 1600` to see Inkling's progress before the season screen opens.
+Quit the screen with `q` to skip the download.
+
 The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
 `search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
 `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The

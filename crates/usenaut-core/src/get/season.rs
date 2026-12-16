@@ -14,13 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
-use super::sisters::{SisterKey, sister_key_with, uncertain_posters};
+use super::sisters::{
+    PlanRelease, SisterKey, poster_matchers, poster_ranges, sister_key_with, uncertain_posters,
+};
 use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
 use crate::download::{CancelHandle, FetchedFile, FileProgress, ProgressEvent, ProgressSink};
 use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
 use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
-use crate::llm::{LlmClient, jobs::throwaway_posters};
+use crate::llm::{
+    AdviceSource, LlmClient,
+    jobs::{order_plans, throwaway_posters},
+};
 use crate::metadata::METADATA_UNAVAILABLE_BANNER;
 use crate::prefs::TvPrefs;
 use crate::rank::{Candidate, Scored, rank_for_episode};
@@ -38,6 +43,9 @@ pub struct PlannedEpisode {
 /// One way to assemble the season.
 #[derive(Debug, Clone)]
 pub struct SeasonPlan {
+    pub tier: u8,
+    pub score_sum: i64,
+    pub scored_rows: usize,
     pub primary_key: SisterKey,
     /// `22/22 from mmi DVD h264`, or `18/22 from novafilm_tv + 4 filled`.
     pub summary: String,
@@ -51,6 +59,46 @@ pub struct SeasonPlan {
 }
 
 impl SeasonPlan {
+    pub fn mean_score(&self) -> f64 {
+        if self.scored_rows == 0 {
+            0.0
+        } else {
+            self.score_sum as f64 / self.scored_rows as f64
+        }
+    }
+    /// The model receives a sample and release traits with uploader identifiers removed.
+    pub(crate) fn release_for_advice(&self) -> (PlanRelease<'_>, Option<String>) {
+        let posters = self
+            .episodes
+            .iter()
+            .map(|episode| episode.candidate.row.poster.as_str());
+        let Ok(matchers) = poster_matchers(posters) else {
+            return (self.primary_key.for_advice(|_| false), None);
+        };
+        let release = self
+            .primary_key
+            .for_advice(|group| !group.contains('@') && poster_ranges(&matchers, group).is_empty());
+        let sample = self
+            .episodes
+            .iter()
+            .find(|episode| episode.from_primary)
+            .and_then(|episode| {
+                let row = &episode.candidate.row;
+                let name = format!("{}{}", row.name, row.extension);
+                let mut safe = String::new();
+                let mut previous = 0;
+                for hit in poster_ranges(&matchers, &name) {
+                    safe.push_str(&name[previous..hit.start]);
+                    safe.push_str("[uploader]");
+                    previous = hit.end;
+                }
+                safe.push_str(&name[previous..]);
+                // An address that does not match known metadata still stays out of the prompt.
+                (!safe.contains('@')).then_some(safe)
+            });
+        (release, sample)
+    }
+
     /// The planned episodes a pick fetches: all of them, less those history has unless
     /// `redownload`. The one rule for the queue and for any count of it.
     fn fetching(&self, redownload: bool) -> impl Iterator<Item = &PlannedEpisode> {
@@ -169,7 +217,7 @@ pub fn plan_season_with(
     let mut plans: Vec<SeasonPlan> = keys
         .iter()
         .take(max_plans)
-        .map(|k| plan_for(k, &aired, rows_by_episode, false))
+        .map(|k| plan_for(k, &aired, rows_by_episode, tier(k), false))
         .collect();
     // Two plans must never read the same: where they would, say more about their releases.
     // Compare the release's own text, not the counts after it.
@@ -184,7 +232,7 @@ pub fn plan_season_with(
         .collect();
     for (at, key) in keys.iter().take(max_plans).enumerate() {
         if same[at] {
-            plans[at] = plan_for(key, &aired, rows_by_episode, true);
+            plans[at] = plan_for(key, &aired, rows_by_episode, tier(key), true);
         }
     }
     plans
@@ -194,6 +242,7 @@ fn plan_for(
     primary: &Candidacy<'_>,
     aired: &BTreeSet<u32>,
     rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    tier: u8,
     in_full: bool,
 ) -> SeasonPlan {
     let mut episodes = Vec::new();
@@ -228,6 +277,9 @@ fn plan_for(
     }
     SeasonPlan {
         primary_key: primary.key.clone(),
+        tier,
+        score_sum: primary.score_sum,
+        scored_rows: primary.rows.len(),
         summary,
         episodes,
         missing,
@@ -318,6 +370,9 @@ struct FoundPage {
 
 /// A season request that found plans and is waiting for a pick.
 pub struct SeasonSession {
+    pub plan_advice: Option<PlanAdvice>,
+    rules_margin: Option<i32>,
+    pub bar: super::Bar,
     pub plans: Vec<SeasonPlan>,
     /// Easynews queries made: the season query, then one per aired episode it did not cover.
     pub searches: usize,
@@ -712,13 +767,9 @@ impl Run<'_> {
             .iter()
             .map(|p| ShownRow {
                 name: p.summary.clone(),
-                score: session.mean_score(p),
+                score: p.mean_score() as i32,
             })
             .collect();
-        let margin = match shown.as_slice() {
-            [first, second, ..] => Some(first.score - second.score),
-            _ => None,
-        };
         ChoiceRecord {
             at: at.to_owned(),
             request: session.text.clone(),
@@ -729,28 +780,13 @@ impl Run<'_> {
             shown,
             picked_rank: self.i,
             overrode: self.i != 0,
-            margin,
+            margin: session.rules_margin,
             // A season is never fetched on a clear winner: there is always a pick.
             clear_winner: false,
             on_clear_winner: self.app.config.behaviour.on_clear_winner,
             authorisation: session.auth,
             picked_by: self.by,
         }
-    }
-}
-
-impl SeasonSession {
-    /// The mean score of the rows `plan`'s own release supplies.
-    fn mean_score(&self, plan: &SeasonPlan) -> i32 {
-        let scores: Vec<i64> = plan
-            .episodes
-            .iter()
-            .filter(|e| e.from_primary)
-            .filter_map(|e| self.details.get(&e.candidate.row.hash))
-            .map(|(score, _)| i64::from(*score))
-            .collect();
-        let n = scores.len() as i64;
-        i32::try_from(scores.iter().sum::<i64>().checked_div(n).unwrap_or(0)).unwrap_or(0)
     }
 }
 
@@ -846,6 +882,9 @@ impl Usenaut {
 
         let mut session = SeasonSession {
             plans: Vec::new(),
+            plan_advice: None,
+            rules_margin: None,
+            bar: crate::rank::effective_bar(self.bar, &parsed.request, &self.prefs),
             searches: pages.len() + failed.len(),
             banners: failed,
             ignored_clause: parsed.ignored_clause.clone(),
@@ -906,6 +945,31 @@ impl Usenaut {
             self.page_size(),
             &session.also_throwaway,
         );
+        if let [first, second, ..] = session.plans.as_slice() {
+            session.rules_margin = Some(first.mean_score() as i32 - second.mean_score() as i32);
+        }
+        (session.plans, session.plan_advice) = advised_plans(
+            llm.as_deref(),
+            session.plans,
+            &self.config.behaviour,
+            &self.prefs,
+            session.bar,
+        )
+        .await;
+        if let Some(advice) = &session.plan_advice {
+            let banner = match advice.source {
+                AdviceSource::Llm => {
+                    Some(format!("inkling ordered {} close plans", advice.run_len))
+                }
+                AdviceSource::RulesOnly(reason) if parsed.degraded == Some(reason) => None,
+                AdviceSource::RulesOnly(reason) => reason.banner(None),
+            };
+            if let Some(line) = banner
+                && !session.banners.contains(&line)
+            {
+                session.banners.push(line);
+            }
+        }
         if session.plans.is_empty() {
             session.failure = Some(if rows == 0 {
                 "no results".to_owned()
@@ -999,4 +1063,74 @@ impl Searching<'_> {
         });
         Ok(())
     }
+}
+
+/// Advice for the close run, indexed in the resulting display order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanAdvice {
+    pub reasons: Vec<(usize, String)>,
+    pub source: AdviceSource,
+    pub run_len: usize,
+}
+
+impl PlanAdvice {
+    pub fn reason(&self, index: usize) -> Option<&str> {
+        self.reasons
+            .iter()
+            .find_map(|(rank, reason)| (*rank == index).then_some(reason.as_str()))
+    }
+}
+
+/// The initial run in the same tier and strictly within the leading plan's score margin.
+pub fn close_plans(plans: &[SeasonPlan], margin: f64, max: usize) -> std::ops::Range<usize> {
+    let Some(first) = plans.first() else {
+        return 0..0;
+    };
+    let count = plans
+        .iter()
+        .take(max)
+        .take_while(|p| {
+            p.tier == first.tier && (p.mean_score() - first.mean_score()).abs() < margin
+        })
+        .count();
+    0..count
+}
+
+/// Order only the close run. A partial answer leaves unnamed plans in their rules order.
+pub async fn advised_plans(
+    llm: Option<&dyn LlmClient>,
+    mut plans: Vec<SeasonPlan>,
+    behaviour: &crate::config::BehaviourConfig,
+    prefs: &super::VideoPrefs,
+    bar: super::Bar,
+) -> (Vec<SeasonPlan>, Option<PlanAdvice>) {
+    let run = close_plans(&plans, behaviour.clear_winner_margin, behaviour.max_choices);
+    let run_len = run.len();
+    let Some(llm) = llm.filter(|_| run_len >= 2) else {
+        return (plans, None);
+    };
+    let advice = match order_plans(llm, &plans[run.clone()], prefs, bar).await {
+        Ok(answer) => {
+            let mut priority = vec![usize::MAX; run_len];
+            let mut reasons = Vec::with_capacity(answer.len());
+            for (rank, (original, reason)) in answer.into_iter().enumerate() {
+                priority[original] = rank;
+                reasons.push((rank, reason));
+            }
+            let mut ordered: Vec<_> = plans.drain(run).enumerate().collect();
+            ordered.sort_by_key(|(original, _)| priority[*original]);
+            plans.splice(0..0, ordered.into_iter().map(|(_, plan)| plan));
+            PlanAdvice {
+                reasons,
+                source: AdviceSource::Llm,
+                run_len,
+            }
+        }
+        Err(reason) => PlanAdvice {
+            reasons: Vec::new(),
+            source: AdviceSource::RulesOnly(reason),
+            run_len,
+        },
+    };
+    (plans, Some(advice))
 }

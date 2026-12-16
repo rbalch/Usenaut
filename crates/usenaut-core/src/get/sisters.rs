@@ -145,7 +145,25 @@ fn bitrate_band(c: &Candidate) -> Option<i32> {
     (bits_per_sec > 0.0).then(|| (bits_per_sec.ln() / BAND_RATIO.ln()).round() as i32)
 }
 
+/// The release traits an ordering request can include without exposing its uploader.
+#[derive(serde::Serialize)]
+pub(crate) struct PlanRelease<'a> {
+    group: Option<&'a str>,
+    resolution: Option<u16>,
+    codec: Option<&'static str>,
+    source: Option<&'static str>,
+}
+
 impl SisterKey {
+    pub(crate) fn for_advice(&self, keep_group: impl FnOnce(&str) -> bool) -> PlanRelease<'_> {
+        PlanRelease {
+            group: self.group.as_deref().filter(|g| keep_group(g)),
+            resolution: self.resolution,
+            codec: self.codec,
+            source: self.source,
+        }
+    }
+
     /// What names the release: its group, else its uploader. Lower-case. Empty for a groupless
     /// release with a throwaway poster, which has no uploader in its key; show
     /// [`SisterKey::describe`] then.
@@ -216,15 +234,19 @@ enum Shown<'a> {
     Whole(&'a str),
 }
 
+fn split_angle_poster(poster: &str) -> (&str, &str) {
+    match poster.trim().split_once('<') {
+        Some((name, addr)) => (
+            name.trim().trim_matches('"').trim(),
+            addr.trim_end_matches('>').trim(),
+        ),
+        None => ("", poster),
+    }
+}
+
 impl<'a> Shown<'a> {
     fn of(poster: &'a str) -> Self {
-        let (display, addr) = match poster.split_once('<') {
-            Some((name, rest)) => (
-                name.trim().trim_matches('"').trim(),
-                rest.trim_end_matches('>'),
-            ),
-            None => ("", poster),
-        };
+        let (display, addr) = split_angle_poster(poster);
         if !display.is_empty() {
             return Shown::Display(display);
         }
@@ -241,6 +263,87 @@ impl<'a> Shown<'a> {
             Shown::Display(t) | Shown::Local(t) | Shown::Whole(t) => t,
         }
     }
+}
+
+/// The known forms of a poster to remove from release data sent for plan advice.
+/// An address can appear on its own or in either "Name <addr>" or "addr (Name)" form.
+fn poster_forms(poster: &str) -> [&str; 4] {
+    let poster = poster.trim();
+    let (mut display, mut addr) = split_angle_poster(poster);
+    if addr == poster
+        && let Some((mailbox, name)) = addr.split_once('(')
+        && mailbox.contains('@')
+        && let Some(name) = name.strip_suffix(')')
+    {
+        addr = mailbox.trim();
+        display = name.trim();
+    }
+    let local = addr.split_once('@').map_or("", |(local, _)| local);
+    [poster, display, addr, local]
+}
+
+/// Match complete identifiers without changing unrelated words such as "AlphaMax".
+/// Release names often use dots, dashes or underscores where a display name has spaces.
+pub(super) fn poster_matchers<'a>(
+    posters: impl Iterator<Item = &'a str>,
+) -> Result<Vec<regex::Regex>, regex::Error> {
+    let forms: BTreeSet<_> = posters
+        .flat_map(poster_forms)
+        .filter(|s| !s.is_empty())
+        .collect();
+    forms
+        .into_iter()
+        .map(|form| {
+            let pattern = form
+                .split_whitespace()
+                .map(regex::escape)
+                .collect::<Vec<_>>()
+                .join(r"[ ._-]+");
+            regex::RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+        })
+        .collect()
+}
+
+/// Find redaction ranges for whole identifiers. Check each alias independently so
+/// rejecting a longer match cannot hide a valid shorter one.
+pub(super) fn poster_ranges(matchers: &[regex::Regex], text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    for matcher in matchers {
+        let mut from = 0;
+        while let Some(hit) = matcher.find_at(text, from) {
+            if is_whole_poster(text, hit.range()) {
+                ranges.push(hit.range());
+            }
+            // Start after the first character of this hit. The same multiword alias
+            // can start again inside the match, whether or not we accepted it.
+            let Some(next) = text[hit.start()..].chars().next() else {
+                break;
+            };
+            from = hit.start() + next.len_utf8();
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+fn is_whole_poster(text: &str, range: std::ops::Range<usize>) -> bool {
+    !text[..range.start]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+        && !text[range.end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
 }
 
 /// A poster as a plan line names it. `Name <addr@host>` reads as `Name`; a bare `addr@host`

@@ -2045,6 +2045,7 @@ mod season {
         err: String,
         tv: PathBuf,
         dl_requests: usize,
+        llm_schemas: Vec<String>,
         _tmp: tempfile::TempDir,
     }
 
@@ -2091,6 +2092,15 @@ mod season {
     }
 
     fn run(args: &[&str], input: &str, tty: bool) -> Result<Run, Box<dyn Error>> {
+        run_with_model(args, input, tty, false)
+    }
+
+    fn run_with_model(
+        args: &[&str],
+        input: &str,
+        tty: bool,
+        model: bool,
+    ) -> Result<Run, Box<dyn Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let uri = server.uri();
@@ -2128,6 +2138,26 @@ mod season {
                 .mount(&server)
                 .await;
             crate::support::mount_tvmaze(&server).await;
+            if model {
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(|request: &Request| {
+                        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+                        let answer = match body["response_format"]["json_schema"]["name"].as_str() {
+                            Some("request") => serde_json::json!({"kind":"season","title":"the bear","season":2}),
+                            Some("poster_names") => serde_json::json!({"throwaway":[]}),
+                            Some("plan_order") => serde_json::json!({"order":[
+                                {"id":"p2","reason":"canned: ivy\r\n\u{1b}\u{202e}"},
+                                {"id":"p1","reason":"canned: kontrast"}
+                            ]}),
+                            _ => return ResponseTemplate::new(404),
+                        };
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "choices": [{"finish_reason": "stop", "message": {"content": answer.to_string()}}]
+                        }))
+                    })
+                    .mount(&server).await;
+            }
             Mock::given(method("GET"))
                 .and(path_regex("^/dl/"))
                 .respond_with(move |r: &Request| {
@@ -2165,7 +2195,11 @@ mod season {
                 .await;
         });
         let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let llm_url = format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port());
+        let llm_url = if model {
+            format!("{uri}/v1")
+        } else {
+            format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port())
+        };
         let cfg = tempfile::tempdir()?;
         let tv = cfg.path().join("tv");
         std::fs::create_dir_all(cfg.path().join("usenaut"))?;
@@ -2190,7 +2224,9 @@ mod season {
             _ => None,
         };
         let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        args.push("--no-llm".to_owned());
+        if !model {
+            args.push("--no-llm".to_owned());
+        }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut stdin = Cursor::new(input.as_bytes().to_vec());
         let code = usenaut_cli::run_with_terminals(
@@ -2201,6 +2237,16 @@ mod season {
             .iter()
             .filter(|r| r.url.path().starts_with("/dl/"))
             .count();
+        let llm_schemas = received
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|v| {
+                v["response_format"]["json_schema"]["name"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
         drop(server);
         drop(rt);
         Ok(Run {
@@ -2209,8 +2255,45 @@ mod season {
             err: String::from_utf8(err)?,
             tv,
             dl_requests,
+            llm_schemas,
             _tmp: cfg,
         })
+    }
+
+    #[test]
+    fn close_season_plans_and_reasons_follow_the_model_in_all_plain_paths() -> TestResult {
+        for args in [
+            &["get", "--plain", "the bear s02"][..],
+            &["--list", "the bear s02"][..],
+            &["search", "the bear s02"][..],
+        ] {
+            let r = run_with_model(args, "s\n", true, true)?;
+            assert_eq!(r.code, 0, "{args:?}\n{}\n{}", r.out, r.err);
+            assert!(r.out.contains("inkling ordered 2 close plans"), "{}", r.out);
+            let rows: Vec<_> = r.out.lines().collect();
+            for (row, reason) in [
+                ("1  10/10 from ivy", "canned: ivy"),
+                ("2  10/10 from kontrast", "canned: kontrast"),
+            ] {
+                let at = rows
+                    .iter()
+                    .position(|l| l.trim_start().starts_with(row))
+                    .ok_or_else(|| r.out.clone())?;
+                assert!(
+                    rows[at + 1].starts_with(&format!("  inkling: {reason}")),
+                    "{}",
+                    r.out
+                );
+            }
+            assert!(!r.out.contains(['\u{1b}', '\u{202e}', '\r']), "{}", r.out);
+            assert_eq!(r.dl_requests, 0);
+            assert_eq!(
+                r.llm_schemas.iter().filter(|s| *s == "plan_order").count(),
+                1
+            );
+            assert!(!r.llm_schemas.iter().any(|s| s == "request"));
+        }
+        Ok(())
     }
 
     #[test]
