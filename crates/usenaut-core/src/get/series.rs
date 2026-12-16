@@ -281,6 +281,14 @@ impl Usenaut {
         series: &SeriesSession,
         season: u32,
     ) -> Result<SeasonSession> {
+        self.open_series_result(series, season).await?.into_season()
+    }
+
+    pub async fn open_series_result(
+        &self,
+        series: &SeriesSession,
+        season: u32,
+    ) -> Result<super::Started> {
         if !series.rows.iter().any(|row| row.season == season) {
             return Err(Error::Unsupported {
                 what: format!("no season {season} in {}", series.show.name),
@@ -290,26 +298,23 @@ impl Usenaut {
             request: season_request(series, season),
             ..series.parsed.clone()
         };
-        let mut opened = self
-            .start_season(
-                &series.text,
-                Authorisation::Asked,
-                parsed,
-                series.llm.clone(),
-                Some((
-                    series.show.clone(),
-                    series.rows.iter().map(|row| row.season).collect(),
-                )),
-                crate::resolve::Resolved {
-                    reading: crate::resolve::Reading::Show {
-                        show: series.show.clone(),
-                    },
-                    reason: series.reason.clone(),
+        self.start_season(
+            &series.text,
+            Authorisation::Asked,
+            parsed,
+            series.llm.clone(),
+            Some((
+                series.show.clone(),
+                series.rows.iter().map(|row| row.season).collect(),
+            )),
+            crate::resolve::Resolved {
+                reading: crate::resolve::Reading::Show {
+                    show: series.show.clone(),
                 },
-            )
-            .await?;
-        opened.reading_reason = Some(series.reason.clone());
-        Ok(opened)
+                reason: series.reason.clone(),
+            },
+        )
+        .await
     }
 }
 

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 usenaut-core = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }

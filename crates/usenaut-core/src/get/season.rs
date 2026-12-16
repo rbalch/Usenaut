@@ -808,6 +808,18 @@ impl Run<'_> {
     }
 }
 
+struct SeasonPlanInput<'a> {
+    text: &'a str,
+    auth: Authorisation,
+    parsed: ParsedRequest,
+    search: Searching<'a>,
+    resolved: tv::Resolved,
+    aired: Vec<u32>,
+    reading_reason: String,
+    from_series: bool,
+    dug: Option<crate::agent::Dug>,
+}
+
 impl Usenaut {
     /// The folder of plan `plan`'s first planned episode (0-based), or `None` when there is no
     /// such plan or it plans no episodes.
@@ -841,7 +853,7 @@ impl Usenaut {
         llm: Option<Arc<dyn LlmClient>>,
         selected_show: Option<(crate::metadata::ShowMatch, Vec<u32>)>,
         reading: crate::resolve::Resolved,
-    ) -> Result<SeasonSession> {
+    ) -> Result<super::Started> {
         let request = parsed.request.clone();
         let season = request.season.ok_or_else(|| Error::Unsupported {
             what: "a season request needs a season".to_owned(),
@@ -890,8 +902,8 @@ impl Usenaut {
             .filter(|(n, _)| aired.contains(n))
             .flat_map(|(_, rows)| rows)
             .any(|row| crate::rank::grade(&row.candidate, &self.prefs, runtime).meets(bar));
-        let mut facts = crate::agent::Facts::new(text, reading, bar, self.prefs.clone());
-        facts.show = resolved.show;
+        let mut facts = crate::agent::Facts::new(text, reading.clone(), bar, self.prefs.clone());
+        facts.show = resolved.show.clone();
         facts.seen_hashes = search
             .pages
             .iter()
@@ -918,7 +930,138 @@ impl Usenaut {
             steps: search.rules.clone(),
             has_met: Some(has_met),
         };
-        let dug = self.dig_searches(llm.as_deref(), facts, rules).await;
+        let mut dug = self.dig_searches(llm.as_deref(), facts, rules, auth).await;
+        if let Some(result) = dug.as_ref()
+            && let crate::agent::DigEnd::Opened(outcome) = &result.end
+            && let Some(show) = resolved.show.clone()
+            && outcome != &crate::agent::Outcome::Season(season)
+        {
+            let outcome = outcome.clone();
+            if let Some(dug) = dug.take() {
+                return self
+                    .open_agent_outcome(outcome, dug, show, parsed, (text, reading.reason), llm)
+                    .await;
+            }
+        }
+        self.plan_search(
+            SeasonPlanInput {
+                text,
+                auth,
+                parsed,
+                search,
+                resolved,
+                aired,
+                reading_reason: reading.reason,
+                from_series,
+                dug,
+            },
+            llm.as_deref(),
+        )
+        .await
+    }
+
+    pub(super) async fn open_agent_outcome(
+        &self,
+        outcome: crate::agent::Outcome,
+        mut dug: crate::agent::Dug,
+        show: crate::agent::ShowFacts,
+        mut parsed: ParsedRequest,
+        reading: (&str, String),
+        llm: Option<Arc<dyn LlmClient>>,
+    ) -> Result<super::Started> {
+        use crate::agent::Outcome;
+        let (text, reading_reason) = reading;
+        match outcome {
+            Outcome::Series => {
+                // Keep the original request's limits when scanning or opening a season.
+                self.series_with_request(show.show, reading_reason, text.into(), parsed, llm)
+                    .await
+                    .map(|session| super::Started::Series(Box::new(session)))
+            }
+            Outcome::Season(season) => {
+                parsed.request.title = show.show.name.clone();
+                parsed.request.kind = crate::request::RequestKind::Season;
+                parsed.request.season = Some(season);
+                parsed.request.episodes.clear();
+                let show_season = show.season;
+                let resolved = tv::resolve_season(
+                    &*self.deps.metadata,
+                    &parsed.request,
+                    season,
+                    Some((show.show, show.seasons)),
+                )
+                .await?;
+                let mut aired = resolved.aired.clone();
+                let mut search = Searching::new(
+                    self,
+                    parsed.request.clone(),
+                    resolved.episode.runtime_mins,
+                    season,
+                );
+                let retained = if show_season == Some(season) {
+                    std::mem::take(&mut dug.own_season_rows)
+                } else {
+                    dug.other_seasons.remove(&season).unwrap_or_default()
+                };
+                for row in retained {
+                    let hash = &row.candidate.row.hash;
+                    let Some(source) = dug.sources.get(hash) else {
+                        continue;
+                    };
+                    let [episode] = row.candidate.parsed.episodes.as_slice() else {
+                        continue;
+                    };
+                    if !resolved.degraded && !aired.contains(episode) {
+                        continue;
+                    }
+                    if resolved.degraded {
+                        aired.push(*episode);
+                    }
+                    search.add_agent_row(row, source);
+                }
+                aired.sort_unstable();
+                aired.dedup();
+                dug.rows.clear();
+                self.plan_search(
+                    SeasonPlanInput {
+                        text,
+                        auth: Authorisation::Asked,
+                        parsed,
+                        search,
+                        resolved,
+                        aired,
+                        reading_reason,
+                        from_series: false,
+                        dug: Some(dug),
+                    },
+                    llm.as_deref(),
+                )
+                .await
+            }
+            Outcome::Film(_) | Outcome::Show(_) => Err(Error::Unsupported {
+                what: "title choice must happen before searching".into(),
+            }),
+        }
+    }
+
+    async fn plan_search(
+        &self,
+        input: SeasonPlanInput<'_>,
+        llm: Option<&dyn LlmClient>,
+    ) -> Result<super::Started> {
+        let SeasonPlanInput {
+            text,
+            auth,
+            parsed,
+            mut search,
+            resolved,
+            aired,
+            reading_reason,
+            from_series,
+            dug,
+        } = input;
+        let season = search.season;
+        let degraded = resolved.degraded;
         let mut agent_provenance = HashMap::new();
         let mut agent_steps = Vec::new();
         let mut agent_other_seasons = BTreeMap::new();
@@ -948,21 +1091,7 @@ impl Usenaut {
                 let Some(source) = dug.sources.get(hash) else {
                     continue;
                 };
-                let at = search
-                    .pages
-                    .iter()
-                    .position(|page| page.query == source.query)
-                    .unwrap_or_else(|| {
-                        search.pages.push(FoundPage {
-                            query: source.query.clone(),
-                            scene_episode: source.scene_episode,
-                            page: (*source.page).clone(),
-                        });
-                        search.pages.len() - 1
-                    });
-                search.rows += 1;
-                search.page_of.insert(hash.clone(), at);
-                search.by_episode.entry(*episode).or_default().push(row);
+                search.add_agent_row(row, source);
             }
             for rows in search.by_episode.values_mut() {
                 rows.sort_by_key(|row| std::cmp::Reverse(row.score));
@@ -978,7 +1107,7 @@ impl Usenaut {
         } = search;
 
         let mut session = SeasonSession {
-            reading_reason: None,
+            reading_reason: Some(reading_reason),
             agent_rules,
             agent_steps,
             agent_banner,
@@ -1036,7 +1165,7 @@ impl Usenaut {
         // Nothing is asked without uncertain posters or without an LLM: `throwaway_posters`
         // answers those itself, and `Disabled` says nothing.
         let uncertain = uncertain_posters(&by_episode, &aired);
-        match throwaway_posters(llm.as_deref(), &uncertain).await {
+        match throwaway_posters(llm, &uncertain).await {
             Ok(names) => session.also_throwaway = names,
             Err(reason) => {
                 if let Some(line) = reason.banner(None)
@@ -1058,7 +1187,7 @@ impl Usenaut {
             session.rules_margin = Some(first.mean_score() as i32 - second.mean_score() as i32);
         }
         (session.plans, session.plan_advice) = advised_plans(
-            llm.as_deref(),
+            llm,
             session.plans,
             &self.config.behaviour,
             &self.prefs,
@@ -1092,7 +1221,7 @@ impl Usenaut {
         for plan in &mut session.plans {
             plan.already_have = have.clone();
         }
-        Ok(session)
+        Ok(super::Started::Season(Box::new(session)))
     }
 
     /// The aired episodes history says were already downloaded.
@@ -1173,6 +1302,32 @@ impl<'a> Searching<'a> {
             by_episode: BTreeMap::new(),
             failed: Vec::new(),
         }
+    }
+
+    fn add_agent_row(&mut self, row: Scored, source: &crate::ladder::RowSource) {
+        let [episode] = row.candidate.parsed.episodes.as_slice() else {
+            return;
+        };
+        let hash = row.candidate.row.hash.clone();
+        let at = self
+            .pages
+            .iter()
+            .position(|page| {
+                page.query == source.query
+                    && page.scene_episode == source.scene_episode
+                    && page.page.page == source.page.page
+            })
+            .unwrap_or_else(|| {
+                self.pages.push(FoundPage {
+                    query: source.query.clone(),
+                    scene_episode: source.scene_episode,
+                    page: (*source.page).clone(),
+                });
+                self.pages.len() - 1
+            });
+        self.rows += 1;
+        self.page_of.insert(hash, at);
+        self.by_episode.entry(*episode).or_default().push(row);
     }
 
     /// Run `query`, rank what it found, and add the rows of the season (or of the episode

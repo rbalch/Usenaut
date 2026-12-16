@@ -2,6 +2,7 @@
 //! session, a renderer and a key table. Nothing here decides anything: it draws the model and
 //! turns keys into the core's `Action`s.
 
+pub mod ask;
 pub mod detail;
 pub mod dialog;
 pub mod dig;

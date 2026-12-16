@@ -90,7 +90,53 @@ pub struct Args {
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
+use usenaut_core::agent::{Answer, Question, StepRecord};
+
+struct QuestionCall {
+    question: Question,
+    step: Option<StepRecord>,
+    reply: tokio::sync::oneshot::Sender<Answer>,
+}
+
+struct TerminalQuestions(tokio::sync::mpsc::UnboundedSender<QuestionCall>);
+
+impl TerminalQuestions {
+    async fn request(&self, question: &Question, step: Option<StepRecord>) -> Answer {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self
+            .0
+            .send(QuestionCall {
+                question: question.clone(),
+                step,
+                reply,
+            })
+            .is_err()
+        {
+            return Answer::Stop;
+        }
+        rx.await.unwrap_or(Answer::Stop)
+    }
+}
+
+#[async_trait::async_trait]
+impl usenaut_core::agent::Questions for TerminalQuestions {
+    fn can_answer(&self) -> bool {
+        !self.0.is_closed()
+    }
+
+    async fn ask(&self, question: &Question) -> Answer {
+        self.request(question, None).await
+    }
+
+    async fn ask_step(&self, question: &Question, step: &StepRecord) -> Answer {
+        self.request(question, Some(step.clone())).await
+    }
+}
+
+/// Settings `drive` reads for a request.
 struct Ctx {
+    questions: Mutex<UnboundedReceiver<QuestionCall>>,
+    printed_agent: Cell<bool>,
     agent: Mutex<UnboundedReceiver<usenaut_core::agent::Event>>,
     on_clear_winner: OnClearWinner,
     live: bool,
@@ -342,6 +388,7 @@ fn execute(
     let (notes_tx, notes_rx) = unbounded_channel::<String>();
     let (steps_tx, steps_rx) = unbounded_channel::<String>();
     let (agent_tx, agent_rx) = unbounded_channel();
+    let (question_tx, question_rx) = unbounded_channel();
     let file_type = match args.kind {
         Kind::Video => FileType::Video,
         Kind::Archive => FileType::Archive,
@@ -365,7 +412,14 @@ fn execute(
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = steps_tx.send(printable(&line));
         }));
+    let app = if terminals.input && !args.yes && args.pick.is_none() {
+        app.with_questions(Arc::new(TerminalQuestions(question_tx)))
+    } else {
+        app
+    };
     let ctx = Ctx {
+        questions: Mutex::new(question_rx),
+        printed_agent: Cell::new(false),
         agent: Mutex::new(agent_rx),
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
@@ -415,13 +469,13 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let started = if ctx.screen && !args.plain && args.pick.is_none() && !args.yes {
+    let started = if ctx.input_is_tty && args.pick.is_none() && !args.yes {
+        let plain = (!ctx.screen || args.plain).then_some((&mut *input, &mut *out));
         watch_search(
             ctx,
             err,
-            with_progress_notes(out, false, Some(&ctx.notes), |sink| {
-                app.start_get(&text, auth, sink)
-            }),
+            plain,
+            app.start_get(&text, auth, Arc::new(|_| {})),
         )
         .await?
     } else {
@@ -436,6 +490,10 @@ async fn drive(
             .await
     };
     let mut session = match started.map_err(Stop::from_error)? {
+        Started::Stopped => {
+            let _ = writeln!(out, "stopped: nothing searched");
+            return Ok(());
+        }
         Started::Single(session) => *session,
         Started::Series(series) => {
             return drive_series(app, args, ctx, &series, input, out, err).await;
@@ -468,7 +526,7 @@ async fn drive(
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
         write_banners(&session, out);
-        write_steps(&session, out);
+        write_steps(&session, ctx, out);
         return finish(&session, out);
     }
     // What history says was fetched before. It always needs a "yes" of its own: `--yes`
@@ -491,7 +549,7 @@ async fn drive(
         if earlier.is_some() && args.redownload && app.would_fetch_at_once(&session) {
             // `start_get` never fetches at once on a hit, so this is the pick it would have made.
             write_banners(&session, out);
-            write_steps(&session, out);
+            write_steps(&session, ctx, out);
             pick(app, &mut session, 0, PickedBy::Auto, ctx, out).await?;
             ctx.note_session(&session, err);
             return finish(&session, out);
@@ -513,7 +571,7 @@ async fn drive(
     }
     let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     write_banners(&session, out);
-    write_steps(&session, out);
+    write_steps(&session, ctx, out);
     if !on_screen {
         write_shortlist(&session, out);
     }
@@ -619,10 +677,12 @@ async fn drive_series(
             return Err(Stop::usage(REFUSAL));
         }
     }
-    let model = crate::tui::series::SeriesModel::from_series(series, &ctx.typed);
+    let mut current = None;
+    let mut model = crate::tui::series::SeriesModel::from_series(series, &ctx.typed);
     let mut selected = model.opening();
     let mut banner = None;
     loop {
+        let series = current.as_deref().unwrap_or(series);
         let choice = if on_screen {
             choose_series_on_screen(&model, &mut selected, banner.as_deref(), ctx)?
         } else {
@@ -631,13 +691,25 @@ async fn drive_series(
         let Some(n) = choice else {
             return Ok(());
         };
-        let work = app.open_series_season(series, n);
-        let season = if on_screen {
-            watch_search(ctx, err, work).await?
-        } else {
-            ctx.ask.during(err, work).await
-        }
-        .map_err(Stop::from_error)?;
+        let plain = (!on_screen).then_some((&mut *input, &mut *out));
+        let next = watch_search(ctx, err, plain, app.open_series_result(series, n))
+            .await?
+            .map_err(Stop::from_error)?;
+        let season = match next {
+            Started::Season(season) => *season,
+            Started::Series(new) => {
+                model = crate::tui::series::SeriesModel::from_series(&new, &ctx.typed);
+                selected = model.opening();
+                banner = None;
+                if !on_screen {
+                    write_series(&new, out)
+                        .map_err(|e| Stop::failed(format!("cannot write output: {e}")))?;
+                }
+                current = Some(new);
+                continue;
+            }
+            Started::Stopped | Started::Single(_) => return Ok(()),
+        };
         match drive_season(app, args, ctx, season, input, out, err).await? {
             SeasonEnd::NoPlans => {
                 let message = format!("s{n:02}: nothing to plan");
@@ -741,7 +813,11 @@ async fn drive_season(
     if season.plans.is_empty() || !on_screen {
         let _ = write_agent(
             &season.agent_rules,
-            &season.agent_steps,
+            if ctx.printed_agent.get() {
+                &[]
+            } else {
+                &season.agent_steps
+            },
             season.agent_banner.as_deref(),
             out,
         );
@@ -920,17 +996,29 @@ pub(super) fn write_agent(
         writeln!(out, "rules {}", printable(&step.rule_line()))?;
     }
     for step in steps {
-        writeln!(out, "{}", printable(&step.line()))?;
-        if step
-            .mv
-            .as_ref()
-            .is_some_and(|mv| !matches!(mv, usenaut_core::agent::Move::Stop))
-        {
-            writeln!(out, "  why: {}", printable(&step.reason))?;
-        }
+        write_agent_step(step, out)?;
     }
     if let Some(banner) = banner {
         writeln!(out, "{}", printable(banner))?;
+    }
+    Ok(())
+}
+
+fn write_agent_step(
+    step: &usenaut_core::agent::StepRecord,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", printable(&step.line()))?;
+    if step.mv.as_ref().is_some_and(|mv| {
+        !matches!(
+            mv,
+            usenaut_core::agent::Move::Stop | usenaut_core::agent::Move::Ask
+        )
+    }) {
+        writeln!(out, "  why: {}", printable(&step.reason))?;
+    }
+    if let Some(choice) = step.choice_line() {
+        writeln!(out, "{}", printable(&choice))?;
     }
     Ok(())
 }
@@ -980,7 +1068,11 @@ fn update_search_model(
         }
         Event::Step(step) => {
             if let Some(current) = model.as_mut() {
-                current.steps.push(*step);
+                if let Some(last) = current.steps.last_mut().filter(|last| last.n == step.n) {
+                    *last = *step;
+                } else {
+                    current.steps.push(*step);
+                }
             }
         }
         Event::End => {
@@ -1064,24 +1156,191 @@ fn completed_search_shows_the_next_job_and_keeps_the_final_move()
     Ok(())
 }
 
+fn plain_question(
+    question: &usenaut_core::agent::Question,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    has_step: bool,
+) -> std::io::Result<usenaut_core::agent::Answer> {
+    use usenaut_core::agent::Answer;
+    if !has_step {
+        writeln!(out, "{}", printable(&question.text))?;
+    }
+    for (i, entry) in question.options.iter().enumerate() {
+        let label = printable(&entry.text);
+        if entry.backed_by.is_empty() {
+            writeln!(out, "{}  {label}", i + 1)?;
+        } else {
+            writeln!(out, "{}  {label}  {}", i + 1, printable(&entry.backed_by))?;
+        }
+    }
+    let mut line = Vec::new();
+    loop {
+        write!(out, "answer (1-{})? ", question.options.len())?;
+        out.flush()?;
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            return Ok(Answer::Stop);
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if line.trim().eq_ignore_ascii_case("q") {
+            return Ok(Answer::Stop);
+        }
+        if let Some(i) = line
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            && let Some(entry) = question.options.get(i)
+        {
+            if entry.id == "stop" {
+                return Ok(Answer::Stop);
+            }
+            if !has_step {
+                writeln!(out, "you chose: {}", printable(&entry.text))?;
+            }
+            return Ok(Answer::Chose(i));
+        }
+    }
+}
+
+fn screen_question(
+    terminal: &mut ratatui::DefaultTerminal,
+    question: &usenaut_core::agent::Question,
+    model: Option<&crate::tui::inkling::InklingModel>,
+) -> Result<usenaut_core::agent::Answer, Stop> {
+    use crate::tui::{
+        ask::{AskOutcome, draw_ask, on_drawn_key},
+        inkling::render_inkling,
+    };
+    use ratatui::crossterm::event::{self, Event};
+    use usenaut_core::agent::Answer;
+    drain_search_keys()?;
+    let mut selected = 0;
+    loop {
+        let mut visible = 0..0;
+        let drawn_area = terminal
+            .draw(|frame| {
+                if let Some(model) = model {
+                    render_inkling(frame, model, Instant::now());
+                }
+                visible = draw_ask(frame, question, selected);
+            })
+            .map_err(on_terminal)?
+            .area;
+        let Event::Key(key) = event::read().map_err(on_terminal)? else {
+            continue;
+        };
+        if crate::tui::progress::is_ctrl_c(&key) {
+            return Err(Stop {
+                code: INTERRUPTED,
+                line: "search interrupted".into(),
+            });
+        }
+        let size = terminal.size().map_err(on_terminal)?;
+        if size.width != drawn_area.width || size.height != drawn_area.height {
+            continue;
+        }
+        match on_drawn_key(question, selected, key, visible) {
+            AskOutcome::Move(next) => selected = next,
+            AskOutcome::Answer(i) => return Ok(Answer::Chose(i)),
+            AskOutcome::Stop => return Ok(Answer::Stop),
+            AskOutcome::Ignored => {}
+        }
+    }
+}
+
 async fn watch_search<T>(
     ctx: &Ctx,
     err: &mut dyn Write,
+    mut plain: Option<(&mut (dyn BufRead + '_), &mut (dyn Write + '_))>,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, Stop> {
     use crate::tui::inkling::{InklingModel, render_inkling};
+    use usenaut_core::agent::{Answer, Event};
     let mut events = ctx.agent.lock().await;
+    let mut questions = ctx.questions.lock().await;
     let mut model: Option<InklingModel> = None;
     let mut screen = None;
     let interrupted = tokio::sync::Notify::new();
     let mut stop = None;
+    ctx.printed_agent.set(false);
     let work = ctx
         .ask
         .during_search(err, Some(&ctx.steps), work, |activity| {
             while let Ok(event) = events.try_recv() {
-                if update_search_model(&mut model, event) {
+                if ctx.printed_agent.get()
+                    && let Some((_, out)) = plain.as_mut()
+                    && let Event::Step(step) = &event
+                {
+                    let same = model
+                        .as_ref()
+                        .and_then(|model| model.steps.last())
+                        .is_some_and(|last| last.n == step.n);
+                    if same {
+                        if let Some(line) = step.choice_line() {
+                            let _ = writeln!(out, "{}", printable(&line));
+                        }
+                    } else {
+                        let _ = write_agent_step(step, *out);
+                    }
+                }
+                if update_search_model(&mut model, event) && plain.is_none() {
                     screen = enter_screen().ok();
-                    ctx.hidden_input.set(true);
+                    if screen.is_some() {
+                        ctx.hidden_input.set(true);
+                    }
+                }
+            }
+            if let Ok(QuestionCall {
+                question,
+                step,
+                reply,
+            }) = questions.try_recv()
+            {
+                let has_step = step.is_some();
+                if let Some(step) = step
+                    && let Some(model) = &mut model
+                {
+                    model.thinking = None;
+                    model.steps.push(step.clone());
+                    if ctx.printed_agent.get()
+                        && let Some((_, out)) = plain.as_mut()
+                    {
+                        let _ = write_agent_step(&step, *out);
+                    }
+                }
+                let result = if let Some((input, out)) = plain.as_mut() {
+                    if has_step
+                        && !ctx.printed_agent.replace(true)
+                        && let Some(model) = &model
+                    {
+                        for step in &model.steps {
+                            let _ = write_agent_step(step, *out);
+                        }
+                    }
+                    plain_question(&question, *input, *out, has_step).map_err(on_terminal)
+                } else {
+                    if screen.is_none() {
+                        screen = enter_screen().ok();
+                        if screen.is_some() {
+                            ctx.hidden_input.set(true);
+                        }
+                    }
+                    screen.as_mut().map_or(Ok(Answer::Stop), |(terminal, _)| {
+                        screen_question(terminal, &question, model.as_ref())
+                    })
+                };
+                match result {
+                    Ok(answer) => {
+                        let _ = reply.send(answer);
+                    }
+                    Err(error) => {
+                        stop = Some(error);
+                        interrupted.notify_one();
+                    }
                 }
             }
             if screen.is_some()
@@ -1091,10 +1350,12 @@ async fn watch_search<T>(
                 stop = Some(error);
                 interrupted.notify_one();
             }
-            if let Some(model) = &mut model {
-                update_search_activity(model, activity);
-                if let Some((terminal, _)) = &mut screen {
+            if let Some((terminal, _)) = &mut screen {
+                if let Some(model) = &mut model {
+                    update_search_activity(model, activity);
                     let _ = terminal.draw(|frame| render_inkling(frame, model, Instant::now()));
+                } else {
+                    screen = None;
                 }
             }
             screen.is_some()
@@ -1784,14 +2045,18 @@ fn write_banners(session: &Session, out: &mut dyn Write) {
 }
 
 /// What each step of the title ladder found, once more, above the shortlist.
-fn write_steps(session: &Session, out: &mut dyn Write) {
+fn write_steps(session: &Session, ctx: &Ctx, out: &mut dyn Write) {
     let bar = session.bar_report().bar;
     for step in session.steps() {
         let _ = writeln!(out, "{}", printable(&step.line(bar)));
     }
     let _ = write_agent(
         &[],
-        &session.agent_steps,
+        if ctx.printed_agent.get() {
+            &[]
+        } else {
+            &session.agent_steps
+        },
         session
             .agent_banner
             .as_deref()

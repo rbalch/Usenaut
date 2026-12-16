@@ -3179,7 +3179,9 @@ async fn a_move_fills_the_requested_season_and_pick_uses_its_search_page() -> Te
         ("test show season 1", page),
     ]));
     let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
-        "next_move" => Ok(json!({"move":"m1","reason":"find the episode"})),
+        "next_move" => {
+            Ok(json!({"move":"m1","reason":"find the episode","question":"","options":[]}))
+        }
         "poster_names" => Ok(json!({"throwaway":[]})),
         _ => Err(fake_llm::unreachable_error()),
     }));
@@ -3277,7 +3279,7 @@ async fn repeated_hash_keeps_the_original_page_for_a_confirmed_pick() -> TestRes
         ("test show season 1", extra),
     ]));
     let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
-        "next_move" => Ok(json!({"move":"m1","reason":"fill the gap"})),
+        "next_move" => Ok(json!({"move":"m1","reason":"fill the gap","question":"","options":[]})),
         "poster_names" => Ok(json!({"throwaway":[]})),
         _ => Err(fake_llm::unreachable_error()),
     }));
@@ -3321,7 +3323,9 @@ async fn an_episode_move_keeps_drops_and_source_through_refine_and_pick() -> Tes
     page.rows.push(blocked);
     let search = Arc::new(FakeSearch::by_query(vec![("test show season 1", page)]));
     let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
-        "next_move" => Ok(json!({"move":"m1","reason":"rescue the episode"})),
+        "next_move" => {
+            Ok(json!({"move":"m1","reason":"rescue the episode","question":"","options":[]}))
+        }
         _ => Err(fake_llm::unreachable_error()),
     }));
     let transport = Arc::new(FakeTransport::failing(Vec::new()));
@@ -3450,7 +3454,7 @@ async fn other_seasons_keep_only_aired_eligible_rows_with_sources() -> TestResul
                     (id.starts_with('m') && value.trim_matches('"') == description).then_some(id)
                 })
                 .ok_or_else(fake_llm::unreachable_error)?;
-            Ok(json!({"move":id,"reason":"look for another season"}))
+            Ok(json!({"move":id,"reason":"look for another season","question":"","options":[]}))
         });
         let mut facts = Facts::new(
             "test show s01",
@@ -3481,6 +3485,7 @@ async fn other_seasons_keep_only_aired_eligible_rows_with_sources() -> TestResul
             facts,
             RulesOutcome::default(),
             1,
+            &agent::Nobody,
             &mut |_| {},
         )
         .await;
@@ -3530,9 +3535,9 @@ async fn later_uploaders_are_removed_from_earlier_prompt_samples() -> TestResult
     ]));
     let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
         "next_move" if call.user.contains("moves left: 3") => {
-            Ok(json!({"move":"m1","reason":"check the season too"}))
+            Ok(json!({"move":"m1","reason":"check the season too","question":"","options":[]}))
         }
-        "next_move" => Ok(json!({"move":"stop","reason":"done"})),
+        "next_move" => Ok(json!({"move":"stop","reason":"done","question":"","options":[]})),
         _ => Err(fake_llm::unreachable_error()),
     }));
     let mut r = rig_llm(
@@ -3628,7 +3633,7 @@ async fn widening_an_episode_cap_keeps_the_first_move_page_for_signing_and_retry
         ),
         "next_move" => Ok(json!({
             "move": if call.user.contains("moves left: 1") { "stop" } else { "m1" },
-            "reason":"try the next form"
+            "reason":"try the next form","question":"","options":[]
         })),
         _ => Err(fake_llm::unreachable_error()),
     }));
@@ -3688,5 +3693,306 @@ async fn widening_an_episode_cap_keeps_the_first_move_page_for_signing_and_retry
     assert_eq!(urls.len(), 2);
     assert!(urls[0].contains("SIGSENTINEL-2"));
     assert!(urls[1].contains("SIGSENTINEL-4"));
+    Ok(())
+}
+
+struct ChooseRetainedSeason;
+
+#[async_trait::async_trait]
+impl usenaut_core::agent::Questions for ChooseRetainedSeason {
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, q: &usenaut_core::agent::Question) -> usenaut_core::agent::Answer {
+        assert_eq!(
+            q.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["m1", "open_season:2", "open_series", "stop"]
+        );
+        assert_eq!(q.options[1].backed_by, "from step 2");
+        assert_eq!(q.options[2].backed_by, "TVmaze · 2 seasons");
+        usenaut_core::agent::Answer::Chose(1)
+    }
+}
+
+#[tokio::test]
+async fn ask_opened_season_uses_retained_page_only_after_a_pick() -> TestResult {
+    let meta = FakeMetadata::with_show(
+        show(9, "Test Show", 2013),
+        vec![ep(1, 1, Some(PAST)), ep(2, 1, Some(PAST))],
+    );
+    let mut seed = fixture_page("season-babylon5-s05-p1.json")?;
+    seed.rows.clear();
+    let mut alternate = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = alternate.rows.first_mut().ok_or("fixture needs a row")?;
+    row.name = "Test.Show.S02E01.1080p.WEB-DL.H264-A".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 2 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    let hash = row.hash.clone();
+    alternate.rows.truncate(1);
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01", seed.clone()),
+        ("test show season 1", seed),
+        ("test show s02", alternate),
+    ]));
+    let i = std::sync::atomic::AtomicUsize::new(0);
+    let llm = Arc::new(FakeLlm::new(move |call| match call.schema_name.as_str() {
+        "next_move" => match i.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => Ok(json!({"move":"m1","reason":"test","question":"","options":[]})),
+            1 => {
+                let id = call
+                    .user
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(": ")
+                            .filter(|(_, d)| *d == "\"season 2\"")
+                            .map(|(id, _)| id)
+                    })
+                    .ok_or_else(fake_llm::unreachable_error)?;
+                Ok(json!({"move":id,"reason":"test","question":"","options":[]}))
+            }
+            _ => Ok(
+                json!({"move":"ask","reason":"test","question":"Open a result?","options":["m1","open_season:2","open_series","zz"]}),
+            ),
+        },
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let mut r = rig_llm(
+        meta,
+        search.clone(),
+        search.clone(),
+        transport.clone(),
+        "[behaviour]\nmax_agent_steps=3",
+        Some(llm),
+    )?;
+    r.app = r.app.with_questions(Arc::new(ChooseRetainedSeason));
+    let session = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert!(
+        !session.plans.is_empty(),
+        "queries {:?}, steps {:?}",
+        search.queries(),
+        session.agent_steps
+    );
+    assert_eq!(
+        session.plans[0].episodes[0].candidate.parsed.season,
+        Some(2)
+    );
+    assert!(session.agent_banner.is_none());
+    assert_eq!(session.agent_steps.len(), 3);
+    assert_eq!(session.agent_provenance[&hash].query(), "test show s02");
+    assert_eq!(transport.fetches(), 0);
+    assert_eq!(
+        search
+            .queries()
+            .iter()
+            .filter(|q| q.eq_ignore_ascii_case("test show s02"))
+            .count(),
+        1
+    );
+    let queries = search.queries();
+    let original_page = queries
+        .iter()
+        .position(|q| q == "test show s02")
+        .ok_or("missing retained page")?
+        + 1;
+    pick(session, &r, 0, false).await?;
+    assert_eq!(search.queries(), queries);
+    assert_eq!(transport.fetches(), 1);
+    assert!(transport.seen()[0].url.contains(&hash));
+    assert!(
+        transport.seen()[0]
+            .url
+            .contains(&format!("SIGSENTINEL-{original_page}"))
+    );
+    Ok(())
+}
+
+struct ChooseOwnSeason;
+
+#[async_trait::async_trait]
+impl usenaut_core::agent::Questions for ChooseOwnSeason {
+    fn can_answer(&self) -> bool {
+        true
+    }
+    async fn ask(&self, question: &usenaut_core::agent::Question) -> usenaut_core::agent::Answer {
+        assert_eq!(question.options[0].id, "open_season:1");
+        assert_eq!(question.options[0].backed_by, "from step 1");
+        usenaut_core::agent::Answer::Chose(0)
+    }
+}
+
+#[tokio::test]
+async fn episode_ask_opens_its_own_season_with_eligible_sisters_and_sources() -> TestResult {
+    let meta = FakeMetadata::with_show(
+        show(9, "Test Show", 2013),
+        vec![
+            ep(1, 1, Some(PAST)),
+            ep(1, 2, Some(PAST)),
+            ep(1, 3, Some(FUTURE)),
+        ],
+    );
+    let mut whole = fixture_page("season-babylon5-s05-p1.json")?;
+    let mut seed = whole.clone();
+    seed.rows.clear();
+    let mut row = whole.rows.first().ok_or("missing fixture row")?.clone();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 2 * 1024 * 1024 * 1024;
+    row.runtime_secs = Some(2700);
+    whole.rows = (1..=3)
+        .map(|n| {
+            let mut row = row.clone();
+            let (res, w) = if n == 1 { (720, 1280) } else { (1080, 1920) };
+            row.xres = Some(w);
+            row.yres = Some(res);
+            row.hash = format!("episode-{n}");
+            row.name = format!("Test.Show.S01E{n:02}.{res}p.WEB-DL.H264-Group");
+            row
+        })
+        .collect();
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01e01", seed),
+        ("test show s01", whole),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" if call.user.contains("moves left: 2") => {
+            Ok(json!({"move":"m1","reason":"season query","question":"","options":[]}))
+        }
+        "next_move" => Ok(
+            json!({"move":"ask","reason":"choose a view","question":"Open this season?","options":["open_season:1"]}),
+        ),
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let mut r = rig_llm(
+        meta,
+        search.clone(),
+        search.clone(),
+        transport.clone(),
+        "[behaviour]\nmax_agent_steps=2",
+        Some(llm),
+    )?;
+    r.app = r.app.with_questions(Arc::new(ChooseOwnSeason));
+    let session = season_of(&r, "test show s01e01", Authorisation::Asked).await?;
+    assert_eq!(session.agent_steps[0].kept, 1);
+    assert!(!session.agent_steps[0].meets_bar);
+    assert_eq!(
+        session.plans[0]
+            .episodes
+            .iter()
+            .map(|ep| ep.episode)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(transport.fetches(), 0);
+    assert_eq!(
+        search
+            .queries()
+            .iter()
+            .map(|q| q.to_lowercase())
+            .collect::<Vec<_>>(),
+        ["test show s01e01", "test show s01"]
+    );
+    pick(session, &r, 0, false).await?;
+    assert_eq!(transport.fetches(), 2);
+    assert!(
+        transport
+            .seen()
+            .iter()
+            .all(|fetch| fetch.url.contains("SIGSENTINEL-2"))
+    );
+    assert_eq!(search.calls(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResult {
+    use usenaut_core::agent::{self, DigDeps, Facts, RulesOutcome, ShowFacts};
+    use usenaut_core::prefs::Bar;
+    let matched = show(9, "Test Show", 2013);
+    let first_ep = ep(1, 1, Some(PAST));
+    let meta = FakeMetadata::with_show(
+        matched.clone(),
+        vec![first_ep.clone(), ep(2, 1, Some(PAST)), ep(3, 1, Some(PAST))],
+    );
+    let mut first = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = first.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Test.Show.S01E01.720p.WEB-DL.H264-A".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 2 * 1024 * 1024 * 1024;
+    row.xres = Some(1280);
+    row.yres = Some(720);
+    row.runtime_secs = Some(2700);
+    row.hash = "season-one".into();
+    first.rows.truncate(1);
+    let mut second = first.clone();
+    second.rows[0].name = "Test.Show.S02E01.1080p.WEB-DL.H264-A".into();
+    second.rows[0].hash = "season-two".into();
+    second.rows[0].xres = Some(1920);
+    second.rows[0].yres = Some(1080);
+    let mut third = first.clone();
+    third.rows.clear();
+    let search = FakeSearch::by_query(vec![
+        ("test show s01", first),
+        ("test show s02", second),
+        ("test show s03", third),
+    ]);
+    let model = FakeLlm::new(|call| {
+        let id = call
+            .user
+            .lines()
+            .find_map(|line| {
+                let (id, value) = line.split_once(": ")?;
+                (id.starts_with('m') && value == "\"whole show\"").then_some(id)
+            })
+            .ok_or_else(fake_llm::unreachable_error)?;
+        Ok(json!({"move":id,"reason":"look for the whole show","question":"","options":[]}))
+    });
+    let prefs = VideoPrefs::defaults()?;
+    let mut facts = Facts::new(
+        "test show s01e01",
+        usenaut_core::resolve::Resolved {
+            reading: usenaut_core::resolve::Reading::Typed,
+            reason: "test episode facts".into(),
+        },
+        Bar::P1080,
+        prefs.clone(),
+    );
+    facts.show = Some(ShowFacts {
+        show: matched,
+        season: Some(1),
+        seasons: vec![1, 2, 3],
+        episodes: vec![first_ep],
+    });
+    let dug = agent::dig(
+        &DigDeps {
+            search: &search,
+            llm: Some(&model),
+            metadata: &meta,
+            history: None,
+            prefs: &prefs,
+            behaviour: &Default::default(),
+        },
+        facts,
+        RulesOutcome::default(),
+        1,
+        &agent::Nobody,
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(dug.steps[0].season_found, Some((1, 1)));
+    assert_eq!(dug.steps[0].other_seasons, [(2, 1), (3, 0)]);
+    assert_eq!(dug.rows[0].candidate.row.hash, "season-one");
+    assert!(!dug.steps[0].meets_bar);
+    assert_eq!(dug.sources["season-two"].query, "test show s02");
+    assert_eq!(dug.other_seasons[&2][0].candidate.row.hash, "season-two");
+    assert_eq!(
+        search.queries(),
+        ["test show s01", "test show s02", "test show s03"]
+    );
     Ok(())
 }

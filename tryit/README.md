@@ -57,6 +57,14 @@ For the search-loop walkthrough, use `[llm.next_move]` and the shipped
 INKLING panel with a completed move and active sonar before capturing it.
 The sample-only Rick and Morty season 1 stops at the cap. No download is needed.
 
+For the question walkthrough, add `--routes tryit/ask-routes.toml` after
+`--routes tryit/routes.toml`. The extra file selects the question script. The
+third reply uses `ask:q1` to load its question and option IDs from
+`[llm.questions.q1]`. Answer 2 to open season 9 from the results already
+found. Quit or skip the separate plan prompt to leave downloads untouched.
+For the Fargo title choice, export `USENAUT_TMDB_API_KEY=tryit`. The
+`show-32-episodes.json` fixture supplies the Fargo season count.
+
 The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
 `search-<slug>.json`. Episode lists and alternate names come from
 `show-<id>-episodes.json` and `show-<id>-akas.json`, from

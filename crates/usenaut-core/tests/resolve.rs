@@ -219,3 +219,85 @@ async fn metadata_lookups_start_together_and_receive_the_year() -> TestResult {
     );
     Ok(())
 }
+
+struct AnswerTitle(usenaut_core::agent::Answer);
+
+#[async_trait::async_trait]
+impl usenaut_core::agent::Questions for AnswerTitle {
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, q: &usenaut_core::agent::Question) -> usenaut_core::agent::Answer {
+        assert_eq!(q.text, "fargo: the show or the film?");
+        assert_eq!(
+            q.options[0].text,
+            "The show: Fargo, season count unavailable"
+        );
+        assert_eq!(q.options[1].text, "The film: Fargo (1996)");
+        assert_eq!(q.options[2].text, "Stop");
+        assert_eq!(q.options[0].backed_by, "TVmaze · season count unavailable");
+        assert_eq!(q.options[1].backed_by, "TMDB · 1996");
+        assert!(q.options[2].backed_by.is_empty());
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn settle_uses_only_the_actual_pair_and_handles_missing_details() {
+    use usenaut_core::{
+        agent::{Answer, Nobody},
+        resolve::{Settled, settle},
+    };
+    let show = show("Fargo");
+    let film = film(275, "Fargo", true);
+    let resolved = usenaut_core::resolve::Resolved {
+        reading: Reading::Ambiguous {
+            show: show.clone(),
+            film: film.clone(),
+        },
+        reason: "both a show and a film; reading it as the film".into(),
+    };
+    let req = parse_request("fargo");
+    let metadata = Provider::default();
+    for (choice, expected, reason) in [
+        (0, Reading::Show { show }, "read as TV: you chose the show"),
+        (
+            1,
+            Reading::Film { film: film.clone() },
+            "read as a film: you chose the film",
+        ),
+    ] {
+        let got = settle(
+            &req,
+            resolved.clone(),
+            &metadata,
+            &AnswerTitle(Answer::Chose(choice)),
+        )
+        .await;
+        assert_eq!(
+            got,
+            Settled::Read(usenaut_core::resolve::Resolved {
+                reading: expected,
+                reason: reason.into()
+            })
+        );
+    }
+    assert_eq!(
+        settle(
+            &req,
+            resolved.clone(),
+            &metadata,
+            &AnswerTitle(Answer::Stop)
+        )
+        .await,
+        Settled::Stopped
+    );
+    assert_eq!(
+        settle(&req, resolved, &metadata, &Nobody).await,
+        Settled::Read(usenaut_core::resolve::Resolved {
+            reading: Reading::Film { film },
+            reason: "both a show and a film; reading it as the film (nobody to ask)".into(),
+        })
+    );
+}

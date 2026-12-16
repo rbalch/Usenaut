@@ -675,7 +675,9 @@ impl usenaut_core::llm::LlmClient for PickArchiveMove {
                     .and_then(|ids| ids.iter().rev().nth(1))
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("stop");
-                Ok(serde_json::json!({"move":id,"reason":"try the remaining archive title"}))
+                Ok(
+                    serde_json::json!({"move":id,"reason":"try the remaining archive title","question":"","options":[]}),
+                )
             }
             "advice" => Ok(serde_json::json!({"order":[]})),
             _ => Err(CoreError::LlmInvalid {

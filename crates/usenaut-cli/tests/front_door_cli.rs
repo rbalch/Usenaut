@@ -225,6 +225,7 @@ fn full_name(row: &Value) -> String {
     )
 }
 
+#[derive(Debug)]
 struct Output {
     code: i32,
     out: String,
@@ -990,7 +991,7 @@ fn short_season_aliases_run_the_same_three_moves() -> TestResult {
             let body=request.body_json::<Value>().unwrap_or(Value::Null);
             let schema=body["response_format"]["json_schema"]["name"].as_str();
             let content=match schema{
-                Some("next_move")=>serde_json::json!({"move":"m1","reason":format!("canned: step {}",1+call.fetch_add(1, Ordering::SeqCst))}),
+                Some("next_move")=>serde_json::json!({"move":"m1","reason":format!("canned: step {}",1+call.fetch_add(1, Ordering::SeqCst)),"question":"","options":[]}),
                 Some("poster_names")=>serde_json::json!({"throwaway":[]}),
                 _=>return ResponseTemplate::new(400),
             };
@@ -1045,5 +1046,165 @@ fn no_dig_suppresses_the_search_loop_for_both_aliases() -> TestResult {
             .ok_or("missing requests")?;
         assert!(calls.iter().all(|r| !r.url.path().starts_with("/v1/")));
     }
+    Ok(())
+}
+
+fn fargo_rig() -> Result<Rig, Box<dyn Error>> {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    rig.rt.block_on(async {
+        for (route, body) in [
+            (
+                "/search/shows",
+                include_str!("../../../docs/specs/get/fixtures/tvmaze/search-fargo.json"),
+            ),
+            (
+                "/shows/32/episodes",
+                include_str!("../../../docs/specs/get/fixtures/tvmaze/show-32-episodes.json"),
+            ),
+            (
+                "/3/search/movie",
+                include_str!("../../usenaut-core/tests/fixtures/tmdb/search-fargo.json"),
+            ),
+            (
+                "/3/movie/275",
+                include_str!("../../usenaut-core/tests/fixtures/tmdb/movie-275.json"),
+            ),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+                .with_priority(1)
+                .mount(&rig.server)
+                .await;
+        }
+    });
+    Ok(rig)
+}
+
+#[test]
+fn plain_ambiguous_title_stop_or_eof_makes_no_search() -> TestResult {
+    for input in ["3\n", "", "\nq\n"] {
+        let rig = fargo_rig()?;
+        let out = rig.run_input(&["--plain", "fargo"], true, false, Some(input))?;
+        assert_eq!(out.code, 0, "{out:?}");
+        assert!(out.out.contains("fargo: the show or the film?"));
+        assert!(out.out.contains("The show: Fargo (2014), 5 seasons"));
+        assert!(out.out.contains("The film: Fargo (1996)"));
+        assert!(out.out.contains("stopped: nothing searched"));
+        let calls = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("missing calls")?;
+        assert!(
+            !calls
+                .iter()
+                .any(|r| r.url.path().contains("solr-search")
+                    || r.url.path().contains("completions"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn listings_and_explicit_flags_skip_the_ambiguous_question() -> TestResult {
+    for args in [
+        vec!["--list", "fargo"],
+        vec!["search", "fargo"],
+        vec!["--plain", "--pick", "1", "fargo"],
+        vec!["--plain", "--yes", "fargo"],
+    ] {
+        let rig = fargo_rig()?;
+        let out = rig.run_input(&args, true, false, Some("3\n"))?;
+        assert!(
+            out.out
+                .contains("both a show and a film; reading it as the film (nobody to ask)"),
+            "{out:?}"
+        );
+        assert!(!out.out.contains("the show or the film?"), "{out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_ambiguous_title_choices_keep_the_two_readings() -> TestResult {
+    for (answer, reason) in [
+        ("1\nq\n", "read as TV: you chose the show"),
+        ("2\nq\n", "read as a film: you chose the film"),
+    ] {
+        let rig = fargo_rig()?;
+        let out = rig.run_input(&["--plain", "fargo"], true, false, Some(answer))?;
+        let (before, _) = out.out.split_once(reason).ok_or("missing chosen reading")?;
+        assert!(before.contains("fargo: the show or the film?"), "{out:?}");
+        assert!(before.contains("you chose:"), "{out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plain_ask_opens_retained_season_results_before_a_separate_pick() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rig = Rig::new(false, false)?;
+    let config = rig.tmp.path().join("usenaut/config.toml");
+    let original = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        &config,
+        original.replace("max_choices = 2", "max_choices = 2\nmax_agent_steps = 3")
+            + &format!(
+                "\n[llm]\nbase_url = \"{}/v1\"\nmodel = \"fixture\"\n",
+                rig.server.uri()
+            ),
+    )?;
+    let index = AtomicUsize::new(0);
+    rig.rt.block_on(Mock::given(path("/v1/chat/completions")).respond_with(move |request:&Request|{
+        let body=request.body_json::<Value>().unwrap_or(Value::Null);
+        let content= match body["response_format"]["json_schema"]["name"].as_str() {
+            Some("next_move") => match index.fetch_add(1,Ordering::SeqCst) {
+                0 => serde_json::json!({"move":"m1","reason":"test","question":"","options":[]}),
+                1 => serde_json::json!({"move":"m12","reason":"test","question":"","options":[]}),
+                _ => serde_json::json!({"move":"ask","reason":"test","question":"Season 1 has only samples. Try another search, or open season 9's finds?","options":["m2","open_season:9"]}),
+            },
+            Some("poster_names") => serde_json::json!({"throwaway":[]}),
+            _=> return ResponseTemplate::new(400),
+        };
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":content.to_string()},"finish_reason":"stop"}]}))
+    }).mount(&rig.server));
+    let out = rig.run_input(
+        &["--plain", "rick and morty s01"],
+        true,
+        false,
+        Some("2\ns\n"),
+    )?;
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines = [
+        "step 1 · search \"rick and morty season 1\"",
+        "step 2 · season 9",
+        "step 3 · asked: Season 1 has only samples. Try another search, or open season 9's finds?",
+        "Open season 9  from step 2",
+        "answer (1-3)?",
+        "step 3 · you chose: Open season 9",
+        "skipped",
+    ];
+    let mut rest = out.out.as_str();
+    for line in lines {
+        rest = rest
+            .split_once(line)
+            .unwrap_or_else(|| panic!("missing or out of order {line}: {out:?}"))
+            .1;
+    }
+    assert_eq!(out.out.matches("you chose: Open season 9").count(), 1);
+    let calls = rig
+        .rt
+        .block_on(rig.server.received_requests())
+        .ok_or("missing calls")?;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "gps" && v.eq_ignore_ascii_case("rick and morty s09")))
+            .count(),
+        1
+    );
+    assert!(!calls.iter().any(|r| r.url.path().starts_with("/dl/")));
     Ok(())
 }

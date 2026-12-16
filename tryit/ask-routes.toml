@@ -1,0 +1,7 @@
+[llm.next_move]
+ids = ["m1", "m12", "ask:q1"]
+delay_ms = 1500
+
+[llm.questions.q1]
+question = "Season 1 has only samples. Try another search, or open season 9's finds?"
+options = ["m2", "open_season:9"]
