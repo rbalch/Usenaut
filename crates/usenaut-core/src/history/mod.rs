@@ -208,6 +208,23 @@ fn to_sql_int(n: u64) -> i64 {
 }
 
 impl History {
+    /// Read an existing database without creating it or running migrations.
+    pub fn open_existing(data_dir: &Path) -> Result<Option<History>> {
+        let path = data_dir.join("history.sqlite");
+        if !path.try_exists().map_err(|e| Error::History {
+            message: e.to_string(),
+        })? {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(db_error)?;
+        Ok(Some(History {
+            conn: Mutex::new(conn),
+        }))
+    }
+
     /// Open (creating it, and its parent directory, when missing) the database at `path`, and
     /// bring it to the current schema.
     pub fn open(path: &Path) -> Result<History> {

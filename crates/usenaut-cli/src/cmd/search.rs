@@ -147,6 +147,7 @@ fn execute(
     )
     .map_err(|e| e.to_string())?;
     let app = Usenaut::new(config, secrets, prefs, deps)
+        .with_series_history_dir(paths::data_dir(env).ok())
         .with_bar(args.bar)
         .with_file_type(file_type)
         .with_pages(args.pages)
@@ -162,8 +163,9 @@ fn execute(
         ))
         .map_err(|e| e.to_string())?;
     let ignored = match &started {
-        Started::Single(session) => &session.ignored_clause,
-        Started::Season(season) => &season.ignored_clause,
+        Started::Single(session) => session.ignored_clause.as_deref(),
+        Started::Series(series) => series.ignored_clause(),
+        Started::Season(season) => season.ignored_clause.as_deref(),
     };
     if args.no_llm
         && let Some(clause) = ignored
@@ -172,11 +174,13 @@ fn execute(
     }
     if let Some(reason) = match &started {
         Started::Single(session) => session.reading_reason(),
+        Started::Series(_) => None,
         Started::Season(season) => season.reading_reason(),
     } {
         writeln!(out, "{}", printable(reason)).map_err(io_err)?;
     }
     match started {
+        Started::Series(series) => get::write_series(&series, out).map_err(io_err),
         Started::Single(session) => {
             let listing = session.listing();
             for line in listing.lead.iter().chain(listing.before_steps) {

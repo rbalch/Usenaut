@@ -11,6 +11,8 @@ mod choice;
 pub(crate) mod movie;
 mod naming;
 mod season;
+mod series;
+pub use series::{SeasonRow, SeriesSession};
 mod sisters;
 mod tv;
 
@@ -62,6 +64,7 @@ pub enum Started {
     /// Boxed, both: either is far larger than a pointer.
     Single(Box<Session>),
     Season(Box<SeasonSession>),
+    Series(Box<SeriesSession>),
 }
 
 impl Started {
@@ -69,6 +72,9 @@ impl Started {
     pub fn into_session(self) -> Result<Session> {
         match self {
             Started::Single(session) => Ok(*session),
+            Started::Series(_) => Err(Error::Unsupported {
+                what: "expected a movie or an episode, found a series".to_owned(),
+            }),
             Started::Season(_) => Err(Error::Unsupported {
                 what: "expected a movie or an episode, found a season".to_owned(),
             }),
@@ -79,6 +85,9 @@ impl Started {
     pub fn into_season(self) -> Result<SeasonSession> {
         match self {
             Started::Season(session) => Ok(*session),
+            Started::Series(_) => Err(Error::Unsupported {
+                what: "expected a season, found a series".to_owned(),
+            }),
             Started::Single(_) => Err(Error::Unsupported {
                 what: "expected a season, found a movie or an episode".to_owned(),
             }),
@@ -451,6 +460,7 @@ pub struct Usenaut {
     prefs: VideoPrefs,
     deps: Deps,
     history: Option<History>,
+    series_history_dir: Option<PathBuf>,
     /// `--bar`: wins over the request's own words and the prefs.
     bar: Option<Bar>,
     /// What is searched for and fetched: video files, or RAR sets to unpack.
@@ -502,6 +512,7 @@ impl Usenaut {
             prefs,
             deps,
             history: None,
+            series_history_dir: None,
             bar: None,
             file_type: FileType::Video,
             notes: None,
@@ -518,6 +529,12 @@ impl Usenaut {
             history: Some(history),
             ..self
         }
+    }
+
+    /// Allow series listings to read an existing history database.
+    pub fn with_series_history_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.series_history_dir = dir;
+        self
     }
 
     /// Search for and fetch this kind of file; `Video` (the default) is a movie or episode as
@@ -599,7 +616,7 @@ impl Usenaut {
         progress: ProgressSink,
     ) -> Result<Started> {
         let llm = self.session_llm();
-        let mut parsed = parse_request_llm(text, llm.as_deref()).await;
+        let parsed = parse_request_llm(text, llm.as_deref()).await;
         let (classified, mut movies) =
             crate::resolve::with_lookup(&parsed.request, &*self.deps.metadata).await;
         use crate::resolve::Reading;
@@ -611,7 +628,7 @@ impl Usenaut {
             }
             Reading::AsTyped { .. } | Reading::Typed => None,
         };
-        let request = &mut parsed.request;
+        let request = &parsed.request;
         if self.file_type == FileType::Archive
             && (request.kind != RequestKind::Movie || selected_show.is_some())
         {
@@ -619,21 +636,16 @@ impl Usenaut {
                 what: "--type archive is for movies only".to_owned(),
             });
         }
-        if let Some(show) = &selected_show {
-            let latest = self
-                .deps
-                .metadata
-                .latest_aired_season(show.tvmaze_id)
-                .await?;
-            request.season = Some(latest.ok_or_else(|| Error::Unsupported {
-                what: format!("{}: no season has aired yet", show.name),
-            })?);
-            request.kind = RequestKind::Season;
+        if let Some(show) = selected_show {
+            return self
+                .series_with_request(show, classified.reason, text.to_owned(), parsed)
+                .await
+                .map(|series| Started::Series(Box::new(series)));
         }
         let reason = Some(classified.reason);
         match (request.kind, request.season, request.episodes.as_slice()) {
             (RequestKind::Season, Some(_), []) => self
-                .start_season(text, auth, parsed, llm, selected_show)
+                .start_season(text, auth, parsed, llm, None)
                 .await
                 .map(|mut session| {
                     session.reading_reason = reason;

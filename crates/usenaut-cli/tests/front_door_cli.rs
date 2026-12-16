@@ -72,28 +72,43 @@ impl Rig {
                 hashes.push((row["hash"].as_str().ok_or("no row hash")?.to_owned(), size));
             }
         }
+        let mut series_pages = (1..=8)
+            .map(|n| {
+                Ok((
+                    format!("rick and morty s{n:02}"),
+                    fixture(&format!("season-rick-and-morty-s{n:02}-p1.json"))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         let season = fixture("season-babylon5-s05-p1.json")?;
-        let rick: Value = serde_json::from_str(include_str!(
+        let mut rick: Value = serde_json::from_str(include_str!(
             "../../../docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
         ))?;
+        rick["downURL"] = format!("{uri}/dl").into();
+        for row in rick["data"].as_array_mut().ok_or("no season rows")? {
+            let size = row["rawSize"].as_u64().ok_or("no size")? / 1_000_000;
+            row["rawSize"] = size.into();
+            hashes.push((row["hash"].as_str().ok_or("no hash")?.to_owned(), size));
+        }
+        series_pages.extend([
+            (DUNE.to_owned(), movie),
+            (SEASON.to_owned(), season),
+            ("rick and morty s09".to_owned(), rick),
+        ]);
         let empty = fixture("search-empty.json")?;
         rt.block_on(async {
             support::mount_tvmaze(&server).await;
             if tmdb {
                 mount_tmdb(&server).await;
             }
-            for (title, page) in [
-                (DUNE, movie),
-                (SEASON, season),
-                ("rick and morty s09", rick),
-            ] {
+            for (title, page) in series_pages {
                 Mock::given(method("GET"))
                     .and(path("/2.0/search/solr-search/advanced"))
                     .and(move |request: &Request| {
                         let params = request.url.query_pairs();
                         params
                             .clone()
-                            .any(|(k, v)| k == "gps" && v.eq_ignore_ascii_case(title))
+                            .any(|(k, v)| k == "gps" && v.eq_ignore_ascii_case(&title))
                             && !params.clone().any(|(k, v)| k == "pno" && v != "1")
                     })
                     .respond_with(
@@ -148,6 +163,16 @@ impl Rig {
         with_input: bool,
         without_home: bool,
     ) -> Result<Output, Box<dyn Error>> {
+        self.run_input(args, with_input, without_home, None)
+    }
+
+    fn run_input(
+        &self,
+        args: &[&str],
+        with_input: bool,
+        without_home: bool,
+        script: Option<&str>,
+    ) -> Result<Output, Box<dyn Error>> {
         let env = |k: &str| match k {
             "XDG_CONFIG_HOME" => Some(self.tmp.path().display().to_string()),
             "XDG_DATA_HOME" if !without_home => {
@@ -158,6 +183,23 @@ impl Rig {
             "USENAUT_TMDB_API_KEY" if self.tmdb => Some("fixture".to_owned()),
             _ => None,
         };
+        if let Some(script) = script {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = usenaut_cli::run_with_input(
+                &args,
+                &env,
+                &mut script.as_bytes(),
+                true,
+                &mut out,
+                &mut err,
+            );
+            return Ok(Output {
+                code,
+                out: String::from_utf8(out)?,
+                err: String::from_utf8(err)?,
+            });
+        }
         invoke(args, with_input, &env)
     }
 
@@ -567,21 +609,51 @@ async fn mount_tmdb(server: &MockServer) {
 }
 
 #[test]
-fn both_listing_aliases_route_a_bare_show_to_its_latest_season() -> TestResult {
+fn both_listing_aliases_show_series_and_leave_seeded_history_unchanged() -> TestResult {
     for command in ["--list", "search"] {
         let rig = Rig::with_tmdb(false, false, true)?;
+        let seed = rig.run(
+            &["--pick", "1", "--no-llm", "rick and morty s09"],
+            false,
+            false,
+        )?;
+        assert_eq!(seed.code, 0, "{} {}", seed.out, seed.err);
+        let prior = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("no seed request log")?
+            .len();
+        let path = rig.tmp.path().join("data/usenaut/history.sqlite");
+        let before = std::fs::read(&path)?;
         let output = rig.run(&[command, "--no-llm", "rick and morty"], false, false)?;
         assert_eq!(output.code, 0, "{}", output.err);
         assert_eq!(
             output.out.lines().next(),
             Some("read as TV: TVmaze has the show, TMDB's film is unreleased")
         );
-        assert!(output.out.contains("E10 from"), "{}", output.out);
+        let rows: Vec<_> = output
+            .out
+            .lines()
+            .filter(|line| {
+                line.trim_start().starts_with('s')
+                    && line
+                        .trim_start()
+                        .as_bytes()
+                        .get(1)
+                        .is_some_and(u8::is_ascii_digit)
+            })
+            .collect();
+        assert_eq!(rows.len(), 9, "{}", output.out);
+        assert!(rows[0].contains("samples only"));
+        assert!(rows[8].contains("you have all 3"));
+        assert_eq!(std::fs::read(path)?, before);
         assert!(!output.out.lines().any(|line| line.starts_with("step ")));
         let requests = rig
             .rt
             .block_on(rig.server.received_requests())
             .ok_or("no request log")?;
+        let requests = &requests[prior..];
+        assert!(!requests.iter().any(|r| r.url.path().starts_with("/dl/")));
         assert_eq!(
             requests
                 .iter()
@@ -594,7 +666,6 @@ fn both_listing_aliases_route_a_bare_show_to_its_latest_season() -> TestResult {
                 .iter()
                 .any(|r| r.url.path() == "/shows/216/episodes")
         );
-        rig.assert_no_downloads()?;
     }
     Ok(())
 }
@@ -733,7 +804,7 @@ fn check_reading_on_screen(is_season: bool) -> TestResult {
     if is_season {
         let mut tv = rig
             .rt
-            .block_on(app.start_get("rick and morty", Authorisation::Asked, Arc::new(|_| {})))?
+            .block_on(app.start_get("rick and morty s09", Authorisation::Asked, Arc::new(|_| {})))?
             .into_season()?;
         tv.banners.push("Fixture season banner".to_owned());
         let model = season::SeasonModel::from_season(&tv);
@@ -775,5 +846,121 @@ fn screen_order(buffer: &ratatui::buffer::Buffer, reason: &str, banner: &str) ->
         .position(|line| line.contains(banner))
         .ok_or("no fixture banner shown")?;
     assert!(reason_line < banner_line, "{lines:?}");
+    Ok(())
+}
+
+#[test]
+fn series_listing_does_not_create_or_migrate_history() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let data = rig.tmp.path().join("data");
+    let args = ["--list", "--no-llm", "rick and morty"];
+    let output = rig.run(&args, false, false)?;
+    assert_eq!(output.code, 0);
+    assert!(output.out.contains("s09"));
+    assert!(!data.exists());
+    assert_eq!(rig.run(&args, false, true)?.code, 0);
+    let db = data.join("usenaut/history.sqlite");
+    std::fs::create_dir_all(db.parent().ok_or("no DB parent")?)?;
+    std::fs::write(&db, b"broken history")?;
+    let output = rig.run(&args, false, false)?;
+    assert_eq!(output.code, 0);
+    assert!(output.out.contains("s09"));
+    assert_eq!(
+        output
+            .out
+            .lines()
+            .filter(|line| line.contains("history"))
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read(db)?, b"broken history");
+    Ok(())
+}
+
+#[test]
+fn series_needs_a_season_before_a_pick_and_plain_skip_fetches_nothing() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    for flag in [vec!["--yes"], vec!["--pick", "1"]] {
+        let mut args = vec!["--plain", "--no-llm"];
+        args.extend(flag);
+        args.push("rick and morty");
+        let output = rig.run(&args, false, false)?;
+        assert_eq!(output.code, 2);
+        assert!(
+            output
+                .err
+                .contains("pick a season first: usenaut \"Rick and Morty sNN\""),
+            "{}",
+            output.err
+        );
+    }
+    let args = ["--plain", "--no-llm", "rick and morty"];
+    let refused = rig.run(&args, false, false)?;
+    assert_eq!(refused.code, 2, "{}", refused.err);
+    assert!(refused.err.contains("without a terminal"));
+    assert!(!refused.out.contains("season? (number, or q)"));
+    let output = rig.run_input(&args, true, false, Some("1\n9\ns\nq\n"))?;
+    assert_eq!(output.code, 0, "{} {}", output.out, output.err);
+    assert!(
+        output.out.contains("s01: nothing to plan"),
+        "{}",
+        output.out
+    );
+    let (rows, _) = output
+        .out
+        .split_once("season? (number, or q)")
+        .ok_or("missing plain prompt")?;
+    assert_eq!(
+        rows.lines().filter(|line| line.starts_with("s0")).count(),
+        9
+    );
+    assert!(output.out.contains("from flux"));
+    rig.assert_no_downloads()?;
+    Ok(())
+}
+
+#[test]
+fn plain_series_confirmed_pick_finishes_without_asking_for_another_season() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let args = ["--plain", "--no-llm", "rick and morty"];
+    let output = rig.run_input(&args, true, false, Some("9\n1\n"))?;
+    assert_eq!(output.code, 0, "{} {}", output.out, output.err);
+    assert_eq!(output.out.matches("season? (number, or q)").count(), 1);
+    assert!(output.out.contains("1 saved, 2 diverged"), "{}", output.out);
+    Ok(())
+}
+
+#[test]
+fn series_aliases_explain_an_ignored_clause_when_the_model_is_offline() -> TestResult {
+    use std::io::Write;
+
+    let rig = Rig::with_tmdb(false, false, true)?;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(rig.tmp.path().join("usenaut/config.toml"))?,
+        "\n[llm]\nbase_url = \"{}/offline\"",
+        rig.server.uri()
+    )?;
+    let text = "rick and morty but nothing huge";
+    let disabled = rig.run(&["--list", "--no-llm", text], false, false)?;
+    assert_eq!(disabled.code, 0, "{}", disabled.err);
+    assert_eq!(disabled.err.matches("ignored: but nothing huge").count(), 1);
+    assert!(!disabled.out.contains("LLM offline"));
+    for command in ["--list", "search"] {
+        let output = rig.run(&[command, text], false, false)?;
+        assert_eq!(output.code, 0, "{}", output.err);
+        assert_eq!(
+            output
+                .out
+                .matches("LLM offline: rule-based ranking (ignored: \"but nothing huge\")")
+                .count(),
+            1,
+            "{}",
+            output.out
+        );
+        assert!(output.out.contains("s09"), "{}", output.out);
+    }
+    rig.assert_no_downloads()?;
     Ok(())
 }

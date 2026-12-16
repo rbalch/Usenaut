@@ -403,3 +403,24 @@ fn verdicts_lists_the_recorded_keys_with_their_answer_and_minute() -> TestResult
     );
     Ok(())
 }
+
+#[test]
+fn existing_history_opens_without_creating_or_migrating() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    assert!(History::open_existing(&data)?.is_none());
+    assert!(!data.exists());
+    std::fs::create_dir(&data)?;
+    let db = data.join("history.sqlite");
+    rusqlite::Connection::open(&db)?.execute_batch("CREATE TABLE legacy(id INTEGER)")?;
+    let before = std::fs::read(&db)?;
+    let history = History::open_existing(&data)?.ok_or("missing history")?;
+    assert!(
+        history
+            .previous_download(MediaKind::Tv, "some show", None, Some(1), Some(1))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(db)?, before);
+    Ok(())
+}
