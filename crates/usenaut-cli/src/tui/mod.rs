@@ -3,6 +3,7 @@
 //! turns keys into the core's `Action`s.
 
 pub mod ask;
+pub mod desperate;
 pub mod detail;
 pub mod dialog;
 pub mod dig;

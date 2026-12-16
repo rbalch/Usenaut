@@ -102,7 +102,7 @@ fn series_screen_shows_header_rows_bar_and_keys() -> Result<(), Box<dyn std::err
     );
     assert!(
         rows.iter()
-            .any(|line| line.contains("↑↓ season   enter open its plan   q quit"))
+            .any(|line| line.contains("↑↓ season   enter open its plan   D desperate   q quit"))
     );
     Ok(())
 }
@@ -134,6 +134,7 @@ fn series_screen_clamps_moves_and_opens_by_season_number() {
         (3, KeyCode::Down, SeriesOutcome::Move(3)),
         (2, KeyCode::Enter, SeriesOutcome::Open(3)),
         (2, KeyCode::Char('q'), SeriesOutcome::Quit),
+        (2, KeyCode::Char('D'), SeriesOutcome::Desperate),
     ] {
         assert_eq!(on_series_key(&m, row, KeyEvent::from(key)), expected);
     }

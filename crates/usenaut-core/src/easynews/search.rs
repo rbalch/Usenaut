@@ -1,5 +1,6 @@
 //! The search trait and its HTTPS implementation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -225,20 +226,79 @@ pub async fn search_all(
     q: &SearchQuery,
     max_pages: u32,
 ) -> Result<SearchPage> {
-    let mut merged = backend.search(q).await?;
-    let first_hash = merged.rows.first().map(|r| r.hash.clone());
-    let mut fetched = 1;
+    let (pages, _) = pages_with_coverage(backend, q, max_pages, false).await?;
+    Ok(merge_pages(pages))
+}
+
+/// Keep each page's signing data and whether the provider's reported window was covered.
+pub(crate) async fn search_window(
+    backend: &(impl SearchBackend + ?Sized),
+    q: &SearchQuery,
+    max_pages: u32,
+) -> Result<(Vec<SearchPage>, bool)> {
+    pages_with_coverage(backend, q, max_pages, true).await
+}
+
+async fn pages_with_coverage(
+    backend: &(impl SearchBackend + ?Sized),
+    q: &SearchQuery,
+    max_pages: u32,
+    strict: bool,
+) -> Result<(Vec<SearchPage>, bool)> {
+    let first = backend.search(q).await?;
+    let first_hash = first.rows.first().map(|row| row.hash.clone());
+    let mut last = first.page;
+    let advertised = first.num_pages;
+    let mut ordered = first.page == q.page;
+    let mut pages = vec![first];
     let mut query = q.clone();
-    while fetched < max_pages && !merged.rows.is_empty() && merged.page < merged.num_pages {
+    while (pages.len() as u32) < max_pages && first_hash.is_some() && last < advertised {
         query.page += 1;
-        let next = backend.search(&query).await?;
-        if next.rows.is_empty() || next.rows.first().map(|r| &r.hash) == first_hash.as_ref() {
+        let mut next = backend.search(&query).await?;
+        let repeats = if strict {
+            next.rows.iter().all(|row| {
+                pages
+                    .iter()
+                    .any(|page| page.rows.iter().any(|prior| prior.hash == row.hash))
+            })
+        } else {
+            next.rows.first().map(|row| &row.hash) == first_hash.as_ref()
+        };
+        if next.rows.is_empty() || repeats {
             break;
         }
-        merged.page = query.page;
+        last = query.page;
+        ordered &= next.page == last && next.num_pages == advertised;
+        next.page = last;
+        pages.push(next);
+    }
+    let empty_sentinel =
+        first_hash.is_none() && pages[0].total == 0 && advertised == 0 && last == 0;
+    let complete = (empty_sentinel
+        || (ordered && last >= advertised && (first_hash.is_some() || pages[0].total == 0)))
+        && (!strict || reported_counts_match(&pages));
+    Ok((pages, complete))
+}
+
+fn reported_counts_match(pages: &[SearchPage]) -> bool {
+    // Provider totals cover the whole query. Returned counts cover raw rows on one page.
+    let unique = pages
+        .iter()
+        .flat_map(|page| page.rows.iter().map(|row| &row.hash))
+        .collect::<HashSet<_>>()
+        .len() as u64;
+    pages.iter().all(|page| {
+        (page.total == 0 || page.total == unique)
+            && (page.returned == 0 || page.returned as usize == page.rows.len())
+    })
+}
+
+pub(crate) fn merge_pages(mut pages: Vec<SearchPage>) -> SearchPage {
+    let mut merged = pages.remove(0);
+    for next in pages {
+        merged.page = next.page;
         merged.returned += next.returned;
         merged.rows.extend(next.rows);
-        fetched += 1;
     }
-    Ok(merged)
+    merged
 }

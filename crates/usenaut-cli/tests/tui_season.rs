@@ -569,7 +569,7 @@ mod season_screen {
             panic!("no rows")
         };
         assert!(
-            last.contains("↑↓ plan · enter get it · 1-9 pick · w why · q quit"),
+            last.contains("↑↓ plan · enter get it · D desperate · 1-9 pick · w why · q quit"),
             "{last}"
         );
     }
@@ -844,6 +844,10 @@ mod season_screen {
         for code in [KeyCode::Char('q'), KeyCode::Char('s'), KeyCode::Esc] {
             assert_eq!(press(&m, 0, 0, code), SeasonOutcome::Skip, "{code:?}");
         }
+        assert_eq!(
+            press(&m, 0, 0, KeyCode::Char('D')),
+            SeasonOutcome::Desperate
+        );
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(on_season_key(&m, 0, 0, ctrl_c), SeasonOutcome::Skip);
         assert_eq!(press(&m, 0, 0, KeyCode::Char('c')), SeasonOutcome::Ignored);
