@@ -1814,8 +1814,9 @@ mod tests {
         }
     }
 
+    // governance: enforces DEC-1
     #[test]
-    fn an_escape_in_a_set_name_is_not_printed_in_an_unpack_refusal() {
+    fn control_unpack_error_cleans_the_set_name() {
         let hostile = "cannot unpack \u{1b}[31mFilm\u{202E}: compressed";
         let stop = Stop::from_error(Error::Unsupported {
             what: hostile.to_owned(),
@@ -1823,9 +1824,12 @@ mod tests {
         assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
         assert!(!stop.line.contains('\u{202E}'), "{:?}", stop.line);
         assert!(stop.line.contains("cannot unpack ?[31mFilm?: compressed"));
-        // Any other failure is printed the same way.
-        let stop = Stop::failed("a \u{1b}[0m b");
-        assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
+        // A failed download can send the message straight to Stop::failed.
+        let stop = Stop::failed(hostile);
+        assert_eq!(
+            stop.line, "usenaut: cannot unpack ?[31mFilm?: compressed",
+            "DEC-1: clean outside text with printable in cmd/get.rs Stop::failed"
+        );
     }
 
     #[test]

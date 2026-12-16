@@ -5,3 +5,4 @@
 These rules are enforced by CI. Violating one fails the build. To change a rule you must supersede its decision — author a replacement, mark this one superseded, update the control and its pragma, and rebuild this view. Never edit code to evade a control.
 
 - **[DEC-0] No file under `governance/views/` may be named `AGENTS.md`, and `governance/views/RULES.md` must exist.** (block)
+- **[DEC-1] The CLI must keep control and Unicode format characters from set names, show names and model flags out of unpack errors, missing-episode errors and `--why` score details.** (block)
