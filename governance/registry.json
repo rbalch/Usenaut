@@ -7,6 +7,30 @@
       "pragma": "supported",
       "sha256": null,
       "type": "fitness_fn"
+    },
+    {
+      "decision": "DEC-1",
+      "enforcement": "block",
+      "path": "crates/usenaut-cli/src/cmd/get.rs",
+      "pragma": "supported",
+      "sha256": null,
+      "type": "test"
+    },
+    {
+      "decision": "DEC-1",
+      "enforcement": "block",
+      "path": "crates/usenaut-cli/tests/front_door_cli.rs",
+      "pragma": "supported",
+      "sha256": null,
+      "type": "test"
+    },
+    {
+      "decision": "DEC-1",
+      "enforcement": "block",
+      "path": "crates/usenaut-cli/tests/search_cli.rs",
+      "pragma": "supported",
+      "sha256": null,
+      "type": "test"
     }
   ],
   "decisions": [
@@ -16,6 +40,13 @@
       "status": "accepted",
       "superseded_by": null,
       "title": "No generated file is named AGENTS.md"
+    },
+    {
+      "id": "DEC-1",
+      "kind": "preserved",
+      "status": "accepted",
+      "superseded_by": null,
+      "title": "Keep outside text from controlling CLI diagnostics"
     }
   ]
 }
