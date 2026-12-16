@@ -132,10 +132,23 @@ fn search_with_no_results_says_so() -> TestResult {
         &["search", "nothing", "like", "this"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     // A movie search says what it tried: the step line comes first, then the verdict.
     assert_eq!(o.out.lines().last(), Some("no results"), "{}", o.out);
     assert!(
-        o.out.lines().filter(|l| !l.starts_with("step ")).count() == 1,
+        o.out
+            .lines()
+            .skip(1)
+            .filter(|l| !l.starts_with("step "))
+            .count()
+            == 1,
         "{}",
         o.out
     );
@@ -559,7 +572,7 @@ fn run_search_llm(
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n{extra_config}",
+            "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{llm_url}\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n{extra_config}",
             server.uri()
         ),
     )?;
@@ -646,6 +659,14 @@ fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestR
     let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     assert_eq!(got.llm_requests, 1);
     assert!(
         o.err.contains("inkling · ranking 2 close releases…"),
@@ -653,7 +674,12 @@ fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestR
         o.err
     );
     // Step 1's line comes before the rows; the rows and their reasons follow it.
-    let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("step "))
+        .collect();
     assert!(lines[0].contains("ildragonero2"), "{}", o.out);
     assert_eq!(lines[1], "      LLM: B reason");
     assert!(lines[2].contains("Kebab"), "{}", o.out);
@@ -682,7 +708,20 @@ fn a_flagged_near_tie_shows_its_suspicion_under_that_row_only_and_sinks_below_th
     let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
-    let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("step "))
+        .collect();
     assert!(lines[0].contains("ildragonero2"), "{}", o.out);
     assert_eq!(lines[1], "      LLM: B reason");
     assert!(lines[2].contains("Kebab"), "{}", o.out);
@@ -728,8 +767,16 @@ fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult 
     let got = run_search_llm(Llm::Closed, &["search", "dune part two but not 4k"], "")?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     assert_eq!(
-        o.out.lines().next(),
+        o.out.lines().nth(1),
         Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")")
     );
     assert_eq!(got.queries, ["dune part two"]);

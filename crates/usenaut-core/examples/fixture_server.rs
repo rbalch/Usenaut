@@ -206,16 +206,15 @@ fn tvmaze_dir() -> PathBuf {
     repo_root().join("docs/specs/get/fixtures/tvmaze")
 }
 
-/// A recorded TVmaze response, or a 404 when there is none (or the name could name another
-/// file: only letters, digits and `-` are looked up).
-fn tvmaze_file(name: &str) -> ResponseTemplate {
+/// Read a recorded TVmaze response. The caller decides how to serve missing data.
+fn tvmaze_file(name: &str) -> Option<String> {
     let plain = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    match std::fs::read_to_string(tvmaze_dir().join(name)) {
-        Ok(body) if plain => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
-        _ => ResponseTemplate::new(404),
+    if !plain {
+        return None;
     }
+    std::fs::read_to_string(tvmaze_dir().join(name)).ok()
 }
 
 /// `GET /search/shows?q=<text>`: `search-<slug>.json`, the slug being the text lower-cased,
@@ -231,7 +230,10 @@ impl Respond for TvmazeSearch {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
         let slug = q.trim().to_lowercase().replace(' ', "-");
-        tvmaze_file(&format!("search-{slug}.json"))
+        tvmaze_file(&format!("search-{slug}.json")).map_or_else(
+            || ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        )
     }
 }
 
@@ -241,7 +243,10 @@ struct TvmazeEpisodes;
 impl Respond for TvmazeEpisodes {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let id = request.url.path().split('/').nth(2).unwrap_or_default();
-        tvmaze_file(&format!("show-{id}-episodes.json"))
+        tvmaze_file(&format!("show-{id}-episodes.json")).map_or_else(
+            || ResponseTemplate::new(404),
+            |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        )
     }
 }
 
@@ -280,6 +285,8 @@ impl Respond for TmdbSearch {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
         match normalised(&q).as_str() {
+            "rick and morty" => tmdb_file("search-rick-and-morty.json"),
+            "fargo" => tmdb_file("search-fargo.json"),
             "dune part two" => tmdb_file("search-dune-part-two.json"),
             "transformers revenge of the fallen" => {
                 tmdb_file("search-transformers-revenge-of-the-fallen.json")

@@ -1071,6 +1071,7 @@ impl MetadataProvider for FakeFilms {
                 message: "the request failed".to_owned(),
             }),
             Finds::Film => Ok(Some(vec![MovieMatch {
+                released: true,
                 tmdb_id: self.facts.tmdb_id,
                 title: self.facts.title.clone(),
                 year: self.facts.year,

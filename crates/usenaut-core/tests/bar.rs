@@ -509,6 +509,7 @@ impl MetadataProvider for Film {
         match self.0 {
             None => Err(down()),
             Some(minutes) => Ok(Some(vec![MovieMatch {
+                released: true,
                 tmdb_id: 693_134,
                 title: "Dune Part Two".to_owned(),
                 year: Some(2024),

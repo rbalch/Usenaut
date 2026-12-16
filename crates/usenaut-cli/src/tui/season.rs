@@ -88,7 +88,12 @@ impl SeasonModel {
             })
             .collect();
         SeasonModel {
-            banners: season.banners.iter().map(|b| clean(b)).collect(),
+            banners: season
+                .reading_reason()
+                .into_iter()
+                .chain(season.banners.iter().map(String::as_str))
+                .map(clean)
+                .collect(),
             plans,
             explanation: None,
         }

@@ -170,6 +170,12 @@ fn execute(
     {
         let _ = writeln!(err, "ignored: {}", printable(clause));
     }
+    if let Some(reason) = match &started {
+        Started::Single(session) => session.reading_reason(),
+        Started::Season(season) => season.reading_reason(),
+    } {
+        writeln!(out, "{}", printable(reason)).map_err(io_err)?;
+    }
     match started {
         Started::Single(session) => {
             let listing = session.listing();

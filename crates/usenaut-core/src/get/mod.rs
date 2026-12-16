@@ -134,7 +134,11 @@ impl Deps {
         let clock = Arc::new(SystemClock::new());
         // Without a key there is no TMDB: a movie then keeps the request's own words, under a
         // `metadata unavailable` banner. Only a bad base URL is an error.
-        let tmdb = match Tmdb::new(&config.metadata.tmdb_base_url, tmdb_api_key) {
+        let tmdb = match Tmdb::new(
+            &config.metadata.tmdb_base_url,
+            tmdb_api_key,
+            Arc::new(crate::metadata::SystemCalendar),
+        ) {
             Ok(tmdb) => Some(tmdb),
             Err(TmdbSetup::NotConfigured) => None,
             Err(TmdbSetup::Client(e)) => return Err(e),
@@ -205,6 +209,7 @@ pub struct Session {
     pub preselected: Option<usize>,
     /// Notices to show before the shortlist.
     pub banners: Vec<String>,
+    reading_reason: Option<String>,
     lead: Vec<String>,
     listing_before_steps: Vec<String>,
     listing_after_steps: Option<String>,
@@ -295,6 +300,10 @@ impl Found {
 }
 
 impl Session {
+    pub fn reading_reason(&self) -> Option<&str> {
+        self.reading_reason.as_deref()
+    }
+
     /// The full ranking, its source and the notices in listing order.
     pub fn listing(&self) -> Listing<'_> {
         Listing {
@@ -590,22 +599,53 @@ impl Usenaut {
         progress: ProgressSink,
     ) -> Result<Started> {
         let llm = self.session_llm();
-        let parsed = parse_request_llm(text, llm.as_deref()).await;
-        let request = parsed.request.clone();
-        if self.file_type == FileType::Archive && request.kind != RequestKind::Movie {
+        let mut parsed = parse_request_llm(text, llm.as_deref()).await;
+        let (classified, mut movies) =
+            crate::resolve::with_lookup(&parsed.request, &*self.deps.metadata).await;
+        use crate::resolve::Reading;
+        let selected_show = match classified.reading {
+            Reading::Show { show } => Some(show),
+            Reading::Film { film } | Reading::Ambiguous { film, .. } => {
+                movies = Ok(Some(vec![film]));
+                None
+            }
+            Reading::AsTyped { .. } | Reading::Typed => None,
+        };
+        let request = &mut parsed.request;
+        if self.file_type == FileType::Archive
+            && (request.kind != RequestKind::Movie || selected_show.is_some())
+        {
             return Err(Error::Unsupported {
                 what: "--type archive is for movies only".to_owned(),
             });
         }
+        if let Some(show) = &selected_show {
+            let latest = self
+                .deps
+                .metadata
+                .latest_aired_season(show.tvmaze_id)
+                .await?;
+            request.season = Some(latest.ok_or_else(|| Error::Unsupported {
+                what: format!("{}: no season has aired yet", show.name),
+            })?);
+            request.kind = RequestKind::Season;
+        }
+        let reason = Some(classified.reason);
         match (request.kind, request.season, request.episodes.as_slice()) {
             (RequestKind::Season, Some(_), []) => self
-                .start_season(text, auth, parsed, llm)
+                .start_season(text, auth, parsed, llm, selected_show)
                 .await
-                .map(|s| Started::Season(Box::new(s))),
+                .map(|mut session| {
+                    session.reading_reason = reason;
+                    Started::Season(Box::new(session))
+                }),
             (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self
-                .start_single(text, auth, progress, llm, parsed)
+                .start_single(text, auth, progress, llm, parsed, movies)
                 .await
-                .map(|s| Started::Single(Box::new(s))),
+                .map(|mut session| {
+                    session.reading_reason = reason;
+                    Started::Single(Box::new(session))
+                }),
             _ => Err(Error::Unsupported {
                 what: "TV episode ranges are not supported yet".to_owned(),
             }),
@@ -619,6 +659,7 @@ impl Usenaut {
         progress: ProgressSink,
         llm: Option<Arc<dyn LlmClient>>,
         parsed: ParsedRequest,
+        movies: crate::resolve::Movies,
     ) -> Result<Session> {
         let request = parsed.request.clone();
         let episode = match (request.kind, request.season, request.episodes.as_slice()) {
@@ -635,7 +676,14 @@ impl Usenaut {
         // A movie is named by TMDB before anything is searched.
         let looked_up = match request.kind {
             RequestKind::Movie => {
-                movie::resolve(&*self.deps.metadata, llm.as_deref(), &request, text).await
+                movie::resolve_with_lookup(
+                    &*self.deps.metadata,
+                    llm.as_deref(),
+                    &request,
+                    text,
+                    movies,
+                )
+                .await
             }
             _ => movie::Resolution::default(),
         };
@@ -733,6 +781,7 @@ impl Usenaut {
             listing_before_steps.push(FILM_FACTS_UNAVAILABLE_BANNER.to_owned());
         }
         let mut session = Session {
+            reading_reason: None,
             shortlist: Vec::new(),
             preselected,
             banners: Vec::new(),

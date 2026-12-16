@@ -25,6 +25,7 @@ pub mod prefs_edit;
 pub mod rank;
 pub mod release;
 pub mod request;
+pub mod resolve;
 pub mod unrar;
 
 pub use error::{Error, Result};

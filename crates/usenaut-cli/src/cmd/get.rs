@@ -545,7 +545,11 @@ async fn drive_season(
         let _ = writeln!(err, "ignored: {}", printable(clause));
     }
     if season.plans.is_empty() || !on_screen {
-        for banner in &season.banners {
+        for banner in season
+            .reading_reason()
+            .into_iter()
+            .chain(season.banners.iter().map(String::as_str))
+        {
             let _ = writeln!(out, "{}", printable(banner));
         }
     }
@@ -1354,7 +1358,14 @@ fn finish(session: &Session, out: &mut dyn Write) -> Result<(), Stop> {
 }
 
 fn write_banners(session: &Session, out: &mut dyn Write) {
-    for banner in session.listing().lead.iter().chain(&session.banners) {
+    let listing = session.listing();
+    for banner in session.reading_reason().into_iter().chain(
+        listing
+            .lead
+            .iter()
+            .chain(&session.banners)
+            .map(String::as_str),
+    ) {
         let _ = writeln!(out, "{}", printable(banner));
     }
 }
@@ -1688,11 +1699,17 @@ pub fn shortlist_model(
         rows,
         preselected: session.preselected,
         banners: session
-            .listing()
-            .lead
-            .iter()
-            .chain(&session.banners)
-            .map(|b| printable(b))
+            .reading_reason()
+            .into_iter()
+            .chain(
+                session
+                    .listing()
+                    .lead
+                    .iter()
+                    .chain(&session.banners)
+                    .map(String::as_str),
+            )
+            .map(printable)
             .collect(),
         report: report.lines().iter().map(|l| printable(l)).collect(),
         dig: dig_model(session),

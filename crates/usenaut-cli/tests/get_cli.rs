@@ -305,6 +305,13 @@ fn run_setup(
             .await;
     });
 
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/search/shows"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+    });
     let llm_url = match &setup.llm {
         Llm::Serves { .. } => format!("{uri}/v1"),
         Llm::Off | Llm::Closed => {
@@ -333,9 +340,9 @@ fn run_setup(
                 format!("movies = \"{}\"\n", movies.display())
             }
         ) + &if setup.tmdb {
-            format!("\n[metadata]\ntmdb_base_url = \"{uri}/3\"\n")
+            format!("\n[metadata]\ntvmaze_base_url = \"{uri}\"\ntmdb_base_url = \"{uri}/3\"\n")
         } else {
-            String::new()
+            format!("\n[metadata]\ntvmaze_base_url = \"{uri}\"\n")
         },
     )?;
     if let Some(prefs) = setup.prefs {
@@ -539,7 +546,10 @@ fn run_delegates_with_empty_non_terminal_input() -> TestResult {
     std::fs::create_dir_all(cfg.path().join("usenaut"))?;
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
-        format!("[easynews]\nbase_url = \"{}\"\n", server.uri()),
+        format!(
+            "[easynews]\nbase_url = \"{0}\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n",
+            server.uri()
+        ),
     )?;
     let xdg = cfg.path().to_string_lossy().into_owned();
     let env = move |k: &str| match k {
@@ -1159,7 +1169,7 @@ mod interrupt {
         std::fs::write(
             cfg.path().join("usenaut/config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{uri}\"\n[downloads]\nmovies = \"{}\"\n",
+                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n[downloads]\nmovies = \"{}\"\n",
                 movies.display()
             ),
         )?;
@@ -1820,7 +1830,7 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
     )?;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(
-        o.out.lines().next(),
+        o.out.lines().nth(1),
         Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")"),
         "{}",
         o.out
@@ -1859,8 +1869,11 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
 /// The first line of `out` that is not a banner. With no TMDB key, a movie's banners open with
 /// `metadata unavailable`.
 fn first_row_line(out: &str) -> Option<&str> {
-    out.lines()
-        .find(|l| !l.starts_with("metadata unavailable") && !l.starts_with("step "))
+    out.lines().find(|l| {
+        !l.starts_with("read as")
+            && !l.starts_with("metadata unavailable")
+            && !l.starts_with("step ")
+    })
 }
 
 #[test]
@@ -2650,7 +2663,7 @@ fn run_archive_with(
         cfg.path().join("usenaut/config.toml"),
         format!(
             "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
-             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n{extra}",
+             [metadata]\ntvmaze_base_url = \"{uri}\"\n[downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n{extra}",
             closed.local_addr()?.port(),
             cfg.path().display(),
             movies.display()
@@ -2990,7 +3003,7 @@ mod ladder {
             cfg.path().join("usenaut/config.toml"),
             format!(
                 "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
-                 [metadata]\ntmdb_base_url = \"{uri}/3\"\n[downloads]\nmovies = \"{d}/movies\"\n\
+                 [metadata]\ntmdb_base_url = \"{uri}/3\"\ntvmaze_base_url = \"{uri}\"\n[downloads]\nmovies = \"{d}/movies\"\n\
                  tv = \"{d}/tv\"\n{extra}",
                 d = cfg.path().display()
             ),
@@ -3380,7 +3393,7 @@ mod shortlist_view {
         std::fs::write(
             dir.join("config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
+                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
                 server.uri(),
                 cfg.path().display()
             ),

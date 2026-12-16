@@ -31,10 +31,15 @@ struct Rig {
     tmp: tempfile::TempDir,
     /// Fixture row filename and its own distinct size after scaling.
     sizes: Vec<(String, u64)>,
+    tmdb: bool,
 }
 
 impl Rig {
     fn new(raw: bool, without_home: bool) -> Result<Self, Box<dyn Error>> {
+        Self::with_tmdb(raw, without_home, false)
+    }
+
+    fn with_tmdb(raw: bool, without_home: bool, tmdb: bool) -> Result<Self, Box<dyn Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let tmp = tempfile::tempdir()?;
@@ -49,7 +54,7 @@ impl Rig {
         std::fs::write(
             config.join("config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n                 [behaviour]\nmax_choices = 2\n[downloads]\nmovies = \"{dest}/movies\"\ntv = \"{dest}/tv\"\n"
+                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\ntmdb_base_url = \"{uri}/3\"\n                 [behaviour]\nmax_choices = 2\n[downloads]\nmovies = \"{dest}/movies\"\ntv = \"{dest}/tv\"\n"
             ),
         )?;
         let mut movie = fixture("movie-dune-part-two.json")?;
@@ -68,10 +73,20 @@ impl Rig {
             }
         }
         let season = fixture("season-babylon5-s05-p1.json")?;
+        let rick: Value = serde_json::from_str(include_str!(
+            "../../../docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
+        ))?;
         let empty = fixture("search-empty.json")?;
         rt.block_on(async {
             support::mount_tvmaze(&server).await;
-            for (title, page) in [(DUNE, movie), (SEASON, season)] {
+            if tmdb {
+                mount_tmdb(&server).await;
+            }
+            for (title, page) in [
+                (DUNE, movie),
+                (SEASON, season),
+                ("rick and morty s09", rick),
+            ] {
                 Mock::given(method("GET"))
                     .and(path("/2.0/search/solr-search/advanced"))
                     .and(move |request: &Request| {
@@ -123,6 +138,7 @@ impl Rig {
             server,
             tmp,
             sizes,
+            tmdb,
         })
     }
 
@@ -139,6 +155,7 @@ impl Rig {
             }
             "HOME" if !without_home => Some(self.tmp.path().display().to_string()),
             "USENAUT_EASYNEWS_USER" | "USENAUT_EASYNEWS_PASS" => Some("fixture".to_owned()),
+            "USENAUT_TMDB_API_KEY" if self.tmdb => Some("fixture".to_owned()),
             _ => None,
         };
         invoke(args, with_input, &env)
@@ -376,11 +393,17 @@ fn help_starts_with_usage_for_bare_text() -> TestResult {
 }
 
 #[test]
-fn no_results_comes_after_only_the_steps() -> TestResult {
+fn no_results_follows_the_reading_and_steps() -> TestResult {
     let rig = Rig::new(false, false)?;
     let output = rig.run(&["--list", "--no-llm", "nothing like this"], false, false)?;
     assert_eq!(output.code, 0, "{}", output.err);
-    let lines: Vec<_> = output.out.lines().collect();
+    let mut output_lines = output.out.lines();
+    assert!(
+        output_lines
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed"))
+    );
+    let lines: Vec<_> = output_lines.collect();
     let (last, steps) = lines.split_last().ok_or("no lines")?;
     assert_eq!(*last, "no results");
     assert!(
@@ -494,4 +517,263 @@ fn list_grades_an_episode_using_metadata_runtime() -> TestResult {
 #[test]
 fn search_grades_an_episode_using_metadata_runtime() -> TestResult {
     assert_episode_grade("search")
+}
+
+async fn mount_tmdb(server: &MockServer) {
+    use wiremock::matchers::query_param;
+    for title in [DUNE, "dune prat two"] {
+        Mock::given(path("/search/shows"))
+            .and(query_param("q", title))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+    for (title, body) in [
+        (
+            DUNE,
+            include_str!("../../usenaut-core/tests/fixtures/tmdb/search-dune-part-two.json"),
+        ),
+        (
+            "dune prat two",
+            include_str!("../../usenaut-core/tests/fixtures/tmdb/search-dune-part-two.json"),
+        ),
+        (
+            "rick and morty",
+            include_str!("../../usenaut-core/tests/fixtures/tmdb/search-rick-and-morty.json"),
+        ),
+    ] {
+        Mock::given(path("/3/search/movie"))
+            .and(query_param("query", title))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
+    for (id, body) in [
+        (
+            693134,
+            include_str!("../../usenaut-core/tests/fixtures/tmdb/movie-693134.json"),
+        ),
+        (
+            990216,
+            include_str!("../../usenaut-core/tests/fixtures/tmdb/movie-990216.json"),
+        ),
+    ] {
+        Mock::given(path(format!("/3/movie/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
+}
+
+#[test]
+fn both_listing_aliases_route_a_bare_show_to_its_latest_season() -> TestResult {
+    for command in ["--list", "search"] {
+        let rig = Rig::with_tmdb(false, false, true)?;
+        let output = rig.run(&[command, "--no-llm", "rick and morty"], false, false)?;
+        assert_eq!(output.code, 0, "{}", output.err);
+        assert_eq!(
+            output.out.lines().next(),
+            Some("read as TV: TVmaze has the show, TMDB's film is unreleased")
+        );
+        assert!(output.out.contains("E10 from"), "{}", output.out);
+        assert!(!output.out.lines().any(|line| line.starts_with("step ")));
+        let requests = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("no request log")?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/search/shows")
+                .count(),
+            1
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path() == "/shows/216/episodes")
+        );
+        rig.assert_no_downloads()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn list_reuses_the_original_movie_search_even_when_no_title_matches() -> TestResult {
+    for (title, reason) in [
+        (
+            DUNE,
+            "read as a film: TMDB has it, TVmaze has no show by that name",
+        ),
+        ("dune prat two", "read as typed"),
+    ] {
+        let rig = Rig::with_tmdb(false, false, true)?;
+        let output = rig.run(&["--list", "--no-llm", title], false, false)?;
+        assert_eq!(output.code, 0, "{}", output.err);
+        assert_eq!(output.out.lines().next(), Some(reason));
+        let requests = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("no request log")?;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/3/search/movie")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_and_audio_listings_bypass_the_lookup() -> TestResult {
+    for flag in [vec!["--raw"], vec!["--type", "audio"]] {
+        let rig = Rig::with_tmdb(false, false, true)?;
+        let mut args = vec!["--list", "--no-llm"];
+        args.extend(flag);
+        args.push(DUNE);
+        let output = rig.run(&args, false, false)?;
+        assert_eq!(output.code, 0, "{}", output.err);
+        assert!(!output.out.contains("read as"));
+        let requests = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("no request log")?;
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r.url.path(), "/search/shows" | "/3/search/movie"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_rejects_a_resolved_show() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let output = rig.run(
+        &["--list", "--type", "archive", "--no-llm", "rick and morty"],
+        false,
+        false,
+    )?;
+    assert_eq!(output.code, 1);
+    assert!(
+        output.err.contains("archive is for movies only"),
+        "{}",
+        output.err
+    );
+    Ok(())
+}
+
+#[test]
+fn plain_get_prints_the_reason_before_the_movie_notice() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let output = rig.run(
+        &["get", "--plain", "--no-llm", "dune prat two"],
+        true,
+        false,
+    )?;
+    assert_eq!(output.out.lines().next(), Some("read as typed"));
+    assert!(
+        output.out.contains("using \"Dune: Part Two"),
+        "{}",
+        output.out
+    );
+    Ok(())
+}
+
+#[test]
+fn the_shortlist_draws_the_reading_before_other_banners() -> TestResult {
+    check_reading_on_screen(false)
+}
+
+#[test]
+fn the_season_screen_draws_the_reading_before_other_banners() -> TestResult {
+    check_reading_on_screen(true)
+}
+
+fn check_reading_on_screen(is_season: bool) -> TestResult {
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::Arc;
+    use usenaut_cli::{
+        cmd::get::shortlist_model,
+        tui::{season, shortlist},
+    };
+    use usenaut_core::{
+        config::Config,
+        get::{Authorisation, Deps, DownloadOverrides, Usenaut},
+        prefs::VideoPrefs,
+        secrets::{EasynewsCredentials, Secret, Secrets},
+    };
+
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let config = Config::from_toml_str(&std::fs::read_to_string(
+        rig.tmp.path().join("usenaut/config.toml"),
+    )?)?;
+    let secrets = Secrets {
+        easynews: EasynewsCredentials {
+            username: "fixture".to_owned(),
+            password: Secret::new("fixture"),
+        },
+        tmdb_api_key: Some(Secret::new("fixture")),
+        indexer_api_key: None,
+    };
+    let deps = Deps::production(
+        &config,
+        &secrets.easynews,
+        secrets.tmdb_api_key.clone(),
+        PathBuf::new(),
+        DownloadOverrides::default(),
+        None,
+    )?;
+    let app = Usenaut::new(config, secrets, VideoPrefs::defaults()?, deps);
+    let mut screen = Terminal::new(TestBackend::new(140, 38))?;
+    if is_season {
+        let mut tv = rig
+            .rt
+            .block_on(app.start_get("rick and morty", Authorisation::Asked, Arc::new(|_| {})))?
+            .into_season()?;
+        tv.banners.push("Fixture season banner".to_owned());
+        let model = season::SeasonModel::from_season(&tv);
+        screen.draw(|frame| season::render_season(frame, &model, 0, 0))?;
+        screen_order(
+            screen.backend().buffer(),
+            "read as TV",
+            "Fixture season banner",
+        )?;
+    } else {
+        let mut film = rig
+            .rt
+            .block_on(app.start_get(DUNE, Authorisation::Asked, Arc::new(|_| {})))?
+            .into_session()?;
+        film.banners.push("Fixture film banner".to_owned());
+        let model = shortlist_model(&film, None, None, DUNE);
+        screen.draw(|frame| shortlist::render(frame, &model, &shortlist::ViewState::default()))?;
+        screen_order(
+            screen.backend().buffer(),
+            "read as a film",
+            "Fixture film banner",
+        )?;
+    }
+    Ok(())
+}
+
+fn screen_order(buffer: &ratatui::buffer::Buffer, reason: &str, banner: &str) -> TestResult {
+    let lines: Vec<String> = buffer
+        .content()
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect();
+    let reason_line = lines
+        .iter()
+        .position(|line| line.contains(reason))
+        .ok_or("no reading shown")?;
+    let banner_line = lines
+        .iter()
+        .position(|line| line.contains(banner))
+        .ok_or("no fixture banner shown")?;
+    assert!(reason_line < banner_line, "{lines:?}");
+    Ok(())
 }

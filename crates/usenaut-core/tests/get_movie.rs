@@ -549,7 +549,7 @@ async fn episode_ranges_are_not_supported_yet_and_search_nothing() -> TestResult
 }
 
 #[tokio::test]
-async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
+async fn a_movie_get_checks_for_a_show_without_asking_for_episodes() -> TestResult {
     let today = FixedCalendar(usenaut_core::metadata::Date {
         year: 2026,
         month: 12,
@@ -602,7 +602,10 @@ async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
             .await?
             .into_session()?;
         assert!(!s.shortlist.is_empty());
-        assert_eq!(fake.calls(), 0);
+        // Classification looks up the show name once. A film asks for no episodes.
+        assert_eq!(fake.calls(), 1);
+        assert!(s.banners.is_empty(), "{:?}", s.banners);
+        assert!(s.reading_reason().is_some());
     }
     Ok(())
 }
@@ -2005,6 +2008,7 @@ const YES_IGNORED: &str = "--yes ignored: the title was changed, confirm the pic
 
 fn dune_match() -> MovieMatch {
     MovieMatch {
+        released: true,
         tmdb_id: 693_134,
         title: "Dune: Part Two".to_owned(),
         year: Some(2024),
@@ -2201,6 +2205,7 @@ async fn did_you_mean_lets_the_llm_propose_and_tmdb_decide() -> TestResult {
 #[tokio::test]
 async fn did_you_mean_names_the_other_suggestions_and_prefers_the_most_popular() -> TestResult {
     let other = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2303,6 +2308,7 @@ async fn a_tmdb_film_with_no_date_is_named_with_the_year_the_rows_agree_on() -> 
 #[tokio::test]
 async fn suggestions_equally_popular_go_to_the_first() -> TestResult {
     let dune = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2371,6 +2377,7 @@ async fn a_row_labelled_with_another_year_stays_and_ranks_below_with_year_differ
 #[tokio::test]
 async fn a_match_that_is_not_the_typed_title_says_which_it_used() -> TestResult {
     let frozen = MovieMatch {
+        released: true,
         tmdb_id: 7,
         title: "Frozen II".to_owned(),
         year: Some(2019),
@@ -2457,6 +2464,7 @@ async fn after_a_swap_an_undated_film_takes_its_year_from_rows_read_under_its_ow
 #[tokio::test]
 async fn a_film_suggested_twice_is_listed_once() -> TestResult {
     let dune = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2482,6 +2490,7 @@ async fn a_film_suggested_twice_is_listed_once() -> TestResult {
 
 fn dune_2021() -> MovieMatch {
     MovieMatch {
+        released: true,
         tmdb_id: 3,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2760,6 +2769,7 @@ mod full_ladder {
     ) -> Arc<LadderMeta> {
         Arc::new(LadderMeta {
             movie: MovieMatch {
+                released: true,
                 tmdb_id: 8373,
                 title: title.to_owned(),
                 year: Some(year),
@@ -3672,5 +3682,60 @@ async fn a_history_that_cannot_be_read_still_gets_the_file_and_no_note() -> Test
     r.app.act(&mut s, Action::Pick(1), noop()).await?;
     assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
     assert!(noticed(&seen).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_rescue_does_not_search_the_original_title_again() -> TestResult {
+    let meta = tmdb();
+    let llm = Arc::new(suggesting(&["The Dune: Prat Two", "dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let session = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        session.banners.contains(&SWAPPED.to_owned()),
+        "{:?}",
+        session.banners
+    );
+    assert_eq!(
+        meta.queries(),
+        [
+            ("dune prat two".to_owned(), None),
+            ("dune part two".to_owned(), None)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_rescue_chooses_the_first_released_exact_hit() -> TestResult {
+    let released = dune_match();
+    let future = MovieMatch {
+        tmdb_id: 987_654,
+        year: Some(2099),
+        released: false,
+        popularity: 999.0,
+        runtime_mins: Some(60),
+        ..released.clone()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![(
+        "dune part two",
+        vec![future, released],
+    )]));
+    let llm = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let session = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        session.banners.contains(&SWAPPED.to_owned()),
+        "{:?}",
+        session.banners
+    );
+    assert_eq!(session.listing().film_runtime, Some(167));
+    assert_eq!(
+        meta.queries(),
+        [
+            ("dune prat two".to_owned(), None),
+            ("dune part two".to_owned(), None)
+        ]
+    );
     Ok(())
 }
