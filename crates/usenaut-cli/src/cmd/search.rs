@@ -163,6 +163,7 @@ fn execute(
         ))
         .map_err(|e| e.to_string())?;
     let ignored = match &started {
+        Started::Stopped => None,
         Started::Single(session) => session.ignored_clause.as_deref(),
         Started::Series(series) => series.ignored_clause(),
         Started::Season(season) => season.ignored_clause.as_deref(),
@@ -173,6 +174,7 @@ fn execute(
         let _ = writeln!(err, "ignored: {}", printable(clause));
     }
     if let Some(reason) = match &started {
+        Started::Stopped => None,
         Started::Single(session) => session.reading_reason(),
         Started::Series(_) => None,
         Started::Season(season) => season.reading_reason(),
@@ -180,6 +182,7 @@ fn execute(
         writeln!(out, "{}", printable(reason)).map_err(io_err)?;
     }
     match started {
+        Started::Stopped => Ok(()),
         Started::Series(series) => get::write_series(&series, out).map_err(io_err),
         Started::Single(session) => {
             let listing = session.listing();
@@ -338,7 +341,7 @@ fn write_breakdown(scored: &Scored, out: &mut dyn Write) -> std::io::Result<()> 
 
 /// Result names are untrusted: control characters (terminal escapes) and Unicode format
 /// characters (bidi overrides that redraw a line backwards, zero-width joiners) are replaced.
-pub(super) fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || is_format(c) {
@@ -350,31 +353,7 @@ pub(super) fn printable(text: &str) -> String {
         .collect()
 }
 
-/// Matches Unicode 15.1 general category Cf, listed explicitly to avoid a dependency.
-pub(crate) fn is_format(c: char) -> bool {
-    matches!(u32::from(c),
-        0x00AD
-        | 0x0600..=0x0605
-        | 0x061C
-        | 0x06DD
-        | 0x070F
-        | 0x0890..=0x0891
-        | 0x08E2
-        | 0x180E
-        | 0x200B..=0x200F
-        | 0x202A..=0x202E
-        | 0x2060..=0x2064
-        | 0x2066..=0x206F
-        | 0xFEFF
-        | 0xFFF9..=0xFFFB
-        | 0x110BD
-        | 0x110CD
-        | 0x13430..=0x1343F
-        | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A
-        | 0xE0001
-        | 0xE0020..=0xE007F)
-}
+pub(crate) use usenaut_core::agent::questions::is_format;
 
 /// One result row after `lead`: the rank, and the score when ranked. `resolution` is the
 /// merged candidate's (name tag, else width) when ranked; raw rows show the name's tag.

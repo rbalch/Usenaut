@@ -205,6 +205,15 @@ async fn run(
     cap: usize,
     failing: bool,
 ) -> Result<(Dug, Vec<String>, Vec<StepRecord>), Box<dyn std::error::Error>> {
+    run_question(model, cap, failing, &agent::Nobody).await
+}
+
+async fn run_question(
+    model: Option<&FakeLlm>,
+    cap: usize,
+    failing: bool,
+    questions: &dyn agent::Questions,
+) -> Result<(Dug, Vec<String>, Vec<StepRecord>), Box<dyn std::error::Error>> {
     let facts = facts()?;
     let mut page: usenaut_core::easynews::SearchPage = serde_json::from_str(include_str!(
         "../../../docs/specs/easynews-api/fixtures/search-empty.json"
@@ -232,6 +241,7 @@ async fn run(
         facts,
         RulesOutcome::default(),
         cap,
+        questions,
         &mut |step| steps.push(step.clone()),
     )
     .await;
@@ -242,7 +252,7 @@ async fn run(
 async fn script_counts_moves_and_preserves_order_on_failed_queries() -> TestResult {
     let llm = scripted(
         (0..3)
-            .map(|_| Ok(json!({"move":"m1","reason":"test"})))
+            .map(|_| Ok(json!({"move":"m1","reason":"test","question":"","options":[]})))
             .collect(),
     );
     let (dug, _, steps) = run(Some(&llm), 3, true).await?;
@@ -270,7 +280,7 @@ async fn script_counts_moves_and_preserves_order_on_failed_queries() -> TestResu
 #[tokio::test]
 async fn invalid_moves_do_not_search_and_take_precedence_at_the_cap() -> TestResult {
     let llm = scripted(vec![
-        Ok(json!({"move":"made-up","reason":"compare this"})),
+        Ok(json!({"move":"made-up","reason":"compare this","question":"","options":[]})),
         Ok(json!({"move":77})),
     ]);
     let (dug, queries, steps) = run(Some(&llm), 2, false).await?;
@@ -285,8 +295,8 @@ async fn invalid_moves_do_not_search_and_take_precedence_at_the_cap() -> TestRes
 async fn stop_counts_and_length_is_bounded() -> TestResult {
     let long = "à".repeat(300);
     let llm = scripted(vec![
-        Ok(json!({"move":"m1","reason":long})),
-        Ok(json!({"move":"stop","reason":"done"})),
+        Ok(json!({"move":"m1","reason":long,"question":"","options":[]})),
+        Ok(json!({"move":"stop","reason":"done","question":"","options":[]})),
     ]);
     let (dug, queries, steps) = run(Some(&llm), 8, false).await?;
     assert_eq!(queries.len(), 1);
@@ -303,7 +313,7 @@ async fn stop_counts_and_length_is_bounded() -> TestResult {
 async fn first_and_later_outages_degrade_to_completed_searches() -> TestResult {
     let early = scripted(vec![Err(unreachable_error())]);
     let late = scripted(vec![
-        Ok(json!({"move":"m1","reason":"test"})),
+        Ok(json!({"move":"m1","reason":"test","question":"","options":[]})),
         Err(Error::LlmTruncated),
     ]);
     assert_eq!(run(Some(&early), 8, false).await?.0.end, DigEnd::NoLlm);
@@ -348,4 +358,139 @@ impl usenaut_core::easynews::SearchBackend for EmptySearch {
         }
         Ok(self.page.clone())
     }
+}
+
+struct Answers {
+    answer: agent::Answer,
+    seen: std::sync::Mutex<Vec<agent::Question>>,
+}
+
+#[async_trait::async_trait]
+impl agent::Questions for Answers {
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, question: &agent::Question) -> agent::Answer {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(question.clone());
+        self.answer.clone()
+    }
+}
+
+fn ask_reply(text: &str, ids: &[&str]) -> serde_json::Value {
+    json!({"move":"ask","reason":"compare searches","question":text,"options":ids})
+}
+
+#[tokio::test]
+async fn ask_filters_options_and_counts_the_answer_and_move_separately() -> TestResult {
+    let text = "é".repeat(300);
+    let llm = scripted(vec![Ok(ask_reply(
+        &text,
+        &["m3", "zz", "m3", "ask", "stop", "m1", "m2", "m4", "m5"],
+    ))]);
+    let questions = Answers {
+        answer: agent::Answer::Chose(0),
+        seen: Default::default(),
+    };
+    let (dug, searches, steps) = run_question(Some(&llm), 2, false, &questions).await?;
+    let seen = questions.seen.into_inner()?;
+    let question = seen.first().ok_or("missing question")?;
+    assert_eq!(question.text.chars().count(), 200);
+    assert_eq!(
+        question
+            .options
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        ["m3", "m1", "m2", "m4", "stop"]
+    );
+    assert_eq!(question.options[0].backed_by, "not tried yet");
+    assert_eq!(steps[0].n, 1);
+    assert!(steps[0].line().contains("asked:"));
+    assert_eq!(steps[1].n, 2);
+    assert_eq!(searches, ["rick and morty"]);
+    assert_eq!(dug.end, DigEnd::OutOfMoves);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_stops_or_exhausts_the_cap_without_searching() -> TestResult {
+    for (answer, end) in [
+        (agent::Answer::Chose(0), DigEnd::OutOfMoves),
+        (
+            agent::Answer::Stop,
+            DigEnd::Stopped {
+                reason: "you stopped".into(),
+            },
+        ),
+        (
+            agent::Answer::Chose(7),
+            DigEnd::Stopped {
+                reason: "you stopped".into(),
+            },
+        ),
+    ] {
+        let llm = scripted(vec![Ok(ask_reply("What next?", &["m1"]))]);
+        let questions = Answers {
+            answer,
+            seen: Default::default(),
+        };
+        let (dug, searches, _) = run_question(Some(&llm), 1, false, &questions).await?;
+        assert_eq!(questions.seen.into_inner()?.len(), 1);
+        assert_eq!(dug.end, end);
+        assert!(searches.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_rejects_blank_text_and_an_empty_choice_list() -> TestResult {
+    let llm = scripted(vec![
+        Ok(ask_reply(" \u{1b} ", &["m1"])),
+        Ok(ask_reply("What next?", &["zz", "ask", "stop"])),
+    ]);
+    let questions = Answers {
+        answer: agent::Answer::Chose(0),
+        seen: Default::default(),
+    };
+    let (dug, searches, _) = run_question(Some(&llm), 2, false, &questions).await?;
+    assert_eq!(dug.end, DigEnd::NoUsableAnswer);
+    assert!(searches.is_empty());
+    assert!(questions.seen.into_inner()?.is_empty());
+    assert_eq!(
+        llm.calls()[0].schema["required"],
+        json!(["move", "reason", "question", "options"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nobody_keeps_the_ask_action_out_of_the_prompts_and_schema() -> TestResult {
+    let llm = scripted(vec![Ok(
+        json!({"move":"stop","reason":"done","question":"","options":[]}),
+    )]);
+    let (dug, _, _) = run(Some(&llm), 1, false).await?;
+    assert!(matches!(dug.end, DigEnd::Stopped { .. }));
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert!(
+        !call
+            .system
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| word == "ask")
+    );
+    assert!(!call.user.lines().any(|line| line.starts_with("ask:")));
+    for ids in [
+        &call.schema["properties"]["move"]["enum"],
+        &call.schema["properties"]["options"]["items"]["enum"],
+    ] {
+        let ids = ids.as_array().ok_or("expected an enum")?;
+        assert!(!ids.iter().any(|id| id == "ask"));
+    }
+    Ok(())
 }

@@ -29,7 +29,11 @@ pub fn render_inkling(frame: &mut Frame, model: &InklingModel, now: Instant) {
         .min((body.height / 3).max(3));
     let [rules, agent] =
         Layout::vertical([Constraint::Length(rules_height), Constraint::Min(0)]).areas(body);
-    let current = (model.steps.len() + 1).min(model.cap);
+    let current = model
+        .steps
+        .last()
+        .filter(|step| step.question.is_some() && step.chosen.is_none())
+        .map_or_else(|| (model.steps.len() + 1).min(model.cap), |step| step.n);
     theme::header(
         frame,
         title,
@@ -60,6 +64,15 @@ pub fn render_inkling(frame: &mut Frame, model: &InklingModel, now: Instant) {
     let first = model.steps.len().saturating_sub(usize::from(height / 2));
     let mut lines = Vec::new();
     for step in model.steps.iter().skip(first) {
+        if step.question.is_some() {
+            lines.push(Line::raw(clean(&step.line())));
+            lines.push(Line::styled(
+                step.choice_line()
+                    .map_or_else(String::new, |line| clean(&line)),
+                Style::new().fg(theme::DIM),
+            ));
+            continue;
+        }
         let color = if step.kept == 0 {
             Color::Red
         } else if step.meets_bar {
@@ -172,4 +185,34 @@ mod tests {
         assert_eq!(sonar_fact(&model.steps[0]), "step 1 · 2 kept");
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_question_keeps_its_step_in_the_header() -> Result<(), Box<dyn std::error::Error>> {
+    use ratatui::{Terminal, backend::TestBackend};
+    let model = InklingModel {
+        header: "Sample".into(),
+        rules: vec![],
+        cap: 3,
+        thinking: None,
+        steps: vec![StepRecord {
+            n: 1,
+            mv: Some(usenaut_core::agent::Move::Ask),
+            question: Some("What next?".into()),
+            ..StepRecord::default()
+        }],
+    };
+    let mut terminal = Terminal::new(TestBackend::new(140, 38))?;
+    terminal.draw(|frame| render_inkling(frame, &model, Instant::now()))?;
+    let frame = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(frame.contains("step 1 · asked: What next?"));
+    assert!(frame.contains("step 1 of at most 3"));
+    Ok(())
 }

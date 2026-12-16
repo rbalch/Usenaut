@@ -3014,7 +3014,9 @@ mod full_ladder {
                 "overrides":{"max_resolution":"720p","max_size_gb":null,"exclude_resolutions":[],"bar":null}}),
             ),
             "title_phrases" => Ok(json!({"phrases":["unused alternate"]})),
-            "next_move" => Ok(json!({"move":"m1", "reason":"try the film with its year"})),
+            "next_move" => Ok(
+                json!({"move":"m1", "reason":"try the film with its year","question":"","options":[]}),
+            ),
             _ => Err(fake_llm::unreachable_error()),
         }));
         let r = lrig(
@@ -3082,7 +3084,9 @@ mod full_ladder {
                 let ids = call.schema["properties"]["move"]["enum"]
                     .as_array()
                     .ok_or_else(fake_llm::unreachable_error)?;
-                Ok(json!({"move":ids[ids.len()-2], "reason":"check archive sets"}))
+                Ok(
+                    json!({"move":ids[ids.len()-2], "reason":"check archive sets","question":"","options":[]}),
+                )
             }
             _ => Err(fake_llm::unreachable_error()),
         }));
@@ -3883,7 +3887,7 @@ async fn film_move_prompt_reports_real_reading_history_and_first_search() -> Tes
     page.rows.truncate(1);
     page.rows.push(rejected);
     let model = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
-        "next_move" => Ok(json!({"move":"stop","reason":"tested"})),
+        "next_move" => Ok(json!({"move":"stop","reason":"tested","question":"","options":[]})),
         _ => Ok(json!({"phrases":[]})),
     }));
     let mut rig = tmdb_rig(

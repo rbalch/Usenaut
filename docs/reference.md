@@ -25,9 +25,17 @@ a config key or a limit on the LLM updates this file in the same PR.
     The model sees what each query found, the releases already in history when available, and
     sample filenames with known uploader names removed. Archive routes can add volumes to the
     same set. Each volume keeps its first search as its download source.
+  - ask a question on an interactive run. The model supplies the wording. Each choice names
+    an available move or a result already found. Stop is always last. A question uses one
+    step and a chosen search uses the next. Opening a season keeps its original search
+    results and still requires a separate download pick.
   - during season matching, sort up to 50 uploader names into throwaway ones;
   - read release names the parser could not, only when nothing meets the quality bar, up to
     twice `max_choices` of them.
+
+  When the same title matches a show and a released film, choose one before the search.
+  Listings, non-terminal input, `--yes` and `--pick` skip title and search questions.
+  Those runs use the film for an ambiguous title. Download checks still apply.
 
   Titles, years and runtimes come from TMDB and TVmaze. When the LLM is unreachable, Usenaut
   says so and ranks by rules alone.
@@ -119,7 +127,7 @@ and prints one `step` line per query:
 
 Every query of a step runs, then the quality bar is checked. The climb stops after the first step
 where something meets it. The same request against the same data climbs the same way, and no
-step waits for you: only the final choice asks. `--no-dig` stops after step 1. TV requests get
+step waits for you. After the ladder, Inkling can ask which extra search to try. `--no-dig` stops after step 1. TV requests get
 the quality bar, its labels and the 4K line, but not the ladder.
 
 **Name rescue (`r`).** It prints `step r rescue: read <n> names, <k> changed rank, <none

@@ -144,7 +144,21 @@ impl Respond for Chat {
                 .and_then(toml::Value::as_array)
                 .and_then(|ids| ids.get(n))
                 .and_then(toml::Value::as_str);
-            let reply = serde_json::json!({"move":id.unwrap_or("stop"),"reason":id.map_or_else(||"canned: script ended".to_owned(),|_|format!("canned: step {}",n+1))});
+            let question = id
+                .and_then(|id| id.strip_prefix("ask:"))
+                .and_then(|key| self.routes.answer("questions")?.get(key));
+            let reason = id.map_or_else(
+                || "canned: script ended".to_owned(),
+                |_| format!("canned: step {}", n + 1),
+            );
+            let reply = if let Some(question) = question {
+                serde_json::json!({"move":"ask","reason":reason,
+                    "question":question.get("question").and_then(toml::Value::as_str).unwrap_or_default(),
+                    "options":question.get("options").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default()
+                })
+            } else {
+                serde_json::json!({"move":id.unwrap_or("stop"),"reason":reason,"question":"","options":[]})
+            };
             let delay = script
                 .get("delay_ms")
                 .and_then(toml::Value::as_integer)

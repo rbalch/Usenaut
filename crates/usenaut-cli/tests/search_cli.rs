@@ -1337,7 +1337,7 @@ fn run_ladder(
                         ),
                         // The bare names of the results are read, and nothing is found in them.
                         Some("next_move") => ResponseTemplate::new(200).set_body_json(
-                            serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"move\":\"stop\",\"reason\":\"fixture ends here\"}"}}]}),
+                            serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"move\":\"stop\",\"reason\":\"fixture ends here\",\"question\":\"\",\"options\":[]}"}}]}),
                         ),
                         Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
                             serde_json::json!({"choices": [{"finish_reason": "stop",

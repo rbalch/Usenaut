@@ -114,3 +114,72 @@ pub(crate) async fn with_lookup(
     };
     (Resolved { reading, reason }, movies)
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Settled {
+    Read(Resolved),
+    Stopped,
+}
+
+pub async fn settle(
+    request: &Request,
+    resolved: Resolved,
+    metadata: &dyn MetadataProvider,
+    questions: &dyn crate::agent::Questions,
+) -> Settled {
+    settle_title(&request.title, resolved, metadata, questions).await
+}
+
+pub(crate) async fn settle_title(
+    typed: &str,
+    resolved: Resolved,
+    metadata: &dyn MetadataProvider,
+    questions: &dyn crate::agent::Questions,
+) -> Settled {
+    use crate::agent::{Answer, Question, QuestionOption};
+    let Reading::Ambiguous { show, film } = resolved.reading else {
+        return Settled::Read(resolved);
+    };
+    if !questions.can_answer() {
+        return Settled::Read(Resolved {
+            reading: Reading::Film { film },
+            reason: format!("{} (nobody to ask)", resolved.reason),
+        });
+    }
+    let year = |year: Option<u16>| year.map_or_else(String::new, |year| format!(" ({year})"));
+    let count = metadata.seasons(show.tvmaze_id).await.map_or_else(
+        |_| "season count unavailable".into(),
+        |seasons| format!("{} seasons", seasons.len()),
+    );
+    let question = Question {
+        text: format!("{typed}: the show or the film?"),
+        options: vec![
+            QuestionOption {
+                id: format!("open_show:{}", show.tvmaze_id),
+                text: format!(
+                    "The show: {}{}, {count}",
+                    show.name,
+                    year(show.premiered_year)
+                ),
+                backed_by: format!("TVmaze · {count}"),
+            },
+            QuestionOption {
+                id: format!("open_film:{}", film.tmdb_id),
+                text: format!("The film: {}{}", film.title, year(film.year)),
+                backed_by: film
+                    .year
+                    .map_or_else(|| "TMDB".into(), |year| format!("TMDB · {year}")),
+            },
+            QuestionOption::stop(),
+        ],
+    };
+    let (reading, reason) = match questions.ask(&question).await {
+        Answer::Chose(0) => (Reading::Show { show }, "read as TV: you chose the show"),
+        Answer::Chose(1) => (Reading::Film { film }, "read as a film: you chose the film"),
+        _ => return Settled::Stopped,
+    };
+    Settled::Read(Resolved {
+        reading,
+        reason: reason.into(),
+    })
+}

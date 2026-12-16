@@ -233,7 +233,7 @@ fn run_setup(
                         Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
                         // A bare name in the results (the avi) makes the ladder ask to read it.
                         Some("name_rescue") => Some(serde_json::json!({"names": []})),
-                        Some("next_move") => Some(serde_json::json!({"move":"stop","reason":"fixture ends here"})),
+                        Some("next_move") => Some(serde_json::json!({"move":"stop","reason":"fixture ends here","question":"","options":[]})),
                         _ => None,
                     };
                     match canned {
@@ -2169,7 +2169,7 @@ mod season {
                         let answer = match body["response_format"]["json_schema"]["name"].as_str() {
                             Some("request") => serde_json::json!({"kind":"season","title":"the bear","season":2}),
                             Some("poster_names") => serde_json::json!({"throwaway":[]}),
-                            Some("next_move") => serde_json::json!({"move":"stop","reason":"fixture ends here"}),
+                            Some("next_move") => serde_json::json!({"move":"stop","reason":"fixture ends here","question":"","options":[]}),
                             Some("plan_order") => serde_json::json!({"order":[
                                 {"id":"p2","reason":"canned: ivy\r\n\u{1b}\u{202e}"},
                                 {"id":"p1","reason":"canned: kontrast"}

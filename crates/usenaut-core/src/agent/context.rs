@@ -10,6 +10,16 @@ pub fn render(
     menu: &[MenuOption],
     moves_left: usize,
 ) -> String {
+    with_outcomes(facts, done, menu, &[], moves_left)
+}
+
+pub(super) fn with_outcomes(
+    facts: &Facts,
+    done: &[StepRecord],
+    menu: &[MenuOption],
+    outcomes: &[super::questions::OptionEntry],
+    moves_left: usize,
+) -> String {
     let mut out = String::new();
     let show=facts.show.as_ref().map(|show| json!({
         "name":show.show.name,"year":show.show.premiered_year,"status":show.show.status,
@@ -85,6 +95,17 @@ pub fn render(
             step.failed,
             json!(step.reason)
         );
+        if let (Some(question), Some(chosen)) = (&step.question, &step.chosen) {
+            let _ = writeln!(
+                out,
+                "Question and answer: {} {}",
+                json!(question),
+                json!(chosen)
+            );
+        }
+        if let Some((season, count)) = step.season_found {
+            let _ = writeln!(out, "Season {season} finds: {count}");
+        }
         if !step.other_seasons.is_empty() {
             let _ = writeln!(out, "Other season finds: {}", json!(step.other_seasons));
         }
@@ -92,6 +113,16 @@ pub fn render(
     let _ = writeln!(out, "Menu");
     for entry in menu {
         let _ = writeln!(out, "{}: {}", entry.id, json!(entry.describes));
+    }
+    for entry in outcomes {
+        let option = &entry.option;
+        let _ = writeln!(
+            out,
+            "{}: {} ({})",
+            option.id,
+            json!(option.text),
+            json!(option.backed_by)
+        );
     }
     let _ = writeln!(out, "moves left: {moves_left}");
     out

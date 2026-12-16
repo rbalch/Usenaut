@@ -61,6 +61,7 @@ pub use sisters::{SisterKey, sister_key, sister_key_with};
 
 /// What `start_get` found: one movie or episode to choose among, or a season to plan.
 pub enum Started {
+    Stopped,
     /// Boxed, both: either is far larger than a pointer.
     Single(Box<Session>),
     Season(Box<SeasonSession>),
@@ -71,6 +72,9 @@ impl Started {
     /// The session of a movie or an episode; a season is `Error::Unsupported`.
     pub fn into_session(self) -> Result<Session> {
         match self {
+            Started::Stopped => Err(Error::Unsupported {
+                what: "stopped: nothing searched".into(),
+            }),
             Started::Single(session) => Ok(*session),
             Started::Series(_) => Err(Error::Unsupported {
                 what: "expected a movie or an episode, found a series".to_owned(),
@@ -84,6 +88,9 @@ impl Started {
     /// The session of a season; anything else is `Error::Unsupported`.
     pub fn into_season(self) -> Result<SeasonSession> {
         match self {
+            Started::Stopped => Err(Error::Unsupported {
+                what: "stopped: nothing searched".into(),
+            }),
             Started::Season(session) => Ok(*session),
             Started::Series(_) => Err(Error::Unsupported {
                 what: "expected a season, found a series".to_owned(),
@@ -480,6 +487,7 @@ impl Session {
 
 /// The use case.
 pub struct Usenaut {
+    questions: Arc<dyn crate::agent::Questions>,
     agent_sink: Option<AgentSink>,
     config: Config,
     secrets: Secrets,
@@ -534,6 +542,7 @@ impl Usenaut {
         llm: Option<&dyn LlmClient>,
         facts: crate::agent::Facts,
         rules: crate::agent::RulesOutcome,
+        auth: Authorisation,
     ) -> Option<crate::agent::Dug> {
         use crate::agent::{DigDeps, DigEnd, Event};
         let cap = self.config.behaviour.max_agent_steps;
@@ -563,11 +572,18 @@ impl Usenaut {
             prefs: &self.prefs,
             behaviour: &self.config.behaviour,
         };
-        let dug = crate::agent::dig(&deps, facts, rules, cap, &mut |step| {
-            if let Some(send) = sink {
-                send(Event::Step(Box::new(step.clone())));
-            }
-        })
+        let dug = crate::agent::dig(
+            &deps,
+            facts,
+            rules,
+            cap,
+            self.questions_for(auth),
+            &mut |step| {
+                if let Some(send) = sink {
+                    send(Event::Step(Box::new(step.clone())));
+                }
+            },
+        )
         .await;
         if llm.is_some()
             && let Some(send) = sink
@@ -575,6 +591,18 @@ impl Usenaut {
             send(Event::End);
         }
         (dug.end != DigEnd::MetBar || !dug.steps.is_empty()).then_some(dug)
+    }
+
+    fn questions_for(&self, auth: Authorisation) -> &dyn crate::agent::Questions {
+        match auth {
+            Authorisation::Asked => self.questions.as_ref(),
+            Authorisation::PreAuthorised => &crate::agent::Nobody,
+        }
+    }
+
+    pub fn with_questions(mut self, questions: Arc<dyn crate::agent::Questions>) -> Self {
+        self.questions = questions;
+        self
     }
 
     pub fn with_pages(self, pages: u32) -> Usenaut {
@@ -587,6 +615,7 @@ impl Usenaut {
     pub fn new(config: Config, secrets: Secrets, prefs: VideoPrefs, deps: Deps) -> Usenaut {
         Usenaut {
             agent_sink: None,
+            questions: Arc::new(crate::agent::Nobody),
             config,
             secrets,
             prefs,
@@ -699,6 +728,16 @@ impl Usenaut {
         let parsed = parse_request_llm(text, llm.as_deref()).await;
         let (classified, mut movies) =
             crate::resolve::with_lookup(&parsed.request, &*self.deps.metadata).await;
+        let crate::resolve::Settled::Read(classified) = crate::resolve::settle_title(
+            text,
+            classified,
+            &*self.deps.metadata,
+            self.questions_for(auth),
+        )
+        .await
+        else {
+            return Ok(Started::Stopped);
+        };
         let film_hits = movies
             .as_ref()
             .ok()
@@ -728,17 +767,13 @@ impl Usenaut {
                 .await
                 .map(|series| Started::Series(Box::new(series)));
         }
-        let reason = Some(classified.reason.clone());
         match (request.kind, request.season, request.episodes.as_slice()) {
-            (RequestKind::Season, Some(_), []) => self
-                .start_season(text, auth, parsed, llm, None, classified)
-                .await
-                .map(|mut session| {
-                    session.reading_reason = reason;
-                    Started::Season(Box::new(session))
-                }),
-            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self
-                .start_single(
+            (RequestKind::Season, Some(_), []) => {
+                self.start_season(text, auth, parsed, llm, None, classified)
+                    .await
+            }
+            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => {
+                self.start_single(
                     text,
                     auth,
                     progress,
@@ -747,10 +782,7 @@ impl Usenaut {
                     (movies, film_hits, classified),
                 )
                 .await
-                .map(|mut session| {
-                    session.reading_reason = reason;
-                    Started::Single(Box::new(session))
-                }),
+            }
             _ => Err(Error::Unsupported {
                 what: "TV episode ranges are not supported yet".to_owned(),
             }),
@@ -769,7 +801,7 @@ impl Usenaut {
             Vec<crate::metadata::MovieMatch>,
             crate::resolve::Resolved,
         ),
-    ) -> Result<Session> {
+    ) -> Result<Started> {
         let (movies, film_hits, reading) = movie_lookup;
         let request = parsed.request.clone();
         let episode = match (request.kind, request.season, request.episodes.as_slice()) {
@@ -862,7 +894,8 @@ impl Usenaut {
             && self.max_step != Step::Title
             && self.config.behaviour.max_agent_steps != 0
         {
-            let mut facts = crate::agent::Facts::new(text, reading, report.bar, self.prefs.clone());
+            let mut facts =
+                crate::agent::Facts::new(text, reading.clone(), report.bar, self.prefs.clone());
             let canonical = canonical_request(&request, looked_up.found.as_ref());
             facts.request = Some(canonical.clone());
             facts.films = film_hits;
@@ -933,7 +966,15 @@ impl Usenaut {
                 steps: rule_steps,
                 has_met: Some(false),
             };
-            if let Some(dug) = self.dig_searches(llm.as_deref(), facts, rules).await {
+            let show = facts.show.clone();
+            if let Some(dug) = self.dig_searches(llm.as_deref(), facts, rules, auth).await {
+                if let crate::agent::DigEnd::Opened(outcome) = dug.end.clone()
+                    && let Some(show) = show
+                {
+                    return self
+                        .open_agent_outcome(outcome, dug, show, parsed, (text, reading.reason), llm)
+                        .await;
+                }
                 agent_steps = dug.steps.clone();
                 let prior_failure = looked_up.llm_failure.is_some()
                     || parsed
@@ -959,6 +1000,12 @@ impl Usenaut {
                     );
                     ranking = result.ranking.clone();
                 } else {
+                    // The season view may retain a copy of a row also found by
+                    // the episode's rules. Keep the rules' signing page here.
+                    for row in &page.rows {
+                        agent_sources.remove(&row.hash);
+                        agent_provenance.remove(&row.hash);
+                    }
                     for source in &dug.episode_pages {
                         if result_page == (0, 0) && source.page.page > 0 {
                             result_page = (source.page.page, source.page.num_pages);
@@ -1026,7 +1073,7 @@ impl Usenaut {
             listing_before_steps.push(FILM_FACTS_UNAVAILABLE_BANNER.to_owned());
         }
         let mut session = Session {
-            reading_reason: None,
+            reading_reason: Some(reading.reason.clone()),
             agent_steps,
             agent_banner,
             shortlist: Vec::new(),
@@ -1133,7 +1180,7 @@ impl Usenaut {
         if fetch_now && session.previous.is_none() {
             self.pick(&mut session, 0, PickedBy::Auto, progress).await?;
         }
-        Ok(session)
+        Ok(Started::Single(Box::new(session)))
     }
 
     /// Apply `action` to a session that is still `Choosing`; on any other state it does

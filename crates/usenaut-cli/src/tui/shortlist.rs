@@ -565,7 +565,7 @@ pub fn start(model: &ShortlistModel) -> ViewState {
 }
 
 /// Control and format (bidi, zero-width) characters become `?`: a model built by hand can never put an escape on screen.
-pub(super) fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || crate::cmd::search::is_format(c) {
