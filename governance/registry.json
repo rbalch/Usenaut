@@ -31,6 +31,22 @@
       "pragma": "supported",
       "sha256": null,
       "type": "test"
+    },
+    {
+      "decision": "DEC-2",
+      "enforcement": "block",
+      "path": "crates/usenaut-core/tests/get_movie.rs",
+      "pragma": "supported",
+      "sha256": null,
+      "type": "test"
+    },
+    {
+      "decision": "DEC-2",
+      "enforcement": "block",
+      "path": "crates/usenaut-core/tests/get_season.rs",
+      "pragma": "supported",
+      "sha256": null,
+      "type": "test"
     }
   ],
   "decisions": [
@@ -47,6 +63,13 @@
       "status": "accepted",
       "superseded_by": null,
       "title": "Keep outside text from controlling CLI diagnostics"
+    },
+    {
+      "id": "DEC-2",
+      "kind": "preserved",
+      "status": "accepted",
+      "superseded_by": null,
+      "title": "Next-move prompts must report the initial query and row counts, each whole-show season count and the bulk episode totals once coverage is complete"
     }
   ]
 }

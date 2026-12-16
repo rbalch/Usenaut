@@ -3909,16 +3909,7 @@ async fn episode_ask_opens_its_own_season_with_eligible_sisters_and_sources() ->
     Ok(())
 }
 
-#[tokio::test]
-async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResult {
-    use usenaut_core::agent::{self, DigDeps, Facts, RulesOutcome, ShowFacts};
-    use usenaut_core::prefs::Bar;
-    let matched = show(9, "Test Show", 2013);
-    let first_ep = ep(1, 1, Some(PAST));
-    let meta = FakeMetadata::with_show(
-        matched.clone(),
-        vec![first_ep.clone(), ep(2, 1, Some(PAST)), ep(3, 1, Some(PAST))],
-    );
+fn whole_show_search() -> Result<FakeSearch, Box<dyn Error>> {
     let mut first = fixture_page("season-babylon5-s05-p1.json")?;
     let row = first.rows.first_mut().ok_or("missing video fixture")?;
     row.name = "Test.Show.S01E01.720p.WEB-DL.H264-A".into();
@@ -3929,6 +3920,8 @@ async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResu
     row.runtime_secs = Some(2700);
     row.hash = "season-one".into();
     first.rows.truncate(1);
+    first.total = 1;
+    first.returned = 1;
     let mut second = first.clone();
     second.rows[0].name = "Test.Show.S02E01.1080p.WEB-DL.H264-A".into();
     second.rows[0].hash = "season-two".into();
@@ -3936,12 +3929,20 @@ async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResu
     second.rows[0].yres = Some(1080);
     let mut third = first.clone();
     third.rows.clear();
-    let search = FakeSearch::by_query(vec![
+    third.total = 0;
+    third.returned = 0;
+    Ok(FakeSearch::by_query(vec![
         ("test show s01", first),
         ("test show s02", second),
         ("test show s03", third),
-    ]);
-    let model = FakeLlm::new(|call| {
+    ]))
+}
+
+fn search_whole_show_then_stop() -> FakeLlm {
+    FakeLlm::new(|call| {
+        if call.schema_name == "poster_names" {
+            return Ok(json!({"throwaway":[]}));
+        }
         let id = call
             .user
             .lines()
@@ -3949,9 +3950,24 @@ async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResu
                 let (id, value) = line.split_once(": ")?;
                 (id.starts_with('m') && value == "\"whole show\"").then_some(id)
             })
-            .ok_or_else(fake_llm::unreachable_error)?;
+            .unwrap_or("stop");
         Ok(json!({"move":id,"reason":"look for the whole show","question":"","options":[]}))
-    });
+    })
+}
+
+// governance: enforces DEC-2
+#[tokio::test]
+async fn control_whole_show_counts_every_season_after_a_same_season_search() -> TestResult {
+    use usenaut_core::agent::{self, DigDeps, Facts, RulesOutcome, ShowFacts};
+    use usenaut_core::prefs::Bar;
+    let matched = show(9, "Test Show", 2013);
+    let first_ep = ep(1, 1, Some(PAST));
+    let meta = FakeMetadata::with_show(
+        matched.clone(),
+        vec![first_ep.clone(), ep(2, 1, Some(PAST)), ep(3, 1, Some(PAST))],
+    );
+    let search = whole_show_search()?;
+    let model = search_whole_show_then_stop();
     let prefs = VideoPrefs::defaults()?;
     let mut facts = Facts::new(
         "test show s01e01",
@@ -3979,11 +3995,30 @@ async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResu
         },
         facts,
         RulesOutcome::default(),
-        1,
+        2,
         &agent::Nobody,
         &mut |_| {},
     )
     .await;
+    let calls = model.calls();
+    let prompt = &calls
+        .get(1)
+        .unwrap_or_else(|| panic!("DEC-2: inspect the next move after the whole-show search"))
+        .user;
+    assert!(
+        prompt.lines().any(|line| line == "Season 1 finds: 1"),
+        "DEC-2: report matches for the requested season"
+    );
+    let counts = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix("Other season finds: "))
+        .unwrap_or_else(|| panic!("DEC-2: keep later season counts after the requested season"));
+    let counts: Vec<(u32, usize)> = serde_json::from_str(counts)?;
+    assert_eq!(
+        counts,
+        [(2, 1), (3, 0)],
+        "DEC-2: report each later season, including empty results"
+    );
     assert_eq!(dug.steps[0].season_found, Some((1, 1)));
     assert_eq!(dug.steps[0].other_seasons, [(2, 1), (3, 0)]);
     assert_eq!(dug.rows[0].candidate.row.hash, "season-one");
@@ -3993,6 +4028,85 @@ async fn whole_show_counts_every_season_after_a_same_season_search() -> TestResu
     assert_eq!(
         search.queries(),
         ["test show s01", "test show s02", "test show s03"]
+    );
+    Ok(())
+}
+
+struct StopAtQuestion;
+
+#[async_trait]
+impl usenaut_core::agent::Questions for StopAtQuestion {
+    fn can_answer(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, _: &usenaut_core::agent::Question) -> usenaut_core::agent::Answer {
+        usenaut_core::agent::Answer::Stop
+    }
+}
+
+// governance: enforces DEC-2
+#[tokio::test]
+async fn control_bulk_option_counts_the_initial_season_and_whole_show_results() -> TestResult {
+    let meta = FakeMetadata::with_show(
+        show(9, "Test Show", 2013),
+        (1..=3).map(|n| ep(n, 1, Some(PAST))).collect(),
+    );
+    let search = Arc::new(whole_show_search()?);
+    let model = Arc::new(search_whole_show_then_stop());
+    let mut r = rig_llm(
+        meta,
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "[behaviour]\nmax_agent_steps=2",
+        Some(model.clone()),
+    )?;
+    r.app = r
+        .app
+        .with_bar(Some(usenaut_core::prefs::Bar::P2160))
+        .with_questions(Arc::new(StopAtQuestion));
+    // Season three has no matches, but its aired episode is already in history.
+    r.history()?.record_download(&DownloadRecord {
+        at: "2026-12-09 20:00".into(),
+        choice: None,
+        kind: MediaKind::Tv,
+        title: "Test Show".into(),
+        year: Some(2013),
+        season: Some(3),
+        episode: Some(1),
+        path: r.tv().join("old.mkv"),
+        size: 4,
+        release: "old.mkv".into(),
+        group: None,
+        score: 1,
+        breakdown: Vec::new(),
+    })?;
+    season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let calls = model.calls();
+    let options = calls
+        .iter()
+        .filter(|call| call.schema_name == "next_move")
+        .map(|call| {
+            call.user
+                .lines()
+                .find_map(|line| line.strip_prefix("go_desperate: "))
+                .unwrap_or_else(|| panic!("DEC-2: include the bulk option in the show menu"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options.len(),
+        2,
+        "DEC-2: check coverage before and after the whole-show search"
+    );
+    assert!(
+        !options[0].contains(" new;"),
+        "DEC-2: defer totals while seasons are missing"
+    );
+    assert!(
+        options[1].contains("(2 new; you have 1)"),
+        "DEC-2: include the initial season and all later pages in the bulk totals: {}",
+        options[1]
     );
     Ok(())
 }
