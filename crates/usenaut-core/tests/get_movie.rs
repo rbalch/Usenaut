@@ -3869,8 +3869,9 @@ async fn title_rescue_chooses_the_first_released_exact_hit() -> TestResult {
     Ok(())
 }
 
+// governance: enforces DEC-2
 #[tokio::test]
-async fn film_move_prompt_reports_real_reading_history_and_first_search() -> TestResult {
+async fn control_film_move_prompt_reports_real_reading_history_and_first_search() -> TestResult {
     let mut page = dune_page()?;
     let row = page.rows.first_mut().ok_or("missing video fixture")?;
     row.name = "Dune.Part.Two.2024.1080p.WEB-DL.H264-KnownUploader".into();
@@ -3918,9 +3919,24 @@ async fn film_move_prompt_reports_real_reading_history_and_first_search() -> Tes
     let step = call
         .user
         .lines()
-        .find(|line| line.contains("found 2 kept 1"))
-        .ok_or("no accurate rule step")?;
-    for field in ["dune part two", "video", "sample", "\"resolution\":1080"] {
+        .find(|line| line.starts_with("step "))
+        .unwrap_or_else(|| panic!("DEC-2: include the first rule search in next_move"));
+    let attempts = step
+        .split(" | ")
+        .find_map(|part| part.strip_prefix("queries "))
+        .unwrap_or_else(|| panic!("DEC-2: include the initial search queries"));
+    let queries: Value = serde_json::from_str(attempts)?;
+    assert_eq!(
+        queries[0]["query"],
+        rig.search.queries()[0],
+        "DEC-2: record the actual initial query in the rule step"
+    );
+    assert_eq!(queries[0]["type"], "video");
+    assert!(
+        step.split(" | ").any(|field| field == "found 2 kept 1"),
+        "DEC-2: count rows before and after filtering in the rule step: {step}"
+    );
+    for field in ["sample", "\"resolution\":1080"] {
         assert!(step.to_lowercase().contains(field), "{step}");
     }
     assert!(
