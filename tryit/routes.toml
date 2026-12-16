@@ -196,3 +196,23 @@ file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s07-p1.json"
 query = "rick and morty s08"
 page = 1
 file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s08-p1.json"
+
+[[route]]
+query = "rick and morty season 1"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-season-1-p1.json"
+
+[[route]]
+query = "rick.and.morty.s01e01"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-s01e01-dotted-p1.json"
+
+[[route]]
+query = "rick and morty"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-p1.json"
+
+[[route]]
+query = "rick and morty 2013"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-2013-p1.json"
+
+[llm.next_move]
+ids = ["m1", "m1", "m1"]
+delay_ms = 1500

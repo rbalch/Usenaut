@@ -1,6 +1,7 @@
 //! The seasons available for a matched show.
 
-use std::collections::BTreeSet;
+use crate::llm::LlmClient;
+use std::{collections::BTreeSet, sync::Arc};
 
 use super::season::{Searching, already_have};
 use super::{Authorisation, SeasonSession, Usenaut};
@@ -21,7 +22,7 @@ pub struct SeasonRow {
     pub note: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SeriesSession {
     pub show: ShowMatch,
     pub rows: Vec<SeasonRow>,
@@ -30,6 +31,17 @@ pub struct SeriesSession {
     pub banners: Vec<String>,
     text: String,
     parsed: ParsedRequest,
+    llm: Option<Arc<dyn LlmClient>>,
+}
+
+impl std::fmt::Debug for SeriesSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeriesSession")
+            .field("show", &self.show)
+            .field("rows", &self.rows)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SeriesSession {
@@ -49,6 +61,7 @@ impl SeriesSession {
                 notes: Vec::new(),
             },
             text,
+            llm: None,
         }
     }
 
@@ -77,8 +90,9 @@ fn season_request(series: &SeriesSession, season: u32) -> Request {
 
 impl Usenaut {
     pub async fn start_series(&self, show: &ShowMatch, reason: String) -> Result<SeriesSession> {
-        self.scan_series(SeriesSession::new(show.clone(), reason))
-            .await
+        let mut series = SeriesSession::new(show.clone(), reason);
+        series.llm = self.session_llm();
+        self.scan_series(series).await
     }
 
     pub(super) async fn series_with_request(
@@ -87,11 +101,13 @@ impl Usenaut {
         reason: String,
         text: String,
         parsed: ParsedRequest,
+        llm: Option<Arc<dyn LlmClient>>,
     ) -> Result<SeriesSession> {
         let mut series = SeriesSession::new(show, reason);
         series.text = text;
         series.banners = crate::llm::banners(&parsed, None);
         series.parsed = parsed;
+        series.llm = llm;
         self.scan_series(series).await
     }
 
@@ -279,8 +295,17 @@ impl Usenaut {
                 &series.text,
                 Authorisation::Asked,
                 parsed,
-                self.session_llm(),
-                Some(series.show.clone()),
+                series.llm.clone(),
+                Some((
+                    series.show.clone(),
+                    series.rows.iter().map(|row| row.season).collect(),
+                )),
+                crate::resolve::Resolved {
+                    reading: crate::resolve::Reading::Show {
+                        show: series.show.clone(),
+                    },
+                    reason: series.reason.clone(),
+                },
             )
             .await?;
         opened.reading_reason = Some(series.reason.clone());

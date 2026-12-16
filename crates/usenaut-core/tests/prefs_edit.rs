@@ -1311,3 +1311,18 @@ async fn a_dash_is_a_word_boundary_for_a_string() -> TestResult {
     assert!(edit.is_ok(), "{edit:?}");
     Ok(())
 }
+
+#[test]
+fn set_max_agent_steps_round_trips() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    write(tmp.path(), "config.toml", CONFIG)?;
+    let changes = propose(tmp.path(), &[set_op("behaviour.max_agent_steps", "5")?])?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        Config::from_toml_str(&changes[0].after)?
+            .behaviour
+            .max_agent_steps,
+        5
+    );
+    Ok(())
+}

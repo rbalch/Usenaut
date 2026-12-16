@@ -42,6 +42,7 @@ pub(super) struct Resolved {
     /// The season's aired episode numbers, ascending; empty for a single episode, and when
     /// metadata could not say.
     pub aired: Vec<u32>,
+    pub show: Option<crate::agent::ShowFacts>,
 }
 
 /// Resolve `request`'s show and check that season `season` and episode `number` exist and
@@ -63,6 +64,7 @@ pub(super) async fn resolve(
         },
         degraded: true,
         aired: Vec::new(),
+        show: None,
         reason: why.map(|e| match e {
             Error::Metadata { message } => message,
             other => other.to_string(),
@@ -128,7 +130,13 @@ pub(super) async fn resolve(
             runtime_mins: found.runtime_mins,
             canonical: Some(show.name.clone()),
         },
-        title: show.name,
+        title: show.name.clone(),
+        show: Some(crate::agent::ShowFacts {
+            show,
+            season: Some(season),
+            seasons,
+            episodes,
+        }),
         degraded: false,
         reason: None,
         aired: Vec::new(),
@@ -147,7 +155,7 @@ pub(super) async fn resolve_season(
     metadata: &dyn MetadataProvider,
     request: &Request,
     season: u32,
-    selected_show: Option<crate::metadata::ShowMatch>,
+    selected_show: Option<(crate::metadata::ShowMatch, Vec<u32>)>,
 ) -> Result<Resolved> {
     let from_the_request = |why: Option<Error>| Resolved {
         title: title_case(&request.title),
@@ -164,26 +172,23 @@ pub(super) async fn resolve_season(
             other => other.to_string(),
         }),
         aired: Vec::new(),
+        show: None,
     };
-    let selection_already_checked = selected_show.is_some();
-    let show = if let Some(show) = selected_show {
-        show
+    let (show, seasons) = if let Some(selection) = selected_show {
+        selection
     } else {
-        match metadata.find_show(&request.title, request.year).await {
+        let show = match metadata.find_show(&request.title, request.year).await {
             Ok(shows) => match shows.into_iter().next() {
                 Some(show) => show,
                 None => return Ok(from_the_request(None)),
             },
             Err(e) => return Ok(from_the_request(Some(e))),
-        }
-    };
-    let seasons = if selection_already_checked {
-        Vec::new()
-    } else {
-        match metadata.seasons(show.tvmaze_id).await {
+        };
+        let seasons = match metadata.seasons(show.tvmaze_id).await {
             Ok(seasons) => seasons,
             Err(e) => return Ok(from_the_request(Some(e))),
-        }
+        };
+        (show, seasons)
     };
     let episodes = match metadata.episodes(show.tvmaze_id, season).await {
         Ok(episodes) => episodes,
@@ -228,7 +233,13 @@ pub(super) async fn resolve_season(
                 .min(),
             canonical: Some(show.name.clone()),
         },
-        title: show.name,
+        title: show.name.clone(),
+        show: Some(crate::agent::ShowFacts {
+            show,
+            season: Some(season),
+            seasons,
+            episodes,
+        }),
         degraded: false,
         reason: None,
         aired,

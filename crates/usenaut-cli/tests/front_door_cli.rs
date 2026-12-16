@@ -448,6 +448,11 @@ fn no_results_follows_the_reading_and_steps() -> TestResult {
     let lines: Vec<_> = output_lines.collect();
     let (last, steps) = lines.split_last().ok_or("no lines")?;
     assert_eq!(*last, "no results");
+    let (fallback, steps) = steps.split_last().ok_or("no fallback notice")?;
+    assert_eq!(
+        *fallback,
+        "inkling unavailable: showing what the rules found"
+    );
     assert!(
         !steps.is_empty() && steps.iter().all(|line| line.starts_with("step ")),
         "{}",
@@ -962,5 +967,83 @@ fn series_aliases_explain_an_ignored_clause_when_the_model_is_offline() -> TestR
         assert!(output.out.contains("s09"), "{}", output.out);
     }
     rig.assert_no_downloads()?;
+    Ok(())
+}
+
+#[test]
+fn short_season_aliases_run_the_same_three_moves() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for command in ["search", "--list"] {
+        let rig = Rig::new(false, false)?;
+        let config = rig.tmp.path().join("usenaut/config.toml");
+        let original = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            original.replace("max_choices = 2", "max_choices = 2\nmax_agent_steps = 3")
+                + &format!(
+                    "\n[llm]\nbase_url = \"{}/v1\"\nmodel = \"fixture\"\n",
+                    rig.server.uri()
+                ),
+        )?;
+        let call = AtomicUsize::new(0);
+        rig.rt.block_on(Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(move |request:&Request|{
+            let body=request.body_json::<Value>().unwrap_or(Value::Null);
+            let schema=body["response_format"]["json_schema"]["name"].as_str();
+            let content=match schema{
+                Some("next_move")=>serde_json::json!({"move":"m1","reason":format!("canned: step {}",1+call.fetch_add(1, Ordering::SeqCst))}),
+                Some("poster_names")=>serde_json::json!({"throwaway":[]}),
+                _=>return ResponseTemplate::new(400),
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":content.to_string()},"finish_reason":"stop"}]}))
+        }).mount(&rig.server));
+        let output = rig.run(&[command, "rick and morty s01"], false, false)?;
+        let out = output.out;
+        for (i, query) in [
+            "rick and morty season 1",
+            "rick.and.morty.s01e01",
+            "rick and morty",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                out.contains(&format!("step {} · search \"{query}\" →", i + 1)),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("  why: canned: step {}", i + 1)),
+                "{out}"
+            );
+        }
+        assert!(
+            out.contains("inkling made 3 moves; nothing meets your bar"),
+            "{out}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn no_dig_suppresses_the_search_loop_for_both_aliases() -> TestResult {
+    for alias in ["--list", "search"] {
+        let rig = Rig::new(false, false)?;
+        let config = rig.tmp.path().join("usenaut/config.toml");
+        let mut original = std::fs::read_to_string(&config)?;
+        original.push_str(&format!(
+            "\n[llm]\nbase_url = \"{}/v1\"\nmodel = \"fixture\"\n",
+            rig.server.uri()
+        ));
+        std::fs::write(config, original)?;
+        let output = rig.run(&[alias, "--no-dig", "rick and morty s01"], false, false)?;
+        assert_eq!(output.code, 0, "{}", output.err);
+        assert!(
+            !output.out.contains("inkling unavailable") && !output.out.contains("step 1 · search")
+        );
+        let calls = rig
+            .rt
+            .block_on(rig.server.received_requests())
+            .ok_or("missing requests")?;
+        assert!(calls.iter().all(|r| !r.url.path().starts_with("/v1/")));
+    }
     Ok(())
 }

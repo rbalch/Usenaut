@@ -2465,7 +2465,7 @@ fn rig_with_fake(
         search.clone(),
         search,
         transport,
-        "",
+        "[behaviour]\nmax_agent_steps = 0",
         Some(llm),
     )?;
     Ok((r, fake))
@@ -2782,7 +2782,7 @@ fn advice_rig(llm: Option<Arc<dyn LlmClient>>) -> Result<Rig, Box<dyn Error>> {
         search.clone(),
         search,
         Arc::new(FakeTransport::failing(Vec::new())),
-        "[behaviour]\nclear_winner_margin = 1000.0\nmax_choices = 2",
+        "[behaviour]\nclear_winner_margin = 1000.0\nmax_choices = 2\nmax_agent_steps = 0",
         llm,
     )
 }
@@ -3153,5 +3153,540 @@ async fn a_reordered_pick_records_its_actual_rank_and_the_original_rules_margin(
     assert_eq!(actual.margin, expected.margin);
     assert_eq!(actual.picked_rank, 1);
     assert_eq!(actual.shown[1], expected.shown[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_move_fills_the_requested_season_and_pick_uses_its_search_page() -> TestResult {
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    page.rows.truncate(1);
+    let row = page.rows.first_mut().ok_or("missing fixture row")?;
+    row.name = "Test.Show.S01E01.1080p.WEB-DL.H264-Alpha".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 4 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(2700);
+    let mut blocked = row.clone();
+    blocked.name = "Test.Show.S01E01.2160p.WEB-DL.H264-Oversize".into();
+    blocked.alangs = Some(vec!["jpn".into()]);
+    blocked.hash = "not-english".into();
+    page.rows.push(blocked);
+    let mut rules = page.clone();
+    rules.rows.clear();
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01", rules),
+        ("test show season 1", page),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" => Ok(json!({"move":"m1","reason":"find the episode"})),
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        transport.clone(),
+        "",
+        Some(llm.clone()),
+    )?;
+    let season = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert_eq!(transport.fetches(), 0);
+    let plan = season
+        .plans
+        .first()
+        .ok_or("missing plan from agent search")?;
+    assert_eq!(
+        plan.episodes[0].candidate.row.name,
+        "Test.Show.S01E01.1080p.WEB-DL.H264-Alpha"
+    );
+    assert_eq!(
+        llm.calls()
+            .iter()
+            .filter(|c| c.schema_name == "next_move")
+            .count(),
+        1
+    );
+    let _ = pick(season, &r, 0, false).await?;
+    assert_eq!(transport.fetches(), 1);
+    assert!(transport.seen()[0].url.contains("SIGSENTINEL-3"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn satisfied_season_and_series_do_not_call_the_search_agent() -> TestResult {
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = page.rows.first_mut().ok_or("missing fixture row")?;
+    row.name = "Babylon.5.S05E01.1080p.WEB-DL.H264-Alpha".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 4 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(2700);
+    page.rows.truncate(1);
+    let search = Arc::new(FakeSearch::by_query(vec![("babylon 5 s05", page)]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        "plan_order" => Ok(json!({"order":[{"id":"p1","reason":"fixture"}]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let r = rig_llm(
+        FakeMetadata::with_show(show(9, "Babylon 5", 1993), vec![ep(5, 1, Some(PAST))]),
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "",
+        Some(llm.clone()),
+    )?;
+    let _ = r
+        .app
+        .start_get("babylon 5", Authorisation::Asked, noop())
+        .await?;
+    let _ = season_of(&r, "babylon 5 s05", Authorisation::Asked).await?;
+    assert!(
+        llm.calls()
+            .iter()
+            .all(|call| call.schema_name != "next_move")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_hash_keeps_the_original_page_for_a_confirmed_pick() -> TestResult {
+    let mut rules = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = rules.rows.first_mut().ok_or("missing fixture row")?;
+    row.name = "Test.Show.S01E01.720p.WEB-DL.H264-Alpha".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 1024 * 1024 * 1024;
+    row.xres = Some(1280);
+    row.yres = Some(720);
+    row.runtime_secs = Some(2700);
+    rules.rows.truncate(1);
+    let mut extra = rules.clone();
+    let mut second = extra.rows[0].clone();
+    second.hash = "second-episode".into();
+    second.name = "Test.Show.S01E02.1080p.WEB-DL.H264-Alpha".into();
+    second.raw_size = 4 * 1024 * 1024 * 1024;
+    second.xres = Some(1920);
+    second.yres = Some(1080);
+    extra.rows.push(second);
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01", rules),
+        ("test show season 1", extra),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" => Ok(json!({"move":"m1","reason":"fill the gap"})),
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig_llm(
+        test_show(2),
+        search.clone(),
+        search,
+        transport.clone(),
+        "",
+        Some(llm),
+    )?;
+    let s = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    let plan = s.plans.first().ok_or("missing plan")?;
+    assert_eq!(plan.episodes.len(), 2);
+    assert!(transport.seen().is_empty());
+    let _ = pick(s, &r, 0, false).await?;
+    let seen = transport.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().any(|row| row.url.contains("SIGSENTINEL-1")));
+    assert!(seen.iter().any(|row| row.url.contains("SIGSENTINEL-3")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_episode_move_keeps_drops_and_source_through_refine_and_pick() -> TestResult {
+    use usenaut_core::get::Action;
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = page.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Test.Show.S01E01.1080p.WEB-DL.H264-Alpha".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 4 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(2700);
+    let mut blocked = row.clone();
+    blocked.name = "Test.Show.S01E01.720p.WEB-DL.H264-Rejected".into();
+    blocked.alangs = Some(vec!["jpn".into()]);
+    blocked.hash = "not-english".into();
+    page.rows.truncate(1);
+    page.rows.push(blocked);
+    let search = Arc::new(FakeSearch::by_query(vec![("test show season 1", page)]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" => Ok(json!({"move":"m1","reason":"rescue the episode"})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(Vec::new()));
+    let r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        transport.clone(),
+        "",
+        Some(llm),
+    )?;
+    let mut session = r
+        .app
+        .start_get("test show s01e01", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    assert_eq!(session.listing().page, (1, 1));
+    assert_eq!(session.listing().ranking.dropped.len(), 1);
+    assert_eq!(
+        session.provenance(0).map(|p| p.query()),
+        Some("test show season 1")
+    );
+    assert_eq!(transport.fetches(), 0);
+    r.app
+        .act(&mut session, Action::Refine("no 4k".into()), noop())
+        .await?;
+    assert_eq!(session.shortlist.len(), 1);
+    assert_eq!(
+        session.provenance(0).map(|p| p.query()),
+        Some("test show season 1")
+    );
+    r.app.act(&mut session, Action::Pick(0), noop()).await?;
+    assert_eq!(transport.fetches(), 1);
+    assert!(transport.seen()[0].url.contains("SIGSENTINEL-3"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_series_open_reuses_the_request_client_after_an_outage() -> TestResult {
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    page.rows.clear();
+    let search = Arc::new(FakeSearch::by_query(vec![("test show s01", page)]));
+    let llm = Arc::new(FakeLlm::down());
+    let r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "",
+        Some(llm.clone()),
+    )?;
+    let started = r
+        .app
+        .start_get("test show but nothing huge", Authorisation::Asked, noop())
+        .await?;
+    let Started::Series(series) = started else {
+        return Err("expected a series".into());
+    };
+    let season = r.app.open_series_season(&series, 1).await?;
+    let calls = llm.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.schema_name.as_str())
+            .collect::<Vec<_>>(),
+        ["request"]
+    );
+    assert!(season.agent_steps.is_empty());
+    assert_eq!(
+        series
+            .banners
+            .iter()
+            .filter(|line| line.starts_with("LLM offline: rule-based ranking"))
+            .count(),
+        1
+    );
+    assert!(season.agent_banner.is_none());
+    assert!(
+        season
+            .banners
+            .iter()
+            .all(|line| !line.starts_with("LLM offline"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_seasons_keep_only_aired_eligible_rows_with_sources() -> TestResult {
+    use usenaut_core::agent::{self, DigDeps, DigEnd, Facts, RulesOutcome, ShowFacts};
+    use usenaut_core::easynews::FileType;
+    use usenaut_core::prefs::Bar;
+    let matched = show(9, "Test Show", 2013);
+    let ep1 = ep(1, 1, Some(PAST));
+    let mut ep2 = ep(2, 1, Some(PAST));
+    ep2.runtime_mins = Some(10);
+    let mut ep3 = ep(2, 2, Some(FUTURE));
+    ep3.aired = false;
+    let meta = FakeMetadata::with_show(matched.clone(), vec![ep1.clone(), ep2, ep3]);
+    let mut first = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = first.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Test.Show.S02E01.1080p.WEB-DL.H264-A".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 2 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(600);
+    row.hash = "eligible".into();
+    let mut unaired = row.clone();
+    unaired.hash = "unaired".into();
+    unaired.name = "Test.Show.S02E02.1080p.WEB-DL.H264-A".into();
+    unaired.runtime_secs = Some(3600);
+    let mut absent = unaired.clone();
+    absent.hash = "absent".into();
+    absent.name = "Test.Show.S02E03.1080p.WEB-DL.H264-A".into();
+    first.rows.truncate(1);
+    first.rows.extend([unaired, absent]);
+    let search = FakeSearch::by_query(vec![("test show s02", first)]);
+    let prefs = VideoPrefs::defaults()?;
+    for description in ["season 2", "whole show"] {
+        let model = FakeLlm::new(move |call| {
+            let id = call
+                .user
+                .lines()
+                .find_map(|line| {
+                    let (id, value) = line.split_once(": ")?;
+                    (id.starts_with('m') && value.trim_matches('"') == description).then_some(id)
+                })
+                .ok_or_else(fake_llm::unreachable_error)?;
+            Ok(json!({"move":id,"reason":"look for another season"}))
+        });
+        let mut facts = Facts::new(
+            "test show s01",
+            usenaut_core::resolve::Resolved {
+                reading: usenaut_core::resolve::Reading::Typed,
+                reason: "test episode facts".into(),
+            },
+            Bar::P1080,
+            prefs.clone(),
+        );
+        facts.runtime_mins = Some(45);
+        facts.searched.push("test show s01".into());
+        facts.show = Some(ShowFacts {
+            show: matched.clone(),
+            season: Some(1),
+            seasons: vec![1, 2],
+            episodes: vec![ep1.clone()],
+        });
+        let dug = agent::dig(
+            &DigDeps {
+                search: &search,
+                llm: Some(&model),
+                metadata: &meta,
+                history: None,
+                prefs: &prefs,
+                behaviour: &Default::default(),
+            },
+            facts,
+            RulesOutcome::default(),
+            1,
+            &mut |_| {},
+        )
+        .await;
+        assert!(dug.rows.is_empty());
+        assert_eq!(dug.end, DigEnd::OutOfMoves);
+        assert_eq!(dug.steps[0].found, 3);
+        assert_eq!(dug.steps[0].kept, 1);
+        assert_eq!(dug.steps[0].other_seasons, [(2, 1)]);
+        assert_eq!(dug.other_seasons[&2][0].candidate.row.hash, "eligible");
+        let src = dug
+            .sources
+            .get("eligible")
+            .ok_or("missing source for another season")?;
+        assert_eq!(src.query, "test show s02");
+        assert_eq!(src.file_type, FileType::Video);
+        assert_eq!(src.page.page, 1);
+        assert_eq!(src.page.rows[0].hash, "eligible");
+        assert!(
+            matches!(&dug.provenance["eligible"], usenaut_core::ladder::Provenance::Inkling { step: 1, query } if query == "test show s02")
+        );
+    }
+    assert_eq!(search.queries(), ["test show s02", "test show s02"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_uploaders_are_removed_from_earlier_prompt_samples() -> TestResult {
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = page.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Test.Show.S01E01.1080p.WEB-DL.H264-LaterUploader".into();
+    row.poster = "Earlier@example.test".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 4 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(2700);
+    let mut later = row.clone();
+    later.hash = "later".into();
+    later.name = "Test.Show.S01E01.1080p.WEB-DL.H264-SomethingElse".into();
+    later.poster = "LaterUploader@example.test".into();
+    page.rows.truncate(1);
+    let mut learned = page.clone();
+    learned.rows = vec![later];
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01e01", page),
+        ("test show s01", learned),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" if call.user.contains("moves left: 3") => {
+            Ok(json!({"move":"m1","reason":"check the season too"}))
+        }
+        "next_move" => Ok(json!({"move":"stop","reason":"done"})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let mut r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "[behaviour]\nmax_agent_steps=3",
+        Some(llm.clone()),
+    )?;
+    r.app = r.app.with_bar(Some(usenaut_core::prefs::Bar::P2160));
+    let history = r.history()?;
+    history.record_download(&DownloadRecord {
+        at: "2026-11-01 20:15".into(),
+        choice: None,
+        kind: MediaKind::Tv,
+        title: "Test Show".into(),
+        year: Some(2020),
+        season: Some(1),
+        episode: Some(1),
+        path: PathBuf::from("/old/test-show.mkv"),
+        size: 1,
+        release: "test show".into(),
+        group: None,
+        score: 1,
+        breakdown: Vec::new(),
+    })?;
+    r.app = r.app.with_history(history);
+    let _ = r
+        .app
+        .start_get("test show s01e01", Authorisation::Asked, noop())
+        .await?;
+    let prompts = llm
+        .calls()
+        .into_iter()
+        .filter(|call| call.schema_name == "next_move")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    let next = &prompts[1].user;
+    assert!(!next.contains("LaterUploader"), "{next}");
+    assert!(
+        next.contains("\"Test.Show.S01E01.1080p.WEB-DL.H264-[uploader]"),
+        "{next}"
+    );
+    assert!(next.contains("Already have: [1]"), "{next}");
+    assert!(
+        next.contains("read as TV: the request names an episode"),
+        "{next}"
+    );
+    let initial = &prompts[0].user;
+    assert!(
+        initial.lines().any(|line| line.contains("test show s01e01")
+            && line.contains("found 1 kept 1")
+            && line.contains("\"resolution\":1080")),
+        "{initial}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn widening_an_episode_cap_keeps_the_first_move_page_for_signing_and_retry() -> TestResult {
+    use usenaut_core::{get::Action, ladder::Provenance, prefs::Bar};
+    let mut first = fixture_page("season-babylon5-s05-p1.json")?;
+    let row = first.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Test.Show.S01E01.1080p.WEB-DL.H264-Alpha".into();
+    row.hash = "above-starting-cap".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 4 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(2700);
+    let mut lower = row.clone();
+    lower.name = "Test.Show.S01E01.720p.WEB-DL.H264-Beta".into();
+    lower.hash = "within-starting-cap".into();
+    lower.xres = Some(1280);
+    lower.yres = Some(720);
+    lower.raw_size /= 2;
+    let mut blocked = row.clone();
+    blocked.hash = "wrong-language".into();
+    blocked.alangs = Some(vec!["jpn".into()]);
+    first.rows.truncate(1);
+    first.rows.extend([lower, blocked]);
+    let mut duplicate = first.clone();
+    duplicate.rows.truncate(1);
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01", first),
+        ("test show season 1", duplicate),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "request" => Ok(
+            json!({"kind":"Episode","title":"test show","latest_season":false,
+            "overrides":{"max_resolution":"720p","max_size_gb":null,"exclude_resolutions":[],"bar":null}}),
+        ),
+        "next_move" => Ok(json!({
+            "move": if call.user.contains("moves left: 1") { "stop" } else { "m1" },
+            "reason":"try the next form"
+        })),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let transport = Arc::new(FakeTransport::failing(vec![CoreError::AuthOrStaleSig]));
+    let mut r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search.clone(),
+        transport.clone(),
+        "[behaviour]\nmax_agent_steps=3",
+        Some(llm),
+    )?;
+    r.app = r.app.with_bar(Some(Bar::P2160));
+    let mut session = r
+        .app
+        .start_get(
+            "test show s01e01 but max 720p",
+            Authorisation::Asked,
+            noop(),
+        )
+        .await?
+        .into_session()?;
+    assert_eq!(session.shortlist.len(), 1, "{:?}", search.queries());
+    assert_eq!(
+        session.shortlist[0].candidate.row.hash,
+        "within-starting-cap"
+    );
+    r.app
+        .act(&mut session, Action::Refine("max 1080p".into()), noop())
+        .await?;
+    assert_eq!(session.shortlist.len(), 2);
+    let index = session
+        .shortlist
+        .iter()
+        .position(|row| row.candidate.row.hash == "above-starting-cap")
+        .ok_or("wider cap did not restore the 1080p release")?;
+    assert!(matches!(
+        session.provenance(index),
+        Some(Provenance::Inkling { step: 1, query }) if query == "test show s01"
+    ));
+    assert_eq!(transport.fetches(), 0);
+    r.app.act(&mut session, Action::Pick(index), noop()).await?;
+    assert_eq!(
+        search.queries(),
+        [
+            "test show s01e01",
+            "test show s01",
+            "test show season 1",
+            "test show s01"
+        ]
+    );
+    let urls = transport
+        .seen()
+        .into_iter()
+        .map(|seen| seen.url)
+        .collect::<Vec<_>>();
+    assert_eq!(urls.len(), 2);
+    assert!(urls[0].contains("SIGSENTINEL-2"));
+    assert!(urls[1].contains("SIGSENTINEL-4"));
     Ok(())
 }

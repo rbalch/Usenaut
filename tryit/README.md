@@ -51,8 +51,15 @@ Kontrast, and the listing shows a separate reason beneath each. Add
 `--plan-order-delay-ms 1600` to see Inkling's progress before the season screen opens.
 Quit the screen with `q` to skip the download.
 
+For the search-loop walkthrough, use `[llm.next_move]` and the shipped
+`max_agent_steps = 3`. The fixture responds in script order. Send
+`POST /__reset` on the fixture port before each run. At 140×38, wait for an
+INKLING panel with a completed move and active sonar before capturing it.
+The sample-only Rick and Morty season 1 stops at the cap. No download is needed.
+
 The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
-`search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
+`search-<slug>.json`. Episode lists and alternate names come from
+`show-<id>-episodes.json` and `show-<id>-akas.json`, from
 `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
 Try-it config points `[metadata] tvmaze_base_url` at it. A missing show search
 returns an empty list. An unknown show ID returns 404. The Rick and Morty episode
@@ -151,3 +158,10 @@ meets the bar, the step is silent; with `--llm off` it prints `step r skipped: L
     # → step r rescue: read 4 names, <k> changed rank, none meets 2160p
     ./target/debug/usenaut get --no-llm "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep -c '^step r'
     # → 0
+
+### Inkling pick consent
+
+Run `nix develop --command bash tryit/check-inkling-consent.sh` from the repo root.
+The check starts its own fixture server on port 8765. Pass a different port when that port
+is in use. It tests both season and episode picks, including keys sent during search and
+Ctrl-C. It prints the scratch directory with terminal captures and the fixture downloads.

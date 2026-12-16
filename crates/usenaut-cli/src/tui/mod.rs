@@ -6,6 +6,7 @@ pub mod detail;
 pub mod dialog;
 pub mod dig;
 pub mod dropped;
+pub mod inkling;
 pub mod input;
 pub mod progress;
 pub mod season;

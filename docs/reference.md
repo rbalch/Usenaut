@@ -12,12 +12,19 @@ a config key or a limit on the LLM updates this file in the same PR.
 - **Every pick is explained.** Scoring is additive, so the breakdown is the reason.
 - **Hard limits run first.** Blocked sources, size caps, required English audio and the rest
   are a deterministic filter. Nothing after it, the LLM included, brings a dropped release back.
-- **The local LLM advises. It never decides and never supplies facts.** It may:
+- **The local LLM advises and chooses from search moves built by Usenaut.** It may:
   - re-order a near-tie and say why, and flag a release that looks fake or spam;
   - re-order close season plans and say why;
   - parse your wording into a request;
   - turn a sentence about your taste into a proposed edit;
-  - suggest search phrases;
+  - suggest phrases in the existing film ladder;
+  - pick a move from a menu built from known titles and search results when the first pass finds
+    nothing that meets the bar. The search loop never accepts model-written queries or facts, and
+    never overrides a hard limit. `behaviour.max_agent_steps` defaults to 8. Set it to 0 or use
+    `--no-dig` to skip the loop. A bare show opens its series screen, then a chosen season can dig.
+    The model sees what each query found, the releases already in history when available, and
+    sample filenames with known uploader names removed. Archive routes can add volumes to the
+    same set. Each volume keeps its first search as its download source.
   - during season matching, sort up to 50 uploader names into throwaway ones;
   - read release names the parser could not, only when nothing meets the quality bar, up to
     twice `max_choices` of them.
@@ -25,7 +32,8 @@ a config key or a limit on the LLM updates this file in the same PR.
   Titles, years and runtimes come from TMDB and TVmaze. When the LLM is unreachable, Usenaut
   says so and ranks by rules alone.
 - **Nothing downloads without your yes.** `on_clear_winner` is `"ask"` by default. Set to
-  `"auto"`, it takes only a clear winner that meets the quality bar.
+  `"auto"`, it takes only a clear winner that meets the quality bar. In the full-screen search,
+  Ctrl-C cancels. Pick keys take effect once the shortlist or plans are visible.
 - **Credentials stay in one place.** One loader reads them. They never reach logs, errors,
   CLI output or LLM prompts.
 - **Release names are data, not instructions.** Easynews metadata is untrusted input,
