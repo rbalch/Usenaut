@@ -1,6 +1,7 @@
 //! One module per command.
 
 pub mod doctor;
+pub(super) mod front;
 pub mod get;
 pub mod indexer;
 pub mod llm;

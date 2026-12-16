@@ -52,6 +52,9 @@ usenaut-cli = { workspace = true }
 usenaut-mcp = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
 

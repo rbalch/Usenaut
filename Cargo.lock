@@ -3185,6 +3185,7 @@ dependencies = [
 name = "usenaut"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "tokio",
  "usenaut-cli",
  "usenaut-core",

@@ -43,7 +43,7 @@ const TICK: Duration = Duration::from_millis(50);
 
 /// What `get` searches for.
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Kind {
+pub(super) enum Kind {
     /// Video files, as they are.
     Video,
     /// RAR sets: downloaded, unpacked, and the volumes removed. Movies only.
@@ -54,38 +54,38 @@ enum Kind {
 pub struct Args {
     /// What to get, for example `dune part two`.
     #[arg(required = true, num_args = 1..)]
-    text: Vec<String>,
+    pub(super) text: Vec<String>,
     /// Download this row of the shortlist without asking.
     #[arg(long, value_name = "N")]
-    pick: Option<usize>,
+    pub(super) pick: Option<usize>,
     /// Download #1 without asking, when `on_clear_winner = "auto"` and it is a clear winner.
     #[arg(long)]
-    yes: bool,
+    pub(super) yes: bool,
     /// Cap the download rate for this run, for example `5MB/s`; replaces `bandwidth_limit`.
     #[arg(long, value_name = "RATE")]
-    limit_rate: Option<String>,
+    pub(super) limit_rate: Option<String>,
     /// Fetch again something history says was already downloaded.
     #[arg(long)]
-    redownload: bool,
+    pub(super) redownload: bool,
     /// Do not ask the LLM: parse the request and rank by the rules alone.
     #[arg(long)]
-    no_llm: bool,
+    pub(super) no_llm: bool,
     /// The quality bar to report against: 2160p, 1080p or 720p. Beats "in 4k" in the request;
     /// a season is planned as before.
     #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
-    bar: Option<Bar>,
+    pub(super) bar: Option<Bar>,
     /// What to search for: `video` files (the default) or RAR sets (`archive`), which are
     /// downloaded and unpacked; movies only.
     #[arg(long = "type", value_enum, default_value_t = Kind::Video)]
-    kind: Kind,
+    pub(super) kind: Kind,
     /// Search the film's own title only: do not try its other titles, the LLM's phrases or RAR
     /// sets when it is not found.
     #[arg(long)]
-    no_dig: bool,
+    pub(super) no_dig: bool,
     /// Always ask with the numbered prompt, even on a terminal that could show the full-screen
     /// table.
     #[arg(long)]
-    plain: bool,
+    pub(super) plain: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
@@ -543,7 +543,7 @@ async fn drive_season(
         return Err(Stop::failed(why));
     }
     if !on_screen {
-        write_plans(&season, out);
+        let _ = write_plans(&season, false, out);
     }
     if args.yes && args.pick.is_none() {
         let _ = writeln!(
@@ -699,11 +699,21 @@ fn season_exit(report: &SeasonReport) -> Result<(), Stop> {
 }
 
 /// The plans, numbered, as the rows of a shortlist are.
-fn write_plans(season: &SeasonSession, out: &mut dyn Write) {
+pub(super) fn write_plans(
+    season: &SeasonSession,
+    explain: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
     for (i, plan) in season.plans.iter().enumerate() {
         let notes = plan_notes(plan.already_have.len(), plan.missing.len());
-        let _ = writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary));
+        writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary))?;
+        if explain {
+            for line in season.explain(i) {
+                writeln!(out, "      {}", printable(&line))?;
+            }
+        }
     }
+    Ok(())
 }
 
 /// What a plan line says besides its summary: `  [3 already have, 1 missing]`, or nothing.
@@ -1308,7 +1318,7 @@ fn finish(session: &Session, out: &mut dyn Write) -> Result<(), Stop> {
 }
 
 fn write_banners(session: &Session, out: &mut dyn Write) {
-    for banner in &session.banners {
+    for banner in session.listing().lead.iter().chain(&session.banners) {
         let _ = writeln!(out, "{}", printable(banner));
     }
 }
@@ -1641,7 +1651,13 @@ pub fn shortlist_model(
     crate::tui::ShortlistModel {
         rows,
         preselected: session.preselected,
-        banners: session.banners.iter().map(|b| printable(b)).collect(),
+        banners: session
+            .listing()
+            .lead
+            .iter()
+            .chain(&session.banners)
+            .map(|b| printable(b))
+            .collect(),
         report: report.lines().iter().map(|l| printable(l)).collect(),
         dig: dig_model(session),
         status: status.map(|s| printable(&s)),
