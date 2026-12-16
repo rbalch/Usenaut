@@ -1,0 +1,38 @@
+[1m[38;5;2m ◢ USENAUT [0m[38;5;8m"rick and morty s01" · inkling is digging[39m                                                    [38;5;8mstep 5 of at most 8 · 0 meet 1080p
+╭[1m RULES · first pass [0m[38;5;8m──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│TVmaze [39mRick and Morty (2013) · s01 · 11 episodes                                                                                          [38;5;8m│
+│search [39m"rick and morty s01"  133 rows · 0 kept [38;5;8m(129 samples, 3 wrong season, 1 other show)[39m                                                [38;5;8m│
+│[38;5;3mnothing meets your bar: handing over to inkling[39m                                                                                           [38;5;8m│
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[38;5;6m╭[1m INKLING [0m[38;5;6m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│[38;5;8m  1 [1m[38;5;6msearch    [0m"rick and morty season 1"                           [38;5;1m0 kept · 41 samples[39m                                                     [38;5;6m│
+│[38;5;8m      why: spelled-out seasons are common for older posts[39m                                                                                 [38;5;6m│
+│[38;5;8m  2 [1m[38;5;6msearch    [0m"rick.and.morty.s01e01"                             [38;5;1m0 kept · 12 samples[39m                                                     [38;5;6m│
+│[38;5;8m      why: one episode by its scene name, in case season packs were removed[39m                                                               [38;5;6m│
+│[38;5;8m  3 [1m[38;5;6mtvmaze    [0mother names of Rick and Morty                       [38;5;2mRick & Morty, Рик и Морти[39m                                               [38;5;6m│
+│[38;5;8m  4 [1m[38;5;6msearch    [0m"rick & morty s01"                                  [38;5;1m0 kept[39m                                                                  [38;5;6m│
+│[38;5;8m  5 [1m[38;5;6msearch    [0m"rick and morty" (whole show)                       [38;5;3ms08 1 · s09 3 · s01–s07 none[39m                                            [38;5;6m│
+│[38;5;8m      why: is the whole show gone, or only season 1?[39m                                                                                      [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[1m  ⠹ inkling[0m[38;5;8m · [39mdeciding: is season 1 gone, or worth one more search?[38;5;8m · 7 s[39m                                                                 [38;5;6m│
+│     ▰▰▰▰▰▰▱▱▱▱  usually ~11 s[39m                                                                                                            [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+│[39m                                                                                                                                          [38;5;6m│
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[39m [1m[38;5;2mq[0m[38;5;8m stop digging   [1m[38;5;2mesc[0m[38;5;8m stop and show what was found   [39m
