@@ -113,6 +113,15 @@ canned answers in a file of its own. Any `[llm.<name>]` table answers the schema
 2160p"`: one `remove` op for `"2160p"` in `quality.resolutions`, summarised as `stop preferring 2160p`. Start the server with
 `--routes tryit/routes.toml --routes tryit/prefs-llm.toml`. Work on a copy of the config, since `prefs` writes the file.
 
+## The series screen
+
+With `USENAUT_TMDB_API_KEY=tryit` and the server running at `--scale 1000`,
+run `usenaut --pick 1 --no-llm "rick and morty s09"` to seed the isolated
+fixture history. Then run `usenaut --list --no-llm "rick and morty"`.
+The first seven seasons show `samples only`, season 8 has one release, and
+season 9 reports `you have all 3`. Open the bare show in a terminal and
+press Enter on season 9 to see its plans. Press q to return to the series.
+
 ## Driving the full-screen UI (tmux)
 
 `usenaut get` on a terminal opens a full-screen table, so a Try it for it needs a terminal. `tmux` is in the devShell:

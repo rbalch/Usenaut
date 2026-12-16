@@ -165,6 +165,7 @@ pub(super) async fn resolve_season(
         }),
         aired: Vec::new(),
     };
+    let selection_already_checked = selected_show.is_some();
     let show = if let Some(show) = selected_show {
         show
     } else {
@@ -176,9 +177,13 @@ pub(super) async fn resolve_season(
             Err(e) => return Ok(from_the_request(Some(e))),
         }
     };
-    let seasons = match metadata.seasons(show.tvmaze_id).await {
-        Ok(seasons) => seasons,
-        Err(e) => return Ok(from_the_request(Some(e))),
+    let seasons = if selection_already_checked {
+        Vec::new()
+    } else {
+        match metadata.seasons(show.tvmaze_id).await {
+            Ok(seasons) => seasons,
+            Err(e) => return Ok(from_the_request(Some(e))),
+        }
     };
     let episodes = match metadata.episodes(show.tvmaze_id, season).await {
         Ok(episodes) => episodes,

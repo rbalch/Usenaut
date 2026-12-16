@@ -1,0 +1,293 @@
+//! The seasons available for a matched show.
+
+use std::collections::BTreeSet;
+
+use super::season::{Searching, already_have};
+use super::{Authorisation, SeasonSession, Usenaut};
+use crate::error::{Error, Result};
+use crate::history::History;
+use crate::metadata::ShowMatch;
+use crate::request::{ParsedRequest, Request, RequestKind, parse_request};
+
+const SERIES_CONCURRENCY: usize = 3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeasonRow {
+    pub season: u32,
+    pub aired: u32,
+    pub found: u32,
+    pub best: Option<u16>,
+    pub have: u32,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeriesSession {
+    pub show: ShowMatch,
+    pub rows: Vec<SeasonRow>,
+    pub searched: Vec<String>,
+    pub reason: String,
+    pub banners: Vec<String>,
+    text: String,
+    parsed: ParsedRequest,
+}
+
+impl SeriesSession {
+    pub fn new(show: ShowMatch, reason: String) -> Self {
+        let text = show.name.clone();
+        Self {
+            show,
+            rows: Vec::new(),
+            searched: Vec::new(),
+            reason,
+            banners: Vec::new(),
+            parsed: ParsedRequest {
+                request: parse_request(&text),
+                latest_season: false,
+                degraded: None,
+                ignored_clause: None,
+                notes: Vec::new(),
+            },
+            text,
+        }
+    }
+
+    pub fn ignored_clause(&self) -> Option<&str> {
+        self.parsed.ignored_clause.as_deref()
+    }
+
+    pub fn searched_line(&self) -> Option<String> {
+        let first = self.searched.first()?;
+        let last = self.rows.last()?.season;
+        Some(format!(
+            "searched each season once: \"{first}\" … \"s{last:02}\""
+        ))
+    }
+}
+
+fn season_request(series: &SeriesSession, season: u32) -> Request {
+    Request {
+        title: series.show.name.clone(),
+        kind: RequestKind::Season,
+        season: Some(season),
+        episodes: Vec::new(),
+        ..series.parsed.request.clone()
+    }
+}
+
+impl Usenaut {
+    pub async fn start_series(&self, show: &ShowMatch, reason: String) -> Result<SeriesSession> {
+        self.scan_series(SeriesSession::new(show.clone(), reason))
+            .await
+    }
+
+    pub(super) async fn series_with_request(
+        &self,
+        show: ShowMatch,
+        reason: String,
+        text: String,
+        parsed: ParsedRequest,
+    ) -> Result<SeriesSession> {
+        let mut series = SeriesSession::new(show, reason);
+        series.text = text;
+        series.banners = crate::llm::banners(&parsed, None);
+        series.parsed = parsed;
+        self.scan_series(series).await
+    }
+
+    async fn scan_series(&self, mut series: SeriesSession) -> Result<SeriesSession> {
+        let seasons = self.deps.metadata.seasons(series.show.tvmaze_id).await?;
+        let listed = if self.history.is_some() {
+            Ok(None)
+        } else {
+            self.series_history_dir
+                .as_deref()
+                .map_or(Ok(None), History::open_existing)
+        };
+        let listed = match listed {
+            Ok(history) => history,
+            Err(error) => {
+                series.banners.push(format!("history unavailable: {error}"));
+                None
+            }
+        };
+        let history = self.history.as_ref().or(listed.as_ref());
+        // Work in small batches. Each future owns one season's metadata and all its pages.
+        for batch in seasons.chunks(SERIES_CONCURRENCY) {
+            let scan = |index: usize| {
+                let season = batch.get(index).copied();
+                let series = &series;
+                async move {
+                    match season {
+                        Some(season) => self.scan_season(series, history, season).await.map(Some),
+                        None => Ok(None),
+                    }
+                }
+            };
+            let (first, second, third) = tokio::join!(scan(0), scan(1), scan(2));
+            for outcome in [first?, second?, third?].into_iter().flatten() {
+                let (row, query, warning) = outcome;
+                if let Some(warning) = warning
+                    && !series.banners.contains(&warning)
+                {
+                    series.banners.push(warning);
+                }
+                series.searched.push(query);
+                series.rows.push(row);
+            }
+        }
+        if series.rows.iter().all(|row| row.aired == 0) {
+            return Err(Error::Unsupported {
+                what: format!("{}: no season has aired yet", series.show.name),
+            });
+        }
+        Ok(series)
+    }
+
+    async fn scan_season(
+        &self,
+        series: &SeriesSession,
+        history: Option<&History>,
+        season: u32,
+    ) -> Result<(SeasonRow, String, Option<String>)> {
+        let episodes = self
+            .deps
+            .metadata
+            .episodes(series.show.tvmaze_id, season)
+            .await?;
+        let aired: Vec<_> = episodes
+            .iter()
+            .filter(|ep| ep.aired)
+            .map(|ep| ep.number)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let runtime = episodes
+            .iter()
+            .filter(|ep| ep.aired)
+            .filter_map(|ep| ep.runtime_mins)
+            .min();
+        let (have, warning) = match history.map(|h| {
+            already_have(
+                h,
+                &series.show.name,
+                series.show.premiered_year,
+                season,
+                &aired,
+            )
+        }) {
+            Some(Ok(have)) => (have, None),
+            Some(Err(warning)) => (Vec::new(), Some(format!("history unavailable: {warning}"))),
+            None => (Vec::new(), None),
+        };
+        let query = format!("{} s{season:02}", series.show.name);
+        let mut search = Searching::new(self, season_request(series, season), runtime, season);
+        let mut row = SeasonRow {
+            season,
+            aired: count(aired.len()),
+            found: 0,
+            best: None,
+            have: count(have.len()),
+            note: "search failed".to_owned(),
+        };
+        if search.run(&query, None).await.is_ok() {
+            for (episode, rows) in &search.by_episode {
+                if aired.binary_search(episode).is_err() {
+                    search.unmapped_kept += rows.len();
+                }
+            }
+            let top: Vec<_> = aired
+                .iter()
+                .filter_map(|episode| {
+                    search
+                        .by_episode
+                        .get(episode)?
+                        .first()
+                        .map(|row| (episode, &row.candidate))
+                })
+                .collect();
+            row.found = count(top.len());
+            row.best = top
+                .iter()
+                .filter_map(|(_, candidate)| candidate.resolution)
+                .max();
+            row.note = if !top.is_empty() && top.iter().all(|(episode, _)| have.contains(episode)) {
+                format!("you have all {}", row.found)
+            } else if search.by_episode.is_empty()
+                && search.unmapped_kept == 0
+                && search
+                    .dropped
+                    .iter()
+                    .any(|d| d.reasons.iter().any(|r| r == "sample"))
+                && search.dropped.iter().all(|d| {
+                    d.reasons
+                        .iter()
+                        .any(|r| matches!(r.as_str(), "sample" | "wrong episode" | "wrong season"))
+                })
+            {
+                "samples only".to_owned()
+            } else if search.rows == 0 {
+                "nothing found".to_owned()
+            } else if top.is_empty() && search.unmapped_kept > 0 {
+                "kept rows, none a single episode".to_owned()
+            } else if top.is_empty() {
+                "nothing kept".to_owned()
+            } else {
+                let size: f64 = top.iter().map(|(_, candidate)| candidate.size_gib).sum();
+                let mut langs = Vec::new();
+                for (_, candidate) in top {
+                    for lang in candidate.audio_langs.iter().flatten() {
+                        if !langs.contains(&lang) {
+                            langs.push(lang);
+                        }
+                    }
+                }
+                let text = format!("{size:.1} GiB");
+                if langs.is_empty() {
+                    text
+                } else {
+                    format!(
+                        "{text} · {}",
+                        langs
+                            .into_iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            };
+        }
+        Ok((row, query, warning))
+    }
+
+    pub async fn open_series_season(
+        &self,
+        series: &SeriesSession,
+        season: u32,
+    ) -> Result<SeasonSession> {
+        if !series.rows.iter().any(|row| row.season == season) {
+            return Err(Error::Unsupported {
+                what: format!("no season {season} in {}", series.show.name),
+            });
+        }
+        let parsed = ParsedRequest {
+            request: season_request(series, season),
+            ..series.parsed.clone()
+        };
+        let mut opened = self
+            .start_season(
+                &series.text,
+                Authorisation::Asked,
+                parsed,
+                self.session_llm(),
+                Some(series.show.clone()),
+            )
+            .await?;
+        opened.reading_reason = Some(series.reason.clone());
+        Ok(opened)
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}

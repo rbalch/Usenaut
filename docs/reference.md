@@ -250,8 +250,8 @@ you overrode the winner, and the score breakdown.
 
 | Command | What it does |
 |---|---|
-| `usenaut "<text>"`, `usenaut get "<text>"` | Search and open the shortlist or season plans. Without a terminal, pass `--pick N` or use `--yes` with `on_clear_winner = "auto"` and a clear winner that meets the bar. If `--yes` does not apply, Usenaut says why and still offers the shortlist. |
-| `usenaut --list "<text>"`, `usenaut search "<text>"` | Print the full ranking or the season plans and their explanations. `--why` adds score breakdowns and source queries. `--dropped` lists filtered rows and reasons. `--raw` and `--type audio` print rows as found. Lists never prompt or download. |
+| `usenaut "<text>"`, `usenaut get "<text>"` | Search and open the shortlist, season plans or series screen. Without a terminal, pass `--pick N` or use `--yes` with `on_clear_winner = "auto"` and a clear winner that meets the bar. If `--yes` does not apply, Usenaut says why and still offers the shortlist. |
+| `usenaut --list "<text>"`, `usenaut search "<text>"` | Print the full ranking, season plans and explanations, or the seasons of a whole show. `--why` adds score breakdowns and source queries. `--dropped` lists filtered rows and reasons. `--raw` and `--type audio` print rows as found. Lists never prompt or download. |
 | `usenaut doctor` | Check secrets, config, prefs, download directories and optional TMDB and NZBGeek keys. Exit non-zero on failure. `--live` searches Easynews and NZBGeek once each and probes the LLM. |
 | `usenaut parse` | Run the release-name parser without network calls. |
 
@@ -262,14 +262,19 @@ sister-episode searches keep their three-page limit in all forms.
 For a bare video title, Usenaut asks TVmaze and TMDB at the same time. The first
 exact TV show match wins over an unreleased film. The first released exact film
 match wins when TVmaze has no matching show. When both fit, Usenaut uses the film
-and says so. A show opens its latest aired season. A season or episode marker
-keeps its explicit meaning.
+and says so. A whole show opens a series screen with one row per aired season.
+Each row counts aired episodes with a release and reports their best resolution.
+The screen opens on the latest season with a release. Enter opens that season’s
+plans, and quitting the plans returns to the series. To use `--pick` or `--yes`,
+name a season explicitly. A season or episode marker keeps its explicit meaning.
 
 The reading appears before other notices in the list, plain prompt and screens.
 When neither service can name a match, Usenaut keeps the original routing.
 It searches the original film title once and can still look up a different
 title suggested after an empty TMDB result. Raw and audio listings bypass this
-classification.
+classification. When listing a whole show, Usenaut can read an existing history
+database to show episodes already owned. It opens the database read-only and
+runs no schema changes. A missing database leaves those counts at zero.
 
 Running `usenaut` alone gives clap's missing `TEXT` error. A subcommand name takes
 precedence over request text. `usenaut doctor` runs the health check, and

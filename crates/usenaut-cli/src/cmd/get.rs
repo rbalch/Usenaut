@@ -418,8 +418,16 @@ async fn drive(
         .await;
     let mut session = match started.map_err(Stop::from_error)? {
         Started::Single(session) => *session,
+        Started::Series(series) => {
+            return drive_series(app, args, ctx, &series, input, out, err).await;
+        }
         Started::Season(season) => {
-            return drive_season(app, args, ctx, *season, input, out, err).await;
+            let why = season.failure.clone();
+            return match drive_season(app, args, ctx, *season, input, out, err).await? {
+                SeasonEnd::Picked(report) => season_exit(&report),
+                SeasonEnd::Skipped => Ok(()),
+                SeasonEnd::NoPlans => Err(Stop::failed(why.as_deref().unwrap_or("no results"))),
+            };
         }
     };
     ctx.note_session(&session, err);
@@ -524,6 +532,152 @@ async fn drive(
 
 /// A season: show the plans, take a pick (never `--yes`: a season is not fetched at once),
 /// download that plan and report each episode.
+enum SeasonEnd {
+    Picked(SeasonReport),
+    Skipped,
+    NoPlans,
+}
+
+pub(super) fn write_series(
+    series: &usenaut_core::get::SeriesSession,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", printable(&series.reason))?;
+    for banner in &series.banners {
+        writeln!(out, "{}", printable(banner))?;
+    }
+    for row in &series.rows {
+        let best = row
+            .best
+            .map_or_else(|| "—".to_owned(), |best| format!("{best}p"));
+        let coverage = format!("{}/{}", row.found, row.aired);
+        writeln!(
+            out,
+            "s{:02}  {:>3}  {coverage:>5}  {best:<5}  {}",
+            row.season,
+            row.aired,
+            printable(&row.note)
+        )?;
+    }
+    if let Some(line) = series.searched_line() {
+        writeln!(out, "{}", printable(&line))?;
+    }
+    Ok(())
+}
+
+async fn drive_series(
+    app: &Usenaut,
+    args: &Args,
+    ctx: &Ctx,
+    series: &usenaut_core::get::SeriesSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Stop> {
+    if args.pick.is_some() || args.yes {
+        return Err(Stop::usage(format!(
+            "pick a season first: usenaut \"{} sNN\"",
+            printable(&series.show.name)
+        )));
+    }
+    if args.no_llm
+        && let Some(clause) = series.ignored_clause()
+    {
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
+    let on_screen = ctx.screen && !args.plain;
+    if !on_screen {
+        write_series(series, out).map_err(|e| Stop::failed(format!("cannot write output: {e}")))?;
+        if !ctx.input_is_tty {
+            return Err(Stop::usage(REFUSAL));
+        }
+    }
+    let model = crate::tui::series::SeriesModel::from_series(series, &ctx.typed);
+    let mut selected = model.opening();
+    let mut banner = None;
+    loop {
+        let choice = if on_screen {
+            choose_series_on_screen(&model, &mut selected, banner.as_deref())?
+        } else {
+            choose_series_plain(series, input, out, err)?
+        };
+        let Some(n) = choice else {
+            return Ok(());
+        };
+        let season = ctx
+            .ask
+            .during(err, app.open_series_season(series, n))
+            .await
+            .map_err(Stop::from_error)?;
+        match drive_season(app, args, ctx, season, input, out, err).await? {
+            SeasonEnd::NoPlans => {
+                let message = format!("s{n:02}: nothing to plan");
+                if !on_screen {
+                    let _ = writeln!(out, "{message}");
+                }
+                banner = Some(message);
+            }
+            SeasonEnd::Skipped => banner = None,
+            SeasonEnd::Picked(report) => return season_exit(&report),
+        }
+    }
+}
+
+fn choose_series_plain(
+    series: &usenaut_core::get::SeriesSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Option<u32>, Stop> {
+    loop {
+        let _ = write!(out, "season? (number, or q) ");
+        let _ = out.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+        if read == 0 || line.trim() == "q" {
+            return Ok(None);
+        }
+        if let Ok(n) = line.trim().parse::<u32>()
+            && series.rows.iter().any(|row| row.season == n)
+        {
+            return Ok(Some(n));
+        }
+        let _ = writeln!(
+            err,
+            "usenaut: {} is not a season choice",
+            printable(line.trim())
+        );
+    }
+}
+
+fn choose_series_on_screen(
+    model: &crate::tui::series::SeriesModel,
+    selected: &mut usize,
+    banner: Option<&str>,
+) -> Result<Option<u32>, Stop> {
+    use crate::tui::series::{SeriesOutcome, on_series_key, render_series};
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+    let (mut terminal, _screen) = enter_screen()?;
+    loop {
+        terminal
+            .draw(|frame| render_series(frame, model, *selected, banner))
+            .map_err(on_terminal)?;
+        if let Event::Key(key) = event::read().map_err(on_terminal)?
+            && key.kind != KeyEventKind::Release
+        {
+            match on_series_key(model, *selected, key) {
+                SeriesOutcome::Move(to) => *selected = to,
+                SeriesOutcome::Open(n) => return Ok(Some(n)),
+                SeriesOutcome::Quit => return Ok(None),
+                SeriesOutcome::Ignored => {}
+            }
+        }
+    }
+}
+
 async fn drive_season(
     app: &Usenaut,
     args: &Args,
@@ -532,7 +686,7 @@ async fn drive_season(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(), Stop> {
+) -> Result<SeasonEnd, Stop> {
     // The same gate as the shortlist's: the plans and banners then live on the screen only.
     let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     if let Some(reason) = &season.history_warning {
@@ -554,8 +708,7 @@ async fn drive_season(
         }
     }
     if season.plans.is_empty() {
-        let why = season.failure.as_deref().unwrap_or("no results");
-        return Err(Stop::failed(why));
+        return Ok(SeasonEnd::NoPlans);
     }
     if !on_screen {
         let _ = write_plans(&season, false, out);
@@ -583,7 +736,7 @@ async fn drive_season(
             }
             None => {
                 let _ = writeln!(out, "skipped");
-                return Ok(());
+                return Ok(SeasonEnd::Skipped);
             }
         },
         None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
@@ -591,7 +744,7 @@ async fn drive_season(
             Some(chosen) => chosen,
             None => {
                 let _ = writeln!(out, "skipped");
-                return Ok(());
+                return Ok(SeasonEnd::Skipped);
             }
         },
     };
@@ -637,7 +790,7 @@ async fn drive_season(
     for line in report.lines() {
         let _ = writeln!(out, "{}", printable(&line));
     }
-    season_exit(&report)
+    Ok(SeasonEnd::Picked(report))
 }
 
 /// Show the season's plans full-screen and return the plan picked with the screen still up for

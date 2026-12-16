@@ -28,7 +28,7 @@ use crate::llm::{
 };
 use crate::metadata::METADATA_UNAVAILABLE_BANNER;
 use crate::prefs::TvPrefs;
-use crate::rank::{Candidate, Scored, rank_for_episode};
+use crate::rank::{Candidate, Dropped, Scored, rank_for_episode};
 use crate::request::{ParsedRequest, Request};
 
 /// One episode of a plan and the file that fills it.
@@ -847,17 +847,7 @@ impl Usenaut {
         ranking_request.episodes.clear();
         let runtime = resolved.episode.runtime_mins;
 
-        let mut search = Searching {
-            app: self,
-            request: ranking_request,
-            runtime,
-            season,
-            pages: Vec::new(),
-            page_of: HashMap::new(),
-            rows: 0,
-            by_episode: BTreeMap::new(),
-            failed: Vec::new(),
-        };
+        let mut search = Searching::new(self, ranking_request, runtime, season);
         search.run(&format!("{name} s{season:02}"), None).await?;
         let degraded = resolved.degraded;
         let aired: Vec<u32> = if degraded {
@@ -997,29 +987,38 @@ impl Usenaut {
         let Some(history) = &self.history else {
             return Vec::new();
         };
-        let mut have = Vec::new();
-        for &episode in aired {
-            match history.previous_download(
-                MediaKind::Tv,
-                &session.title,
-                session.year,
-                Some(session.season),
-                Some(episode),
-            ) {
-                Ok(Some(_)) => have.push(episode),
-                Ok(None) => {}
-                Err(e) => {
-                    session.history_warning = Some(e.to_string());
-                    break;
-                }
+        match already_have(history, &session.title, session.year, session.season, aired) {
+            Ok(have) => have,
+            Err(message) => {
+                session.history_warning = Some(message);
+                Vec::new()
             }
         }
-        have
     }
 }
 
+pub(super) fn already_have(
+    history: &history::History,
+    title: &str,
+    year: Option<u16>,
+    season: u32,
+    aired: &[u32],
+) -> std::result::Result<Vec<u32>, String> {
+    let mut have = Vec::new();
+    for &episode in aired {
+        if history
+            .previous_download(MediaKind::Tv, title, year, Some(season), Some(episode))
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            have.push(episode);
+        }
+    }
+    Ok(have)
+}
+
 /// The searches of one season so far.
-struct Searching<'a> {
+pub(super) struct Searching<'a> {
     app: &'a Usenaut,
     /// The season's request, titled with the show's own name.
     request: Request,
@@ -1028,17 +1027,40 @@ struct Searching<'a> {
     pages: Vec<FoundPage>,
     page_of: HashMap<String, usize>,
     /// Rows of every page, before any filter.
-    rows: usize,
+    pub(super) rows: usize,
+    pub(super) dropped: Vec<Dropped>,
+    pub(super) unmapped_kept: usize,
     /// What passed the filter, by episode.
-    by_episode: BTreeMap<u32, Vec<Scored>>,
+    pub(super) by_episode: BTreeMap<u32, Vec<Scored>>,
     /// A banner for each gap query that failed.
     failed: Vec<String>,
 }
 
-impl Searching<'_> {
+impl<'a> Searching<'a> {
+    pub(super) fn new(
+        app: &'a Usenaut,
+        request: Request,
+        runtime: Option<u32>,
+        season: u32,
+    ) -> Self {
+        Self {
+            app,
+            request,
+            runtime,
+            season,
+            pages: Vec::new(),
+            page_of: HashMap::new(),
+            rows: 0,
+            dropped: Vec::new(),
+            unmapped_kept: 0,
+            by_episode: BTreeMap::new(),
+            failed: Vec::new(),
+        }
+    }
+
     /// Run `query`, rank what it found, and add the rows of the season (or of the episode
     /// `only`) to `by_episode`.
-    async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
+    pub(super) async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
         let app = self.app;
         let page = search_all(
             &*app.deps.search,
@@ -1055,9 +1077,11 @@ impl Searching<'_> {
             self.runtime,
         );
         let at = self.pages.len();
+        self.dropped.extend(ranking.dropped);
         for scored in ranking.candidates {
             let parsed = &scored.candidate.parsed;
             let [episode] = parsed.episodes.as_slice() else {
+                self.unmapped_kept += 1;
                 continue;
             };
             if parsed.season == Some(self.season) && only.is_none_or(|n| n == *episode) {

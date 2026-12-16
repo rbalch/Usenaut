@@ -156,3 +156,43 @@ file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
 [[route]]
 query = "fargo"
 file = "docs/specs/easynews-api/fixtures/search-empty.json"
+
+[[route]]
+query = "rick and morty s01"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s01-p1.json"
+
+[[route]]
+query = "rick and morty s02"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s02-p1.json"
+
+[[route]]
+query = "rick and morty s03"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s03-p1.json"
+
+[[route]]
+query = "rick and morty s04"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s04-p1.json"
+
+[[route]]
+query = "rick and morty s05"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s05-p1.json"
+
+[[route]]
+query = "rick and morty s06"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s06-p1.json"
+
+[[route]]
+query = "rick and morty s07"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s07-p1.json"
+
+[[route]]
+query = "rick and morty s08"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s08-p1.json"

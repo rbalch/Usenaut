@@ -38,6 +38,7 @@ pub struct FakeSearch {
     later: Option<SearchPage>,
     /// Pages by query, lower-cased; an unlisted query gets `empty`. Set by `by_query`.
     routes: Option<Routes>,
+    failing_query: Option<String>,
     calls: AtomicUsize,
     queries: Mutex<Vec<String>>,
 }
@@ -50,6 +51,7 @@ impl FakeSearch {
             page,
             later: None,
             routes: None,
+            failing_query: None,
             calls: AtomicUsize::new(0),
             queries: Mutex::new(Vec::new()),
         }
@@ -59,6 +61,10 @@ impl FakeSearch {
     /// an empty page (made from the first one, so at least one is needed). Every page is the
     /// only one of its query.
     pub fn by_query(pages: Vec<(&str, SearchPage)>) -> Self {
+        Self::by_query_with_failure(pages, None)
+    }
+
+    pub fn by_query_with_failure(pages: Vec<(&str, SearchPage)>, failure: Option<&str>) -> Self {
         let pages: Vec<(String, SearchPage)> = pages
             .into_iter()
             .map(|(q, mut p)| {
@@ -78,6 +84,7 @@ impl FakeSearch {
             page: empty.clone(),
             later: None,
             routes: Some(Routes { pages, empty }),
+            failing_query: failure.map(str::to_lowercase),
             calls: AtomicUsize::new(0),
             queries: Mutex::new(Vec::new()),
         }
@@ -106,6 +113,9 @@ impl SearchBackend for FakeSearch {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut queries) = self.queries.lock() {
             queries.push(q.text.clone());
+        }
+        if self.failing_query.as_deref() == Some(q.text.to_lowercase().as_str()) {
+            return Err(Error::EasynewsHttp { status: 503 });
         }
         let mut page = match (&self.routes, &self.later, n) {
             (Some(routes), ..) => {

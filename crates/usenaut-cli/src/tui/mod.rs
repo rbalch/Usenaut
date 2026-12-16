@@ -9,6 +9,7 @@ pub mod dropped;
 pub mod input;
 pub mod progress;
 pub mod season;
+pub mod series;
 pub mod shortlist;
 pub mod theme;
 pub mod thinking;
