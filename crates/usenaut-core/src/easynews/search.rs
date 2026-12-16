@@ -152,7 +152,14 @@ impl SearchBackend for HttpsSearch {
     async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
         self.throttle().await;
         let mut params: Vec<(&str, String)> = vec![
-            ("gps", search_text(&q.text)),
+            (
+                "gps",
+                if q.scene_episode {
+                    q.text.clone()
+                } else {
+                    search_text(&q.text)
+                },
+            ),
             ("fty[]", q.file_type.as_param().to_owned()),
             ("pno", q.page.to_string()),
             ("pby", q.per_page.to_string()),

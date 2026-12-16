@@ -233,6 +233,7 @@ fn run_setup(
                         Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
                         // A bare name in the results (the avi) makes the ladder ask to read it.
                         Some("name_rescue") => Some(serde_json::json!({"names": []})),
+                        Some("next_move") => Some(serde_json::json!({"move":"stop","reason":"fixture ends here"})),
                         _ => None,
                     };
                     match canned {
@@ -1872,6 +1873,7 @@ fn first_row_line(out: &str) -> Option<&str> {
     out.lines().find(|l| {
         !l.starts_with("read as")
             && !l.starts_with("metadata unavailable")
+            && !l.starts_with("inkling ")
             && !l.starts_with("step ")
     })
 }
@@ -1885,7 +1887,7 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     };
     let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
-    assert_eq!(o.llm_requests, 2, "the name rescue, then the advice");
+    assert_eq!(o.llm_requests, 3, "the name rescue, next move and advice");
     assert!(
         o.err.contains("inkling · ranking 2 close releases…"),
         "{}",
@@ -1936,7 +1938,7 @@ fn the_plain_prompt_prints_a_flagged_rows_suspicion_under_that_row_only() -> Tes
 }
 
 #[test]
-fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResult {
+fn no_llm_reports_the_fallback_without_making_a_request() -> TestResult {
     let llm = Llm::Serves {
         request: None,
         advice: Some(kebab_first()),
@@ -1949,6 +1951,14 @@ fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResu
     )?;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(o.llm_requests, 0);
+    assert_eq!(
+        o.out
+            .matches("inkling unavailable: showing what the rules found")
+            .count(),
+        1,
+        "{}",
+        o.out
+    );
     assert!(!o.out.contains("LLM"), "{}", o.out);
     assert!(
         !o.err.contains("LLM") && !o.err.contains("inkling · "),
@@ -2038,8 +2048,8 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
         o.out
     );
     assert_eq!(
-        o.llm_requests, 4,
-        "the name rescue, advice, the Refine parse, advice again"
+        o.llm_requests, 5,
+        "the name rescue, next move, advice, the Refine parse, advice again"
     );
     assert_eq!(o.out.matches("      LLM: B reason").count(), 2, "{}", o.out);
     assert!(o.out.ends_with("skipped\n"), "{}", o.out);
@@ -2159,6 +2169,7 @@ mod season {
                         let answer = match body["response_format"]["json_schema"]["name"].as_str() {
                             Some("request") => serde_json::json!({"kind":"season","title":"the bear","season":2}),
                             Some("poster_names") => serde_json::json!({"throwaway":[]}),
+                            Some("next_move") => serde_json::json!({"move":"stop","reason":"fixture ends here"}),
                             Some("plan_order") => serde_json::json!({"order":[
                                 {"id":"p2","reason":"canned: ivy\r\n\u{1b}\u{202e}"},
                                 {"id":"p1","reason":"canned: kontrast"}

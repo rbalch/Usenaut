@@ -190,6 +190,13 @@ fn execute(
             for step in session.steps() {
                 writeln!(out, "{}", printable(&step.line(report.bar))).map_err(io_err)?;
             }
+            get::write_agent(
+                &[],
+                &session.agent_steps,
+                session.agent_banner.as_deref(),
+                out,
+            )
+            .map_err(io_err)?;
             if let Some(line) = listing.after_steps {
                 writeln!(out, "{}", printable(line)).map_err(io_err)?;
             }
@@ -210,7 +217,14 @@ fn execute(
                 )
                 .map_err(io_err)?;
             }
-            get::write_plans(&season, true, out).map_err(io_err)
+            get::write_plans(&season, true, out).map_err(io_err)?;
+            get::write_agent(
+                &season.agent_rules,
+                &season.agent_steps,
+                season.agent_banner.as_deref(),
+                out,
+            )
+            .map_err(io_err)
         }
     }
 }
@@ -253,7 +267,7 @@ fn print_ranking(
         }
         if args.why {
             write_breakdown(scored, out)?;
-            if let Some(how) = listing.climb.and_then(|c| c.provenance.get(hash)) {
+            if let Some(how) = listing.provenance(hash) {
                 let queries = match how {
                     Provenance::Archive { queries } => queries
                         .iter()

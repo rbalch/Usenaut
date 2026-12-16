@@ -280,6 +280,12 @@ fn editable_values(config_dir: &Path) -> Vec<(String, Value)> {
             .into(),
     ));
     keys.push((
+        "behaviour.max_agent_steps".to_owned(),
+        i64::try_from(behaviour.max_agent_steps)
+            .unwrap_or(i64::MAX)
+            .into(),
+    ));
+    keys.push((
         "behaviour.clear_winner_margin".to_owned(),
         behaviour.clear_winner_margin.into(),
     ));

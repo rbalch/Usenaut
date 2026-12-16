@@ -229,6 +229,9 @@ pub trait MetadataProvider: Send + Sync {
     /// Seasons with at least one aired episode, ascending.
     async fn seasons(&self, show_id: u32) -> Result<Vec<u32>>;
     async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>>;
+    async fn other_names(&self, _show_id: u32, _name: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// Films matching `title`, best first. `Ok(None)`: this provider does not look up movies.
     /// `Ok(Some(vec![]))`: not found. `Err(_)`: unavailable.
     async fn find_movie(
@@ -287,6 +290,10 @@ impl MetadataProvider for Providers {
 
     async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>> {
         self.tvmaze.latest_aired_season(show_id).await
+    }
+
+    async fn other_names(&self, show_id: u32, name: &str) -> Result<Vec<String>> {
+        self.tvmaze.other_names(show_id, name).await
     }
 
     async fn find_movie(&self, title: &str, year: Option<u16>) -> Result<Option<Vec<MovieMatch>>> {

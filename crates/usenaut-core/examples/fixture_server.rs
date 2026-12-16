@@ -122,6 +122,7 @@ struct Chat {
     /// `--llm off`: every call fails.
     off: bool,
     plan_order_delay: Duration,
+    cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Respond for Chat {
@@ -132,6 +133,25 @@ impl Respond for Chat {
         let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
         let name = sent["response_format"]["json_schema"]["name"].as_str();
         let canned = name.and_then(|name| self.routes.answer(name));
+        if name == Some("next_move")
+            && let Some(script) = canned
+        {
+            let n = self
+                .cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = script
+                .get("ids")
+                .and_then(toml::Value::as_array)
+                .and_then(|ids| ids.get(n))
+                .and_then(toml::Value::as_str);
+            let reply = serde_json::json!({"move":id.unwrap_or("stop"),"reason":id.map_or_else(||"canned: script ended".to_owned(),|_|format!("canned: step {}",n+1))});
+            let delay = script
+                .get("delay_ms")
+                .and_then(toml::Value::as_integer)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .unwrap_or(0);
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]})).set_delay(Duration::from_millis(delay));
+        }
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
             return ResponseTemplate::new(404);
         };
@@ -661,12 +681,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .mount(&server)
         .await;
 
+    let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reset = cursor.clone();
+    Mock::given(method("POST"))
+        .and(path("/__reset"))
+        .respond_with(move |_: &Request| {
+            reset.store(0, std::sync::atomic::Ordering::Relaxed);
+            ResponseTemplate::new(204)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/shows/[0-9]+/akas$"))
+        .respond_with(|request: &Request| {
+            let id = request.url.path().split('/').nth(2).unwrap_or_default();
+            tvmaze_file(&format!("show-{id}-akas.json")).map_or_else(
+                || ResponseTemplate::new(404),
+                |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+            )
+        })
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(Chat {
             routes: routes.llm,
             off: llm_off,
             plan_order_delay,
+            cursor,
         })
         .mount(&server)
         .await;

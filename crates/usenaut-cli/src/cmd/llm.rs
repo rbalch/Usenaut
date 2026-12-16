@@ -41,6 +41,17 @@ impl Ask {
         lines: Option<&Mutex<UnboundedReceiver<String>>>,
         work: impl Future<Output = T>,
     ) -> T {
+        self.during_search(err, lines, work, |_| false).await
+    }
+
+    /// Let a screen consume activity while it is open. Other work keeps the normal stderr display.
+    pub(super) async fn during_search<T>(
+        &self,
+        err: &mut dyn Write,
+        lines: Option<&Mutex<UnboundedReceiver<String>>>,
+        work: impl Future<Output = T>,
+        mut draw: impl FnMut(Option<&Activity>) -> bool,
+    ) -> T {
         let width = || {
             // Keep the last column free so a redraw starts on the same row.
             let terminal_columns = self.terminal_columns?;
@@ -48,7 +59,16 @@ impl Ask {
             (columns > 1).then(|| usize::from(columns - 1))
         };
         let mut thinking = None;
-        self.watch(lines, work, |update| {
+        let on_update = |update| {
+            let screen_handles = match &update {
+                Update::Activity(activity) => draw(Some(activity)),
+                Update::Tick => draw(None),
+                Update::Line(_) => draw(None),
+            };
+            if screen_handles {
+                thinking = None;
+                return;
+            }
             // A broken stderr leaves nowhere to report the write error.
             match update {
                 Update::Activity(Activity::Started(label)) if width().is_some() => {
@@ -83,8 +103,11 @@ impl Ask {
                 }
                 let _ = err.flush();
             }
-        })
-        .await
+        };
+        let result = self.watch(lines, work, on_update).await;
+        // Search events can arrive without an activity change, even in the last poll.
+        draw(None);
+        result
     }
 
     /// Await `work`, sharing each activity change and calling with `None` every 100 ms.

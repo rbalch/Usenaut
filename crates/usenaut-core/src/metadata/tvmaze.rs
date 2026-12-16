@@ -263,6 +263,23 @@ impl MetadataProvider for Tvmaze {
         Ok(seasons.into_iter().collect())
     }
 
+    async fn other_names(&self, show_id: u32, name: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Aka {
+            name: String,
+        }
+        let id = show_id.to_string();
+        let entries: Vec<Aka> = self.get_json(self.url(&["shows", &id, "akas"])?).await?;
+        let latin =
+            regex::Regex::new(r"^[\p{Latin}\P{L}]+$").map_err(|_| failed("invalid name filter"))?;
+        let canonical = name.to_lowercase();
+        Ok(entries
+            .into_iter()
+            .map(|aka| aka.name)
+            .filter(|alias| alias.to_lowercase() != canonical && latin.is_match(alias))
+            .collect())
+    }
+
     async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>> {
         Ok(self.seasons(show_id).await?.last().copied())
     }

@@ -91,12 +91,15 @@ pub struct Args {
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
 struct Ctx {
+    agent: Mutex<UnboundedReceiver<usenaut_core::agent::Event>>,
     on_clear_winner: OnClearWinner,
     live: bool,
     /// Shows which job Inkling is doing while it waits.
     ask: Ask,
     /// Has the "history unavailable" line been printed? It is, at most once per run.
     history_noted: Cell<bool>,
+    /// A search ran before the next visible choice. Its queued keys cannot pick.
+    hidden_input: Cell<bool>,
     /// Input is a terminal: a prompt can be answered.
     input_is_tty: bool,
     /// Usenaut may take over the terminal for a full-screen choice.
@@ -338,6 +341,7 @@ fn execute(
     .map_err(Stop::failed)?;
     let (notes_tx, notes_rx) = unbounded_channel::<String>();
     let (steps_tx, steps_rx) = unbounded_channel::<String>();
+    let (agent_tx, agent_rx) = unbounded_channel();
     let file_type = match args.kind {
         Kind::Video => FileType::Video,
         Kind::Archive => FileType::Archive,
@@ -354,16 +358,21 @@ fn execute(
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = notes_tx.send(line);
         }))
+        .with_agent_events(Arc::new(move |event| {
+            let _ = agent_tx.send(event);
+        }))
         .with_step_notes(Arc::new(move |line| {
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = steps_tx.send(printable(&line));
         }));
     let ctx = Ctx {
+        agent: Mutex::new(agent_rx),
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
         live: terminals.output,
         ask,
         history_noted: Cell::new(false),
+        hidden_input: Cell::new(false),
         input_is_tty: terminals.input,
         screen: terminals.screen,
         cancel,
@@ -406,16 +415,26 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let started = ctx
-        .ask
-        .during_with(
+    let started = if ctx.screen && !args.plain && args.pick.is_none() && !args.yes {
+        watch_search(
+            ctx,
             err,
-            Some(&ctx.steps),
-            with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
+            with_progress_notes(out, false, Some(&ctx.notes), |sink| {
                 app.start_get(&text, auth, sink)
             }),
         )
-        .await;
+        .await?
+    } else {
+        ctx.ask
+            .during_with(
+                err,
+                Some(&ctx.steps),
+                with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
+                    app.start_get(&text, auth, sink)
+                }),
+            )
+            .await
+    };
     let mut session = match started.map_err(Stop::from_error)? {
         Started::Single(session) => *session,
         Started::Series(series) => {
@@ -431,6 +450,14 @@ async fn drive(
         }
     };
     ctx.note_session(&session, err);
+    if ctx.screen
+        && !args.plain
+        && args.pick.is_none()
+        && !session.shortlist.is_empty()
+        && let Some(banner) = &session.agent_banner
+    {
+        session.banners.push(banner.clone());
+    }
     if args.no_llm
         && let Some(clause) = &session.ignored_clause
     {
@@ -597,18 +624,20 @@ async fn drive_series(
     let mut banner = None;
     loop {
         let choice = if on_screen {
-            choose_series_on_screen(&model, &mut selected, banner.as_deref())?
+            choose_series_on_screen(&model, &mut selected, banner.as_deref(), ctx)?
         } else {
             choose_series_plain(series, input, out, err)?
         };
         let Some(n) = choice else {
             return Ok(());
         };
-        let season = ctx
-            .ask
-            .during(err, app.open_series_season(series, n))
-            .await
-            .map_err(Stop::from_error)?;
+        let work = app.open_series_season(series, n);
+        let season = if on_screen {
+            watch_search(ctx, err, work).await?
+        } else {
+            ctx.ask.during(err, work).await
+        }
+        .map_err(Stop::from_error)?;
         match drive_season(app, args, ctx, season, input, out, err).await? {
             SeasonEnd::NoPlans => {
                 let message = format!("s{n:02}: nothing to plan");
@@ -656,6 +685,7 @@ fn choose_series_on_screen(
     model: &crate::tui::series::SeriesModel,
     selected: &mut usize,
     banner: Option<&str>,
+    ctx: &Ctx,
 ) -> Result<Option<u32>, Stop> {
     use crate::tui::series::{SeriesOutcome, on_series_key, render_series};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -665,6 +695,7 @@ fn choose_series_on_screen(
         terminal
             .draw(|frame| render_series(frame, model, *selected, banner))
             .map_err(on_terminal)?;
+        finish_search_handoff(ctx)?;
         if let Event::Key(key) = event::read().map_err(on_terminal)?
             && key.kind != KeyEventKind::Release
         {
@@ -682,7 +713,7 @@ async fn drive_season(
     app: &Usenaut,
     args: &Args,
     ctx: &Ctx,
-    season: SeasonSession,
+    mut season: SeasonSession,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -707,6 +738,17 @@ async fn drive_season(
             let _ = writeln!(out, "{}", printable(banner));
         }
     }
+    if season.plans.is_empty() || !on_screen {
+        let _ = write_agent(
+            &season.agent_rules,
+            &season.agent_steps,
+            season.agent_banner.as_deref(),
+            out,
+        );
+    }
+    if on_screen && let Some(banner) = &season.agent_banner {
+        season.banners.push(banner.clone());
+    }
     if season.plans.is_empty() {
         return Ok(SeasonEnd::NoPlans);
     }
@@ -729,7 +771,7 @@ async fn drive_season(
                 "usenaut: --pick must be between 1 and {shown}"
             )));
         }
-        None if on_screen => match choose_plan_on_screen(&season)? {
+        None if on_screen => match choose_plan_on_screen(&season, ctx)? {
             Some((index, screen)) => {
                 held = Some(screen);
                 (index, PickedBy::Typed)
@@ -797,7 +839,7 @@ async fn drive_season(
 /// its progress, or `None` for a skip. Only an explicit pick (Enter or a digit) returns a plan:
 /// moving, scrolling and `x` download nothing. Nothing is written to stderr while the screen is
 /// up.
-fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>, Stop> {
+fn choose_plan_on_screen(season: &SeasonSession, ctx: &Ctx) -> Result<Option<(usize, Held)>, Stop> {
     use crate::tui::season::{
         SeasonModel, SeasonOutcome, on_season_key, render_season, season_scroll_limit,
     };
@@ -813,6 +855,7 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
             .draw(|frame| render_season(frame, &model, selected, scroll))
             .map_err(on_terminal)?
             .area;
+        finish_search_handoff(ctx)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -867,6 +910,211 @@ fn season_exit(report: &SeasonReport) -> Result<(), Stop> {
 }
 
 /// The plans, numbered, as the rows of a shortlist are.
+pub(super) fn write_agent(
+    rules: &[usenaut_core::agent::StepRecord],
+    steps: &[usenaut_core::agent::StepRecord],
+    banner: Option<&str>,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    for step in rules {
+        writeln!(out, "rules {}", printable(&step.rule_line()))?;
+    }
+    for step in steps {
+        writeln!(out, "{}", printable(&step.line()))?;
+        if step
+            .mv
+            .as_ref()
+            .is_some_and(|mv| !matches!(mv, usenaut_core::agent::Move::Stop))
+        {
+            writeln!(out, "  why: {}", printable(&step.reason))?;
+        }
+    }
+    if let Some(banner) = banner {
+        writeln!(out, "{}", printable(banner))?;
+    }
+    Ok(())
+}
+
+/// Ignore keys pressed before the first choice frame is visible, except Ctrl-C.
+fn drain_search_keys() -> Result<(), Stop> {
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+    while event::poll(Duration::ZERO).map_err(on_terminal)? {
+        if let Event::Key(key) = event::read().map_err(on_terminal)?
+            && key.kind != KeyEventKind::Release
+            && crate::tui::progress::is_ctrl_c(&key)
+        {
+            return Err(Stop {
+                code: INTERRUPTED,
+                line: "search interrupted".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn finish_search_handoff(ctx: &Ctx) -> Result<(), Stop> {
+    if ctx.hidden_input.replace(false) {
+        drain_search_keys()?;
+    }
+    Ok(())
+}
+
+fn update_search_model(
+    model: &mut Option<crate::tui::inkling::InklingModel>,
+    event: usenaut_core::agent::Event,
+) -> bool {
+    use crate::tui::inkling::InklingModel;
+    use usenaut_core::agent::Event;
+
+    match event {
+        Event::Begin { header, rules, cap } => {
+            *model = Some(InklingModel {
+                header,
+                rules,
+                cap,
+                steps: vec![],
+                thinking: None,
+            });
+            return true;
+        }
+        Event::Step(step) => {
+            if let Some(current) = model.as_mut() {
+                current.steps.push(*step);
+            }
+        }
+        Event::End => {
+            // The request can still ask for ranking advice. Keep the completed moves
+            // and the protected screen until that work and the choice handoff finish.
+            if let Some(current) = model.as_mut() {
+                current.thinking = None;
+            }
+        }
+    }
+    false
+}
+
+fn update_search_activity(
+    model: &mut crate::tui::inkling::InklingModel,
+    activity: Option<&Activity>,
+) {
+    use crate::tui::{inkling::sonar_fact, thinking::Thinking};
+
+    match activity {
+        Some(Activity::Started(label)) => {
+            model.thinking = Some(Thinking {
+                label: label.clone(),
+                started: Instant::now(),
+                facts: model.steps.iter().rev().take(4).map(sonar_fact).collect(),
+            })
+        }
+        Some(Activity::Finished) => model.thinking = None,
+        None => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_search_shows_the_next_job_and_keeps_the_final_move()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::tui::inkling::render_inkling;
+    use ratatui::{Terminal, backend::TestBackend};
+    use usenaut_core::agent::{Event, Move, StepRecord};
+
+    let mut model = None;
+    assert!(update_search_model(
+        &mut model,
+        Event::Begin {
+            header: "the test request".into(),
+            rules: vec![],
+            cap: 3,
+        }
+    ));
+    assert!(!update_search_model(
+        &mut model,
+        Event::Step(Box::new(StepRecord {
+            n: 2,
+            mv: Some(Move::Stop),
+            reason: "last move".into(),
+            ..Default::default()
+        }))
+    ));
+    assert!(!update_search_model(&mut model, Event::End));
+    let model = model
+        .as_mut()
+        .ok_or("search screen disappeared before the next job")?;
+    let job = Activity::Started("ranking 2 close releases".into());
+    update_search_activity(model, Some(&job));
+    let began = model
+        .thinking
+        .as_ref()
+        .ok_or("missing thinking state")?
+        .started;
+    let mut terminal = Terminal::new(TestBackend::new(120, 18))?;
+    terminal.draw(|frame| render_inkling(frame, model, began + Duration::from_secs(2)))?;
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("last move"));
+    assert!(screen.contains("ranking 2 close releases · 2 s"));
+    Ok(())
+}
+
+async fn watch_search<T>(
+    ctx: &Ctx,
+    err: &mut dyn Write,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, Stop> {
+    use crate::tui::inkling::{InklingModel, render_inkling};
+    let mut events = ctx.agent.lock().await;
+    let mut model: Option<InklingModel> = None;
+    let mut screen = None;
+    let interrupted = tokio::sync::Notify::new();
+    let mut stop = None;
+    let work = ctx
+        .ask
+        .during_search(err, Some(&ctx.steps), work, |activity| {
+            while let Ok(event) = events.try_recv() {
+                if update_search_model(&mut model, event) {
+                    screen = enter_screen().ok();
+                    ctx.hidden_input.set(true);
+                }
+            }
+            if screen.is_some()
+                && stop.is_none()
+                && let Err(error) = drain_search_keys()
+            {
+                stop = Some(error);
+                interrupted.notify_one();
+            }
+            if let Some(model) = &mut model {
+                update_search_activity(model, activity);
+                if let Some((terminal, _)) = &mut screen {
+                    let _ = terminal.draw(|frame| render_inkling(frame, model, Instant::now()));
+                }
+            }
+            screen.is_some()
+        });
+    let result = tokio::select! {
+        done = work => Some(done),
+        _ = interrupted.notified() => None,
+    };
+    if let Some(stop) = stop {
+        return Err(stop);
+    }
+    if screen.is_some() {
+        drain_search_keys()?;
+    }
+    result.ok_or_else(|| Stop {
+        code: INTERRUPTED,
+        line: "search interrupted".into(),
+    })
+}
+
 pub(super) fn write_plans(
     season: &SeasonSession,
     explain: bool,
@@ -883,6 +1131,17 @@ pub(super) fn write_plans(
             writeln!(out, "  inkling: {}", printable(reason))?;
         }
         if explain {
+            for episode in &plan.episodes {
+                if let Some(how) = season.agent_provenance.get(&episode.candidate.row.hash) {
+                    writeln!(
+                        out,
+                        "      E{:02} found by: \"{}\" ({})",
+                        episode.episode,
+                        printable(how.query()),
+                        how.kind()
+                    )?;
+                }
+            }
             for line in season.explain(i) {
                 writeln!(out, "      {}", printable(&line))?;
             }
@@ -1240,6 +1499,7 @@ async fn choose_on_screen(
         let (width, height) = (size.width, size.height);
         // What on_key needs to know of the drawing: how tall the detail pane came out.
         state.pane = crate::tui::shortlist::pane_height(&model, &state, width, height);
+        finish_search_handoff(ctx)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -1529,6 +1789,15 @@ fn write_steps(session: &Session, out: &mut dyn Write) {
     for step in session.steps() {
         let _ = writeln!(out, "{}", printable(&step.line(bar)));
     }
+    let _ = write_agent(
+        &[],
+        &session.agent_steps,
+        session
+            .agent_banner
+            .as_deref()
+            .filter(|banner| !session.banners.iter().any(|s| s == *banner)),
+        out,
+    );
 }
 
 /// The page on show as `search` prints its rows, each ending in its grade, with `▶` on the

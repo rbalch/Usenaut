@@ -364,12 +364,19 @@ impl fmt::Display for SeasonReport {
 /// A page of results and the query that found it, kept to sign downloads from and to search
 /// again when a signature has gone stale.
 struct FoundPage {
+    scene_episode: bool,
     query: String,
     page: SearchPage,
 }
 
 /// A season request that found plans and is waiting for a pick.
 pub struct SeasonSession {
+    pub agent_steps: Vec<crate::agent::StepRecord>,
+    pub agent_rules: Vec<crate::agent::StepRecord>,
+    pub agent_banner: Option<String>,
+    pub agent_provenance: HashMap<String, crate::ladder::Provenance>,
+    pub agent_other_seasons: BTreeMap<u32, Vec<Scored>>,
+    pub agent_other_sources: HashMap<String, crate::ladder::RowSource>,
     pub(super) reading_reason: Option<String>,
     pub plan_advice: Option<PlanAdvice>,
     rules_margin: Option<i32>,
@@ -687,8 +694,14 @@ impl Run<'_> {
         );
         let sink: ProgressSink =
             Arc::new(move |e| progress.set(episode, e.bytes_done, e.bytes_per_sec));
+        let query = if found.scene_episode {
+            SearchQuery::scene_episode(found.query.clone(), FileType::Video)
+        } else {
+            SearchQuery::new(found.query.clone(), FileType::Video)
+        };
+
         let fetched = app
-            .fetch_row(&target, &found.query, &found.page, row, app.timed(sink))
+            .fetch_row(&target, &query, &found.page, row, app.timed(sink))
             .await;
         match fetched {
             Ok(file) => {
@@ -826,12 +839,14 @@ impl Usenaut {
         auth: Authorisation,
         parsed: ParsedRequest,
         llm: Option<Arc<dyn LlmClient>>,
-        selected_show: Option<crate::metadata::ShowMatch>,
+        selected_show: Option<(crate::metadata::ShowMatch, Vec<u32>)>,
+        reading: crate::resolve::Resolved,
     ) -> Result<SeasonSession> {
         let request = parsed.request.clone();
         let season = request.season.ok_or_else(|| Error::Unsupported {
             what: "a season request needs a season".to_owned(),
         })?;
+        let from_series = selected_show.is_some();
         let resolved =
             tv::resolve_season(&*self.deps.metadata, &request, season, selected_show).await?;
         let name = resolved
@@ -868,6 +883,91 @@ impl Usenaut {
                 }
             }
         }
+        let bar = crate::rank::effective_bar(self.bar, &parsed.request, &self.prefs);
+        let has_met = search
+            .by_episode
+            .iter()
+            .filter(|(n, _)| aired.contains(n))
+            .flat_map(|(_, rows)| rows)
+            .any(|row| crate::rank::grade(&row.candidate, &self.prefs, runtime).meets(bar));
+        let mut facts = crate::agent::Facts::new(text, reading, bar, self.prefs.clone());
+        facts.show = resolved.show;
+        facts.seen_hashes = search
+            .pages
+            .iter()
+            .flat_map(|page| page.page.rows.iter().map(|row| row.hash.clone()))
+            .collect();
+        facts.request = Some(search.request.clone());
+        facts.attempted = search.attempted.clone();
+        facts.runtime_mins = runtime;
+        facts.had = self
+            .history
+            .as_ref()
+            .and_then(|h| already_have(h, &resolved.title, resolved.year, season, &aired).ok())
+            .unwrap_or_default();
+        let ranked = search
+            .by_episode
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        facts.remember_names(&ranked);
+        facts.remember_posters(search.pages.iter().flat_map(|page| &page.page.rows));
+        let rules = crate::agent::RulesOutcome {
+            rows: ranked,
+            steps: search.rules.clone(),
+            has_met: Some(has_met),
+        };
+        let dug = self.dig_searches(llm.as_deref(), facts, rules).await;
+        let mut agent_provenance = HashMap::new();
+        let mut agent_steps = Vec::new();
+        let mut agent_other_seasons = BTreeMap::new();
+        let mut agent_other_sources = HashMap::new();
+        let mut agent_banner = None;
+        let mut agent_rules = Vec::new();
+        if let Some(dug) = dug {
+            agent_provenance = dug.provenance;
+            agent_other_seasons = dug.other_seasons;
+            for row in agent_other_seasons.values().flatten() {
+                let hash = &row.candidate.row.hash;
+                if let Some(source) = dug.sources.get(hash) {
+                    agent_other_sources.insert(hash.clone(), source.clone());
+                }
+            }
+            agent_banner = dug.end.banner(dug.steps.len());
+            agent_steps = dug.steps;
+            agent_rules = search.rules.clone();
+            for row in dug.rows {
+                let hash = &row.candidate.row.hash;
+                let [episode] = row.candidate.parsed.episodes.as_slice() else {
+                    continue;
+                };
+                if search.page_of.contains_key(hash) || !aired.contains(episode) {
+                    continue;
+                }
+                let Some(source) = dug.sources.get(hash) else {
+                    continue;
+                };
+                let at = search
+                    .pages
+                    .iter()
+                    .position(|page| page.query == source.query)
+                    .unwrap_or_else(|| {
+                        search.pages.push(FoundPage {
+                            query: source.query.clone(),
+                            scene_episode: source.scene_episode,
+                            page: (*source.page).clone(),
+                        });
+                        search.pages.len() - 1
+                    });
+                search.rows += 1;
+                search.page_of.insert(hash.clone(), at);
+                search.by_episode.entry(*episode).or_default().push(row);
+            }
+            for rows in search.by_episode.values_mut() {
+                rows.sort_by_key(|row| std::cmp::Reverse(row.score));
+            }
+        }
         let Searching {
             pages,
             page_of,
@@ -879,6 +979,12 @@ impl Usenaut {
 
         let mut session = SeasonSession {
             reading_reason: None,
+            agent_rules,
+            agent_steps,
+            agent_banner,
+            agent_provenance,
+            agent_other_seasons,
+            agent_other_sources,
             plans: Vec::new(),
             plan_advice: None,
             rules_margin: None,
@@ -908,11 +1014,16 @@ impl Usenaut {
             also_throwaway: BTreeSet::new(),
         };
         // The request's own LLM failure, if any, is already said; the posters' is not said twice.
-        let mut llm_said = false;
+        let mut llm_said = session.agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE);
         if let Some(reason) = parsed.degraded
             && let Some(line) = reason.banner(parsed.ignored_clause.as_deref())
         {
-            session.banners.push(line);
+            if !from_series {
+                session.banners.push(line);
+            }
+            if session.agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE) {
+                session.agent_banner = None;
+            }
             llm_said = true;
         }
         session.banners.extend(parsed.notes);
@@ -959,7 +1070,9 @@ impl Usenaut {
                 AdviceSource::Llm => {
                     Some(format!("inkling ordered {} close plans", advice.run_len))
                 }
-                AdviceSource::RulesOnly(reason) if parsed.degraded == Some(reason) => None,
+                AdviceSource::RulesOnly(reason) if parsed.degraded == Some(reason) || llm_said => {
+                    None
+                }
                 AdviceSource::RulesOnly(reason) => reason.banner(None),
             };
             if let Some(line) = banner
@@ -1019,6 +1132,8 @@ pub(super) fn already_have(
 
 /// The searches of one season so far.
 pub(super) struct Searching<'a> {
+    attempted: Vec<crate::agent::Attempt>,
+    rules: Vec<crate::agent::StepRecord>,
     app: &'a Usenaut,
     /// The season's request, titled with the show's own name.
     request: Request,
@@ -1044,6 +1159,8 @@ impl<'a> Searching<'a> {
         season: u32,
     ) -> Self {
         Self {
+            attempted: vec![],
+            rules: vec![],
             app,
             request,
             runtime,
@@ -1062,12 +1179,29 @@ impl<'a> Searching<'a> {
     /// `only`) to `by_episode`.
     pub(super) async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
         let app = self.app;
-        let page = search_all(
+        self.attempted.push(crate::agent::Attempt {
+            query: query.to_owned(),
+            file_type: FileType::Video,
+        });
+        let page = match search_all(
             &*app.deps.search,
             &SearchQuery::new(query.to_owned(), FileType::Video),
             SEARCH_PAGES,
         )
-        .await?;
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                self.rules.push(crate::agent::StepRecord {
+                    rule: Some("episode search".into()),
+                    query: Some(query.to_owned()),
+                    attempts: self.attempted.last().cloned().into_iter().collect(),
+                    failed: true,
+                    ..Default::default()
+                });
+                return Err(error);
+            }
+        };
         self.rows += page.rows.len();
         let ranking = rank_for_episode(
             &page.rows,
@@ -1076,6 +1210,18 @@ impl<'a> Searching<'a> {
             &app.config.behaviour,
             self.runtime,
         );
+        let bar = crate::rank::effective_bar(app.bar, &self.request, &app.prefs);
+        let meets_bar = ranking
+            .candidates
+            .iter()
+            .any(|row| crate::rank::grade(&row.candidate, &app.prefs, self.runtime).meets(bar));
+        self.rules.push(crate::agent::initial_step(
+            query,
+            FileType::Video,
+            page.rows.len(),
+            &ranking,
+            meets_bar,
+        ));
         let at = self.pages.len();
         self.dropped.extend(ranking.dropped);
         for scored in ranking.candidates {
@@ -1090,6 +1236,7 @@ impl<'a> Searching<'a> {
             }
         }
         self.pages.push(FoundPage {
+            scene_episode: false,
             query: query.to_owned(),
             page,
         });
