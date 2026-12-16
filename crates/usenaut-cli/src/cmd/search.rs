@@ -62,7 +62,13 @@ pub struct Args {
     pub(super) plain: bool,
 }
 
-pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn run(
+    args: &Args,
+    env: EnvLookup<'_>,
+    terminals: get::Terminals,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     if args.bar.is_some() && (args.raw || matches!(args.kind, Kind::Audio)) {
         // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
         let _ = writeln!(
@@ -71,7 +77,7 @@ pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn W
         );
         return 2;
     }
-    match execute(args, env, out, err) {
+    match execute(args, env, terminals, out, err) {
         Ok(()) => 0,
         Err(message) => {
             // Ignored on purpose: if stderr itself is broken there is nowhere left to report.
@@ -84,6 +90,7 @@ pub fn run(args: &Args, env: EnvLookup<'_>, out: &mut dyn Write, err: &mut dyn W
 fn execute(
     args: &Args,
     env: EnvLookup<'_>,
+    terminals: get::Terminals,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), String> {
@@ -129,7 +136,7 @@ fn execute(
         )
         .map_err(io_err);
     };
-    let (llm, ask) = llm::client(&config.llm, args.no_llm);
+    let (llm, ask) = llm::client(&config.llm, args.no_llm, terminals.error_width());
     let deps = Deps::production(
         &config,
         &secrets.easynews,

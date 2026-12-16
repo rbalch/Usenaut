@@ -6,6 +6,7 @@
 //! release goes: no signature, hash, URL or path. What comes back is data: it is checked
 //! against exactly what was sent before anything uses it.
 
+use crate::llm::Job;
 use std::collections::{BTreeSet, HashSet};
 
 use serde::Deserialize;
@@ -66,6 +67,7 @@ pub async fn advise(llm: Option<&dyn LlmClient>, near_ties: &[Scored]) -> Advice
     }
     let answer = llm
         .chat_json(
+            &Job::OrderNearTies(near_ties.len()),
             ADVICE_SYSTEM,
             &advice_prompt(near_ties),
             ADVICE,
@@ -247,6 +249,7 @@ fn request_schema() -> Value {
 /// Ask `llm` what `text` (a request, or the words of a `Refine`) means.
 pub(crate) async fn understand(
     llm: &dyn LlmClient,
+    job: Job,
     text: &str,
 ) -> std::result::Result<Understood, RulesOnlyReason> {
     let prompt = format!(
@@ -255,7 +258,7 @@ pub(crate) async fn understand(
         Value::String(text.chars().take(1000).collect())
     );
     let value = llm
-        .chat_json(REQUEST_SYSTEM, &prompt, REQUEST, &request_schema())
+        .chat_json(&job, REQUEST_SYSTEM, &prompt, REQUEST, &request_schema())
         .await
         .map_err(|e| RulesOnlyReason::of(&e))?;
     read_answer(value).ok_or(RulesOnlyReason::Invalid)
@@ -365,6 +368,7 @@ pub async fn throwaway_posters(
     }
     let value = llm
         .chat_json(
+            &Job::ReadPosterNames(sent.len()),
             POSTER_NAMES_SYSTEM,
             &poster_names_prompt(&sent),
             POSTER_NAMES,
@@ -459,6 +463,7 @@ pub(crate) async fn title_phrases(
 ) -> std::result::Result<Vec<String>, RulesOnlyReason> {
     let value = llm
         .chat_json(
+            &Job::SuggestTitles,
             TITLE_PHRASES_SYSTEM,
             &title_phrases_prompt(facts, alternatives, max),
             TITLE_PHRASES,
@@ -521,6 +526,7 @@ pub(crate) async fn did_you_mean(
     );
     let value = llm
         .chat_json(
+            &Job::DidYouMean,
             DID_YOU_MEAN_SYSTEM,
             &prompt,
             DID_YOU_MEAN,
@@ -655,6 +661,7 @@ pub async fn rescue_names(
     }
     let value = llm
         .chat_json(
+            &Job::ReadOddNames(bare.len()),
             NAME_RESCUE_SYSTEM,
             &name_rescue_prompt(bare),
             NAME_RESCUE,
@@ -743,6 +750,7 @@ mod tests {
     impl LlmClient for Says {
         async fn chat_json(
             &self,
+            _job: &Job,
             _system: &str,
             _user: &str,
             _schema_name: &str,

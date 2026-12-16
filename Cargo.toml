@@ -50,6 +50,7 @@ wiremock = "0.6"
 usenaut-core = { workspace = true }
 usenaut-cli = { workspace = true }
 usenaut-mcp = { workspace = true }
+rustix = { workspace = true, features = ["termios"] }
 tokio = { workspace = true }
 
 [dev-dependencies]

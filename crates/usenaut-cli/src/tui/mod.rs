@@ -11,6 +11,7 @@ pub mod progress;
 pub mod season;
 pub mod shortlist;
 pub mod theme;
+pub mod thinking;
 
 pub use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -69,6 +70,7 @@ pub struct ShortlistModel {
     pub dig: DigModel,
     /// A one-line notice, such as `no more candidates`.
     pub status: Option<String>,
+    pub thinking: Option<thinking::Thinking>,
     /// The header's command: `get "<what was typed>"`.
     pub command: String,
     /// The user's resolution bar, such as `1080p`.

@@ -3,6 +3,7 @@
 //! Included by `#[path]` from each test file that needs it, so both use every item.
 
 use std::sync::Mutex;
+use usenaut_core::llm::Job;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -67,6 +68,7 @@ pub fn unreachable_error() -> Error {
 impl LlmClient for FakeLlm {
     async fn chat_json(
         &self,
+        _job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,

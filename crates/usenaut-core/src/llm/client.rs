@@ -1,5 +1,6 @@
 //! The real LLM client: an OpenAI-compatible chat endpoint, no auth header.
 
+use crate::llm::Job;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -84,6 +85,7 @@ fn invalid(detail: &str) -> Error {
 impl LlmClient for OpenAiCompatible {
     async fn chat_json(
         &self,
+        _job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,

@@ -100,6 +100,8 @@ pub fn run_with_terminals(
         terminals: Terminals {
             input: input_is_tty,
             output: output_is_tty,
+            error: false,
+            error_columns: || None,
             screen: false,
         },
         out,
@@ -141,7 +143,7 @@ pub fn run_with_cancel(
     };
     match command {
         Command::Doctor(args) => cmd::doctor::run(&args, env, out, err),
-        Command::Search(args) => cmd::search::run(&args, env, out, err),
+        Command::Search(args) => cmd::search::run(&args, env, terminals, out, err),
         Command::Parse(args) => cmd::parse::run(&args, out, err),
         Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
         Command::Indexer(args) => cmd::indexer::run(&args, env, out, err),

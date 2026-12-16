@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use usenaut_core::llm::Job;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -120,6 +121,7 @@ impl FakeLlm {
 impl LlmClient for FakeLlm {
     async fn chat_json(
         &self,
+        _job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,
@@ -1975,6 +1977,7 @@ impl ByName {
 impl LlmClient for ByName {
     async fn chat_json(
         &self,
+        _job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,

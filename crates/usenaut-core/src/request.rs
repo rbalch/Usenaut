@@ -5,7 +5,7 @@
 //! [`search_text`]: the title words, never a clause of limits.
 
 use crate::llm::jobs::{Understood, understand};
-use crate::llm::{LlmClient, RulesOnlyReason};
+use crate::llm::{Job, LlmClient, RulesOnlyReason};
 use crate::prefs::Bar;
 
 /// What kind of thing the user asked for.
@@ -98,7 +98,7 @@ pub async fn parse_request_llm(text: &str, llm: Option<&dyn LlmClient>) -> Parse
     let latest_season = tokens.season.is_none() && says_latest(text);
 
     let understood = match llm {
-        Some(llm) => understand(llm, text).await,
+        Some(llm) => understand(llm, Job::ReadRequest, text).await,
         None => Err(RulesOnlyReason::Disabled),
     };
     let understood = match understood {
@@ -180,7 +180,7 @@ pub async fn refine_overrides(text: &str, llm: Option<&dyn LlmClient>) -> Refine
         };
     }
     let understood = match llm {
-        Some(llm) => understand(llm, text).await,
+        Some(llm) => understand(llm, Job::ReadRefinement, text).await,
         None => Err(RulesOnlyReason::Disabled),
     };
     match understood {

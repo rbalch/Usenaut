@@ -119,6 +119,7 @@ fn model(preselected: Option<usize>) -> ShortlistModel {
         report: vec!["meets your 1080p bar: 2 of 3".to_owned()],
         dig: DigModel::default(),
         status: None,
+        thinking: None,
         command: "get \"dune part two\"".to_owned(),
         bar: "1080p".to_owned(),
         met: 2,
@@ -2230,4 +2231,21 @@ mod dropped_screen {
         assert!(!all.contains('\u{202e}'), "{all}");
         assert!(all.contains("nm?1 [rs?2]"), "{all}");
     }
+}
+
+#[test]
+fn shortlist_shows_thinking_in_the_status_row_even_without_status() {
+    use std::time::Instant;
+    use usenaut_cli::tui::thinking::Thinking;
+    let mut model = model(None);
+    model.thinking = Some(Thinking {
+        label: "reading your change".to_owned(),
+        started: Instant::now(),
+        facts: vec![],
+    });
+    let show = |model: &ShortlistModel| lines(&draw_sized(model, &start(model), 140, 38));
+    assert!(show(&model)[36].starts_with("◜◉ inkling · reading your change · 0 s"));
+    model.thinking = None;
+    model.status = Some("no more candidates".to_owned());
+    assert!(show(&model)[36].starts_with("no more candidates"));
 }

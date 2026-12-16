@@ -13,6 +13,12 @@ use usenaut_core::download::CancelHandle;
 /// Exit code of a process ended by Ctrl-C: 128 + SIGINT.
 const SIGINT_EXIT: i32 = 130;
 
+fn stderr_columns() -> Option<u16> {
+    rustix::termios::tcgetwinsize(std::io::stderr())
+        .ok()
+        .map(|size| size.ws_col)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cancel = CancelHandle::new();
@@ -28,6 +34,8 @@ fn main() {
             terminals: Terminals {
                 input: input_is_tty,
                 output: output_is_tty,
+                error: std::io::stderr().is_terminal(),
+                error_columns: stderr_columns,
                 // Only here may Usenaut take over the screen.
                 screen: input_is_tty && output_is_tty,
             },
