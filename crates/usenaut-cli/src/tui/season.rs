@@ -103,6 +103,7 @@ impl SeasonModel {
 /// What a key did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SeasonOutcome {
+    Desperate,
     /// The cursor moved to this plan.
     Move(usize),
     /// Download this plan.
@@ -119,9 +120,10 @@ pub enum SeasonOutcome {
 /// result in range.
 pub const SEASON_PAGE: u16 = 10;
 
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
     ("↑↓", "plan"),
     ("enter", "get it"),
+    ("D", "desperate"),
     ("1-9", "pick"),
     ("w", "why"),
     ("q", "quit"),
@@ -213,6 +215,7 @@ pub fn on_season_key(
         KeyCode::Char('x' | 'w') if selected < plans => SeasonOutcome::Explain(selected),
         KeyCode::PageDown => SeasonOutcome::Scroll(scroll.saturating_add(SEASON_PAGE)),
         KeyCode::PageUp => SeasonOutcome::Scroll(scroll.saturating_sub(SEASON_PAGE)),
+        KeyCode::Char('D') => SeasonOutcome::Desperate,
         KeyCode::Char('q' | 's') | KeyCode::Esc => SeasonOutcome::Skip,
         _ => SeasonOutcome::Ignored,
     }

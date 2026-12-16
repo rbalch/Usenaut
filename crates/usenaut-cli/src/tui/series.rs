@@ -50,6 +50,7 @@ impl SeriesModel {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SeriesOutcome {
+    Desperate,
     Move(usize),
     Open(u32),
     Quit,
@@ -68,6 +69,7 @@ pub fn on_series_key(model: &SeriesModel, selected: usize, key: KeyEvent) -> Ser
             .map_or(SeriesOutcome::Ignored, |row| {
                 SeriesOutcome::Open(row.season)
             }),
+        KeyCode::Char('D') => SeriesOutcome::Desperate,
         KeyCode::Char('q') | KeyCode::Esc => SeriesOutcome::Quit,
         _ => SeriesOutcome::Ignored,
     }
@@ -153,6 +155,7 @@ pub fn render_series(
         Paragraph::new(theme::key_bar_spaced(&[
             ("↑↓", "season"),
             ("enter", "open its plan"),
+            ("D", "desperate"),
             ("q", "quit"),
         ])),
         keys,

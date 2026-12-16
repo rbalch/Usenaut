@@ -11,6 +11,7 @@ use crate::metadata::ShowMatch;
 use crate::request::{ParsedRequest, Request, RequestKind, parse_request};
 
 const SERIES_CONCURRENCY: usize = 3;
+type RetainedSeasons = std::collections::BTreeMap<u32, crate::agent::SeasonEvidence>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeasonRow {
@@ -25,11 +26,18 @@ pub struct SeasonRow {
 #[derive(Clone)]
 pub struct SeriesSession {
     pub show: ShowMatch,
+    pub seasons: std::collections::BTreeMap<u32, SeasonSession>,
     pub rows: Vec<SeasonRow>,
     pub searched: Vec<String>,
     pub reason: String,
     pub banners: Vec<String>,
-    text: String,
+    pub(super) text: String,
+    bar: crate::prefs::Bar,
+    pub(super) incomplete: BTreeSet<u32>,
+    pub bulk_requested: bool,
+    pub(super) origin: Arc<()>,
+    retained: RetainedSeasons,
+    retained_rows: Vec<crate::agent::TvSearchPage>,
     parsed: ParsedRequest,
     llm: Option<Arc<dyn LlmClient>>,
 }
@@ -45,10 +53,45 @@ impl std::fmt::Debug for SeriesSession {
 }
 
 impl SeriesSession {
+    pub fn from_season(season: &SeasonSession) -> Result<Self> {
+        let show = season.show().ok_or_else(|| Error::Unsupported {
+            what: "no show facts for this season".into(),
+        })?;
+        let mut series = Self::new(
+            show.clone(),
+            season.reading_reason().unwrap_or_default().to_owned(),
+        );
+        series.bar = season.bar;
+        series.rows.push(SeasonRow {
+            season: season.season,
+            aired: count(season.aired().len()),
+            found: count(season.rows_by_episode().len()),
+            best: None,
+            have: 0,
+            note: String::new(),
+        });
+        if season.incomplete {
+            series.incomplete.insert(season.season);
+        }
+        series.seasons.insert(season.season, season.clone());
+        Ok(series)
+    }
+
+    pub fn bar(&self) -> crate::prefs::Bar {
+        self.bar
+    }
+
     pub fn new(show: ShowMatch, reason: String) -> Self {
         let text = show.name.clone();
         Self {
             show,
+            seasons: Default::default(),
+            incomplete: BTreeSet::new(),
+            bar: crate::prefs::Bar::P1080,
+            bulk_requested: false,
+            origin: Arc::new(()),
+            retained: Default::default(),
+            retained_rows: Vec::new(),
             rows: Vec::new(),
             searched: Vec::new(),
             reason,
@@ -89,6 +132,25 @@ fn season_request(series: &SeriesSession, season: u32) -> Request {
 }
 
 impl Usenaut {
+    pub(super) async fn bulk_series_from_agent(
+        &self,
+        show: crate::agent::ShowFacts,
+        reason: String,
+        text: String,
+        parsed: ParsedRequest,
+        llm: Option<Arc<dyn LlmClient>>,
+        mut dug: crate::agent::Dug,
+    ) -> Result<SeriesSession> {
+        let mut series = SeriesSession::new(show.show, reason);
+        series.text = text;
+        series.parsed = parsed;
+        series.llm = llm;
+        series.retained = std::mem::take(&mut dug.season_pages);
+        series.retained_rows = std::mem::take(&mut dug.tv_pages);
+        series.bulk_requested = true;
+        self.scan_known_seasons(series, show.seasons).await
+    }
+
     pub async fn start_series(&self, show: &ShowMatch, reason: String) -> Result<SeriesSession> {
         let mut series = SeriesSession::new(show.clone(), reason);
         series.llm = self.session_llm();
@@ -111,8 +173,19 @@ impl Usenaut {
         self.scan_series(series).await
     }
 
-    async fn scan_series(&self, mut series: SeriesSession) -> Result<SeriesSession> {
+    async fn scan_series(&self, series: SeriesSession) -> Result<SeriesSession> {
         let seasons = self.deps.metadata.seasons(series.show.tvmaze_id).await?;
+        self.scan_known_seasons(series, seasons).await
+    }
+
+    async fn scan_known_seasons(
+        &self,
+        mut series: SeriesSession,
+        mut seasons: Vec<u32>,
+    ) -> Result<SeriesSession> {
+        seasons.sort_unstable();
+        seasons.dedup();
+        series.bar = crate::rank::effective_bar(self.bar, &series.parsed.request, &self.prefs);
         let listed = if self.history.is_some() {
             Ok(None)
         } else {
@@ -142,7 +215,11 @@ impl Usenaut {
             };
             let (first, second, third) = tokio::join!(scan(0), scan(1), scan(2));
             for outcome in [first?, second?, third?].into_iter().flatten() {
-                let (row, query, warning) = outcome;
+                let (row, query, warning, snapshot) = outcome;
+                if snapshot.incomplete {
+                    series.incomplete.insert(row.season);
+                }
+                series.seasons.insert(row.season, snapshot);
                 if let Some(warning) = warning
                     && !series.banners.contains(&warning)
                 {
@@ -152,11 +229,13 @@ impl Usenaut {
                 series.rows.push(row);
             }
         }
-        if series.rows.iter().all(|row| row.aired == 0) {
+        if series.rows.iter().all(|row| row.aired == 0) && series.incomplete.is_empty() {
             return Err(Error::Unsupported {
                 what: format!("{}: no season has aired yet", series.show.name),
             });
         }
+        series.retained.clear();
+        series.retained_rows.clear();
         Ok(series)
     }
 
@@ -165,12 +244,20 @@ impl Usenaut {
         series: &SeriesSession,
         history: Option<&History>,
         season: u32,
-    ) -> Result<(SeasonRow, String, Option<String>)> {
-        let episodes = self
-            .deps
-            .metadata
-            .episodes(series.show.tvmaze_id, season)
-            .await?;
+    ) -> Result<(SeasonRow, String, Option<String>, SeasonSession)> {
+        let retained = series.retained.get(&season);
+        let (episodes, metadata_failed) = match retained {
+            Some(evidence) => (evidence.episodes.clone(), false),
+            None => match self
+                .deps
+                .metadata
+                .episodes(series.show.tvmaze_id, season)
+                .await
+            {
+                Ok(episodes) => (episodes, false),
+                Err(_) => (Vec::new(), true),
+            },
+        };
         let aired: Vec<_> = episodes
             .iter()
             .filter(|ep| ep.aired)
@@ -206,7 +293,29 @@ impl Usenaut {
             have: count(have.len()),
             note: "search failed".to_owned(),
         };
-        if search.run(&query, None).await.is_ok() {
+        if !metadata_failed {
+            for page in series
+                .retained_rows
+                .iter()
+                .filter(|page| page.season == season)
+            {
+                search.reuse_page(&page.source, page.only);
+            }
+        }
+        let scanned = if metadata_failed {
+            row.note = "episode metadata unavailable".into();
+            search.incomplete = true;
+            false
+        } else if retained.is_some() {
+            true
+        } else {
+            search.run(&query, None).await.is_ok()
+        };
+        if !scanned {
+            search.incomplete = true;
+        }
+        let searched = scanned || !search.by_episode.is_empty();
+        if searched {
             for (episode, rows) in &search.by_episode {
                 if aired.binary_search(episode).is_err() {
                     search.unmapped_kept += rows.len();
@@ -273,7 +382,13 @@ impl Usenaut {
                 }
             };
         }
-        Ok((row, query, warning))
+        if row.note == "search failed" {
+            search.incomplete = true;
+        }
+        search
+            .by_episode
+            .retain(|episode, _| aired.contains(episode));
+        Ok((row, query, warning, search.snapshot(series, aired)))
     }
 
     pub async fn open_series_season(

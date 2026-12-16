@@ -306,3 +306,17 @@ It is a lookup, not a search step. It runs no ladder step, ranks nothing and dow
 nothing from NZBGeek. Downloads stay on Easynews HTTPS. Many releases are posted under random
 names, so a title search on Easynews finds files named after the release and not the obfuscated
 ones. The `--on-easynews` check counts only rows whose file name equals the posted one.
+
+### Bulk TV downloads
+
+Press `D` on the series screen to cover the show or on a season's
+plan screen to cover that season. In plain mode type `D` at either prompt.
+Inkling can also offer to check all seasons. The search keeps the request's
+limits and the history check. If a scan or history check fails, Usenaut
+leaves ordinary picks available.
+
+The floor defaults to 720p. The next screen shows the size, how many episodes
+fall below your bar and which seasons have new episodes. Press Y on the
+confirmation or answer yes in plain mode to start. Escape goes back. Empty
+plans have no confirmation key, and bulk downloads always skip episodes
+already in history. Run the request again later to pick up new episodes.

@@ -4,6 +4,8 @@
 //! `usenaut-core`. Nothing downloads without a `--pick`, a typed choice, or a `--yes` that
 //! the user's `on_clear_winner = "auto"` preference honours.
 
+mod desperate;
+
 use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -502,7 +504,7 @@ async fn drive(
             let why = season.failure.clone();
             return match drive_season(app, args, ctx, *season, input, out, err).await? {
                 SeasonEnd::Picked(report) => season_exit(&report),
-                SeasonEnd::Skipped => Ok(()),
+                SeasonEnd::Skipped | SeasonEnd::BulkPicked => Ok(()),
                 SeasonEnd::NoPlans => Err(Stop::failed(why.as_deref().unwrap_or("no results"))),
             };
         }
@@ -618,6 +620,7 @@ async fn drive(
 /// A season: show the plans, take a pick (never `--yes`: a season is not fetched at once),
 /// download that plan and report each episode.
 enum SeasonEnd {
+    BulkPicked,
     Picked(SeasonReport),
     Skipped,
     NoPlans,
@@ -677,19 +680,35 @@ async fn drive_series(
             return Err(Stop::usage(REFUSAL));
         }
     }
+    let mut request_bulk = series.bulk_requested;
     let mut current = None;
     let mut model = crate::tui::series::SeriesModel::from_series(series, &ctx.typed);
     let mut selected = model.opening();
     let mut banner = None;
     loop {
         let series = current.as_deref().unwrap_or(series);
-        let choice = if on_screen {
+        let choice = if request_bulk {
+            request_bulk = false;
+            Some(SeriesChoice::Desperate)
+        } else if on_screen {
             choose_series_on_screen(&model, &mut selected, banner.as_deref(), ctx)?
         } else {
             choose_series_plain(series, input, out, err)?
         };
-        let Some(n) = choice else {
-            return Ok(());
+        let n = match choice {
+            None => return Ok(()),
+            Some(SeriesChoice::Open(n)) => n,
+            Some(SeriesChoice::Desperate) => {
+                match desperate::choose(app, series, ctx, on_screen, input, out, err).await? {
+                    desperate::BulkResult::Downloaded => return Ok(()),
+                    desperate::BulkResult::Blocked(message) if on_screen => banner = Some(message),
+                    desperate::BulkResult::Blocked(message) => {
+                        let _ = writeln!(err, "{message}");
+                    }
+                    desperate::BulkResult::Back => {}
+                }
+                continue;
+            }
         };
         let plain = (!on_screen).then_some((&mut *input, &mut *out));
         let next = watch_search(ctx, err, plain, app.open_series_result(series, n))
@@ -705,6 +724,7 @@ async fn drive_series(
                     write_series(&new, out)
                         .map_err(|e| Stop::failed(format!("cannot write output: {e}")))?;
                 }
+                request_bulk = new.bulk_requested;
                 current = Some(new);
                 continue;
             }
@@ -719,9 +739,15 @@ async fn drive_series(
                 banner = Some(message);
             }
             SeasonEnd::Skipped => banner = None,
+            SeasonEnd::BulkPicked => return Ok(()),
             SeasonEnd::Picked(report) => return season_exit(&report),
         }
     }
+}
+
+enum SeriesChoice {
+    Open(u32),
+    Desperate,
 }
 
 fn choose_series_plain(
@@ -729,9 +755,9 @@ fn choose_series_plain(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<Option<u32>, Stop> {
+) -> Result<Option<SeriesChoice>, Stop> {
     loop {
-        let _ = write!(out, "season? (number, or q) ");
+        let _ = write!(out, "season? (number, D for desperate, or q) ");
         let _ = out.flush();
         let mut line = String::new();
         let read = input
@@ -740,10 +766,13 @@ fn choose_series_plain(
         if read == 0 || line.trim() == "q" {
             return Ok(None);
         }
+        if line.trim() == "D" {
+            return Ok(Some(SeriesChoice::Desperate));
+        }
         if let Ok(n) = line.trim().parse::<u32>()
             && series.rows.iter().any(|row| row.season == n)
         {
-            return Ok(Some(n));
+            return Ok(Some(SeriesChoice::Open(n)));
         }
         let _ = writeln!(
             err,
@@ -758,7 +787,7 @@ fn choose_series_on_screen(
     selected: &mut usize,
     banner: Option<&str>,
     ctx: &Ctx,
-) -> Result<Option<u32>, Stop> {
+) -> Result<Option<SeriesChoice>, Stop> {
     use crate::tui::series::{SeriesOutcome, on_series_key, render_series};
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
@@ -773,7 +802,8 @@ fn choose_series_on_screen(
         {
             match on_series_key(model, *selected, key) {
                 SeriesOutcome::Move(to) => *selected = to,
-                SeriesOutcome::Open(n) => return Ok(Some(n)),
+                SeriesOutcome::Open(n) => return Ok(Some(SeriesChoice::Open(n))),
+                SeriesOutcome::Desperate => return Ok(Some(SeriesChoice::Desperate)),
                 SeriesOutcome::Quit => return Ok(None),
                 SeriesOutcome::Ignored => {}
             }
@@ -840,31 +870,58 @@ async fn drive_season(
 
     let shown = season.plans.len();
     let mut held = None;
-    let (index, by) = match args.pick {
-        Some(n) if (1..=shown).contains(&n) => (n - 1, PickedBy::PickFlag),
-        Some(_) => {
-            return Err(Stop::usage(format!(
-                "usenaut: --pick must be between 1 and {shown}"
-            )));
+    let mut selection = 0;
+    let (index, by) = loop {
+        let choice = match args.pick {
+            Some(n) if (1..=shown).contains(&n) => break (n - 1, PickedBy::PickFlag),
+            Some(_) => {
+                return Err(Stop::usage(format!(
+                    "usenaut: --pick must be between 1 and {shown}"
+                )));
+            }
+            None if on_screen => choose_plan_on_screen(&season, ctx, &mut selection)?,
+            None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
+            None => season_prompt(&season, input, out, err)?,
+        };
+        match choice {
+            None => {
+                let _ = writeln!(out, "skipped");
+                return Ok(SeasonEnd::Skipped);
+            }
+            Some(SeasonChoice::Pick(plan, screen)) => {
+                held = screen;
+                break (plan, PickedBy::Typed);
+            }
+            Some(SeasonChoice::Desperate) => {
+                if on_screen {
+                    ctx.hidden_input.set(true);
+                }
+                let result = if args.yes || args.pick.is_some() {
+                    desperate::BulkResult::Blocked(
+                        "bulk downloads need an interactive request without --yes or --pick".into(),
+                    )
+                } else {
+                    match usenaut_core::get::SeriesSession::from_season(&season) {
+                        Ok(series) => {
+                            desperate::choose(app, &series, ctx, on_screen, input, out, err).await?
+                        }
+                        Err(error) => desperate::BulkResult::Blocked(printable(&error.to_string())),
+                    }
+                };
+                match result {
+                    desperate::BulkResult::Downloaded => return Ok(SeasonEnd::BulkPicked),
+                    desperate::BulkResult::Blocked(message) if on_screen => {
+                        if !season.banners.contains(&message) {
+                            season.banners.push(message);
+                        }
+                    }
+                    desperate::BulkResult::Blocked(message) => {
+                        let _ = writeln!(err, "{message}");
+                    }
+                    desperate::BulkResult::Back => {}
+                }
+            }
         }
-        None if on_screen => match choose_plan_on_screen(&season, ctx)? {
-            Some((index, screen)) => {
-                held = Some(screen);
-                (index, PickedBy::Typed)
-            }
-            None => {
-                let _ = writeln!(out, "skipped");
-                return Ok(SeasonEnd::Skipped);
-            }
-        },
-        None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
-        None => match season_prompt(&season, input, out, err)? {
-            Some(chosen) => chosen,
-            None => {
-                let _ = writeln!(out, "skipped");
-                return Ok(SeasonEnd::Skipped);
-            }
-        },
     };
     let report = match held {
         Some(held) => {
@@ -915,7 +972,16 @@ async fn drive_season(
 /// its progress, or `None` for a skip. Only an explicit pick (Enter or a digit) returns a plan:
 /// moving, scrolling and `x` download nothing. Nothing is written to stderr while the screen is
 /// up.
-fn choose_plan_on_screen(season: &SeasonSession, ctx: &Ctx) -> Result<Option<(usize, Held)>, Stop> {
+enum SeasonChoice {
+    Pick(usize, Option<Held>),
+    Desperate,
+}
+
+fn choose_plan_on_screen(
+    season: &SeasonSession,
+    ctx: &Ctx,
+    selected: &mut usize,
+) -> Result<Option<SeasonChoice>, Stop> {
     use crate::tui::season::{
         SeasonModel, SeasonOutcome, on_season_key, render_season, season_scroll_limit,
     };
@@ -923,12 +989,11 @@ fn choose_plan_on_screen(season: &SeasonSession, ctx: &Ctx) -> Result<Option<(us
 
     let (mut terminal, _screen) = enter_screen()?;
     let mut model = SeasonModel::from_season(season);
-    let mut selected = 0;
     let mut scroll = 0;
     loop {
         // The drawn frame's size: what the scroll limit must be worked out from.
         let drawn = terminal
-            .draw(|frame| render_season(frame, &model, selected, scroll))
+            .draw(|frame| render_season(frame, &model, *selected, scroll))
             .map_err(on_terminal)?
             .area;
         finish_search_handoff(ctx)?;
@@ -938,13 +1003,18 @@ fn choose_plan_on_screen(season: &SeasonSession, ctx: &Ctx) -> Result<Option<(us
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        match on_season_key(&model, selected, scroll, key) {
+        match on_season_key(&model, *selected, scroll, key) {
             SeasonOutcome::Move(plan) => {
-                selected = plan;
+                *selected = plan;
                 model.explanation = None;
                 scroll = 0;
             }
-            SeasonOutcome::Pick(plan) => return Ok(Some((plan, Held { terminal, _screen }))),
+            SeasonOutcome::Pick(plan) => {
+                return Ok(Some(SeasonChoice::Pick(
+                    plan,
+                    Some(Held { terminal, _screen }),
+                )));
+            }
             SeasonOutcome::Explain(plan) => {
                 model.explanation = match model.explanation {
                     Some(_) => None,
@@ -956,11 +1026,12 @@ fn choose_plan_on_screen(season: &SeasonSession, ctx: &Ctx) -> Result<Option<(us
                 // Not past what the pane, as drawn, can show: PgUp then moves what PgDn moved.
                 scroll = to.min(season_scroll_limit(
                     &model,
-                    selected,
+                    *selected,
                     drawn.width,
                     drawn.height,
                 ));
             }
+            SeasonOutcome::Desperate => return Ok(Some(SeasonChoice::Desperate)),
             SeasonOutcome::Skip => return Ok(None),
             SeasonOutcome::Ignored => {}
         }
@@ -1434,11 +1505,14 @@ fn season_prompt(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<Option<(usize, PickedBy)>, Stop> {
+) -> Result<Option<SeasonChoice>, Stop> {
     let shown = season.plans.len();
     let valid = |n: usize| (1..=shown).contains(&n);
     loop {
-        let _ = write!(out, "Pick 1-{shown}, x N to explain, s to skip: ");
+        let _ = write!(
+            out,
+            "Pick 1-{shown}, x N to explain, D for desperate, s to skip: "
+        );
         let _ = out.flush();
         let mut line = String::new();
         let read = input
@@ -1448,6 +1522,9 @@ fn season_prompt(
         if read == 0 || answer == "s" {
             return Ok(None);
         }
+        if answer == "D" {
+            return Ok(Some(SeasonChoice::Desperate));
+        }
         if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
             && valid(n)
         {
@@ -1455,7 +1532,7 @@ fn season_prompt(
                 let _ = writeln!(out, "  {}", printable(&line));
             }
         } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
-            return Ok(Some((n - 1, PickedBy::Typed)));
+            return Ok(Some(SeasonChoice::Pick(n - 1, None)));
         } else {
             let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
         }

@@ -80,6 +80,17 @@ impl Rig {
                 ))
             })
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        // Keep the series walkthrough fixture's download on the mock host.
+        let (_, below_bar) = series_pages.get_mut(7).ok_or("no season eight fixture")?;
+        below_bar["downURL"] = format!("{uri}/dl").into();
+        for row in below_bar["data"]
+            .as_array_mut()
+            .ok_or("no season eight rows")?
+        {
+            let size = row["rawSize"].as_u64().ok_or("no size")? / 1_000_000;
+            row["rawSize"] = size.into();
+            hashes.push((row["hash"].as_str().ok_or("no hash")?.to_owned(), size));
+        }
         let season = fixture("season-babylon5-s05-p1.json")?;
         let mut rick: Value = serde_json::from_str(include_str!(
             "../../../docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
@@ -904,7 +915,11 @@ fn series_needs_a_season_before_a_pick_and_plain_skip_fetches_nothing() -> TestR
     let refused = rig.run(&args, false, false)?;
     assert_eq!(refused.code, 2, "{}", refused.err);
     assert!(refused.err.contains("without a terminal"));
-    assert!(!refused.out.contains("season? (number, or q)"));
+    assert!(
+        !refused
+            .out
+            .contains("season? (number, D for desperate, or q)")
+    );
     let output = rig.run_input(&args, true, false, Some("1\n9\ns\nq\n"))?;
     assert_eq!(output.code, 0, "{} {}", output.out, output.err);
     assert!(
@@ -914,7 +929,7 @@ fn series_needs_a_season_before_a_pick_and_plain_skip_fetches_nothing() -> TestR
     );
     let (rows, _) = output
         .out
-        .split_once("season? (number, or q)")
+        .split_once("season? (number, D for desperate, or q)")
         .ok_or("missing plain prompt")?;
     assert_eq!(
         rows.lines().filter(|line| line.starts_with("s0")).count(),
@@ -931,7 +946,13 @@ fn plain_series_confirmed_pick_finishes_without_asking_for_another_season() -> T
     let args = ["--plain", "--no-llm", "rick and morty"];
     let output = rig.run_input(&args, true, false, Some("9\n1\n"))?;
     assert_eq!(output.code, 0, "{} {}", output.out, output.err);
-    assert_eq!(output.out.matches("season? (number, or q)").count(), 1);
+    assert_eq!(
+        output
+            .out
+            .matches("season? (number, D for desperate, or q)")
+            .count(),
+        1
+    );
     assert!(output.out.contains("1 saved, 2 diverged"), "{}", output.out);
     Ok(())
 }
@@ -1206,5 +1227,74 @@ fn a_plain_ask_opens_retained_season_results_before_a_separate_pick() -> TestRes
         1
     );
     assert!(!calls.iter().any(|r| r.url.path().starts_with("/dl/")));
+    Ok(())
+}
+
+#[test]
+fn bulk_series_uses_fresh_yes_and_skips_history_even_with_redownload() -> TestResult {
+    let rig = Rig::with_tmdb(false, false, true)?;
+    let seed = rig.run(
+        &["--pick", "1", "--no-llm", "rick and morty s09"],
+        false,
+        false,
+    )?;
+    assert_eq!(seed.code, 0, "{} {}", seed.out, seed.err);
+    let path = rig.tmp.path().join("data/usenaut/history.sqlite");
+    let before = std::fs::read(&path)?;
+    let args = ["--plain", "--no-llm", "--redownload", "rick and morty"];
+    let no = rig.run_input(&args, true, false, Some("D\n\nn\nq\n"))?;
+    assert_eq!(no.code, 0, "{}", no.err);
+    assert!(no.out.contains("get 1 episode? [y/N]"), "{}", no.out);
+    assert_eq!(std::fs::read(&path)?, before);
+    let yes = rig.run_input(&args, true, false, Some("D\n\ny\n"))?;
+    assert_eq!(yes.code, 0, "{} {}", yes.out, yes.err);
+    assert!(yes.out.contains("s08 E05 saved "), "{}", yes.out);
+    let repeat = rig.run_input(&args, true, false, Some("D\n\ny\n"))?;
+    assert_eq!(repeat.code, 0, "{} {}", repeat.out, repeat.err);
+    assert!(repeat.out.contains("nothing new to get"), "{}", repeat.out);
+    assert_eq!(
+        repeat
+            .out
+            .matches("season? (number, D for desperate, or q)")
+            .count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn bulk_model_choice_scans_the_show_and_stops_before_fetching() -> TestResult {
+    for request in ["rick and morty s01", "rick and morty s01e01"] {
+        let rig = Rig::new(false, false)?;
+        let config = rig.tmp.path().join("usenaut/config.toml");
+        let original = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            original
+                + &format!(
+                    "\n[llm]\nbase_url = \"{}/v1\"\nmodel = \"fixture\"\n",
+                    rig.server.uri()
+                ),
+        )?;
+        rig.rt.block_on(Mock::given(path("/v1/chat/completions")).respond_with(|req: &Request| {
+            let body = req.body_json::<Value>().unwrap_or(Value::Null);
+            let content = match body["response_format"]["json_schema"]["name"].as_str() {
+                Some("next_move") => serde_json::json!({"move":"ask","reason":"test","question":"Check this entire show?","options":["go_desperate"]}),
+                Some("poster_names") => serde_json::json!({"throwaway":[]}),
+                _ => return ResponseTemplate::new(400),
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":content.to_string()},"finish_reason":"stop"}]}))
+        }).mount(&rig.server));
+        let result = rig.run_input(&["--plain", request], true, false, Some("1\n\nn\nq\n"))?;
+        assert_eq!(result.code, 0, "{result:?}");
+        let (prior, rest) = result
+            .out
+            .split_once("you chose: Go desperate: check all seasons")
+            .ok_or(format!("{result:?}"))?;
+        assert!(prior.contains("1  Go desperate: check all seasons"));
+        assert!(rest.contains("720p (default)"));
+        assert!(rest.contains("below your bar"));
+        rig.assert_no_downloads()?;
+    }
     Ok(())
 }

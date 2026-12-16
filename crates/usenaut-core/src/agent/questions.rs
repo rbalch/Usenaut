@@ -45,6 +45,7 @@ pub enum Outcome {
     Series,
     Film(u32),
     Show(u32),
+    GoDesperate,
 }
 
 /// Matches Unicode 15.1 general category Cf, listed explicitly to avoid a dependency.
@@ -97,7 +98,7 @@ impl QuestionOption {
     }
 }
 
-pub(super) fn outcomes(facts: &Facts, dug: &Dug) -> Vec<OptionEntry> {
+pub(super) fn outcomes(facts: &Facts, dug: &Dug, deps: &super::DigDeps<'_>) -> Vec<OptionEntry> {
     let mut options = Vec::new();
     let mut season_rows = dug
         .other_seasons
@@ -144,8 +145,101 @@ pub(super) fn outcomes(facts: &Facts, dug: &Dug) -> Vec<OptionEntry> {
             },
             choice: Choice::Open(Outcome::Series),
         });
+        let (text, backed_by) = bulk_option(facts, dug, show, deps)
+            .unwrap_or_else(|| ("Go desperate: check all seasons".into(), String::new()));
+        options.push(OptionEntry {
+            option: QuestionOption {
+                id: "go_desperate".into(),
+                text,
+                backed_by,
+            },
+            choice: Choice::Open(Outcome::GoDesperate),
+        });
     }
     options
+}
+
+fn bulk_option(
+    facts: &Facts,
+    dug: &Dug,
+    show: &super::ShowFacts,
+    deps: &super::DigDeps<'_>,
+) -> Option<(String, String)> {
+    use crate::{get::Floor, rank::rank_for_episode, request::RequestKind};
+    use std::collections::BTreeSet;
+
+    let history = deps.history?;
+    let request = facts.request.as_ref()?;
+    if show.seasons.is_empty() {
+        return None;
+    }
+    let mut new = 0;
+    let mut have = 0;
+    let mut whole_show_step = None;
+    for &season in &show.seasons {
+        let evidence = dug.season_pages.get(&season)?;
+        whole_show_step = whole_show_step.max(evidence.whole_show_step);
+        let aired: BTreeSet<_> = evidence
+            .episodes
+            .iter()
+            .filter(|ep| ep.aired && ep.season == season)
+            .map(|ep| ep.number)
+            .collect();
+        let runtime = evidence
+            .episodes
+            .iter()
+            .filter(|ep| ep.aired)
+            .filter_map(|ep| ep.runtime_mins)
+            .min();
+        let mut request = request.clone();
+        request.kind = RequestKind::Season;
+        request.title = show.show.name.clone();
+        request.season = Some(season);
+        request.episodes.clear();
+        let mut eligible = BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for page in dug.tv_pages.iter().filter(|page| page.season == season) {
+            let ranked = rank_for_episode(
+                &page.source.page.rows,
+                &request,
+                &facts.prefs,
+                deps.behaviour,
+                runtime,
+            );
+            for row in ranked.candidates {
+                if row.candidate.parsed.season == Some(season)
+                    && let [episode] = row.candidate.parsed.episodes.as_slice()
+                    && page.only.is_none_or(|only| only == *episode)
+                    && seen.insert(row.candidate.row.hash.clone())
+                    && Floor::P720.admits(&row)
+                {
+                    eligible.insert(*episode);
+                }
+            }
+        }
+        let aired = aired.into_iter().collect::<Vec<_>>();
+        let owned = crate::get::already_have(
+            history,
+            &show.show.name,
+            show.show.premiered_year,
+            season,
+            &aired,
+        )
+        .ok()?;
+        have += owned.len();
+        new += aired
+            .iter()
+            .filter(|episode| eligible.contains(episode) && !owned.contains(episode))
+            .count();
+    }
+    let backing = whole_show_step.map_or_else(
+        || "series screen".into(),
+        |step| format!("from step {step}"),
+    );
+    Some((
+        format!("Go desperate: get everything available, all seasons ({new} new; you have {have})"),
+        backing,
+    ))
 }
 
 pub(super) fn offer(

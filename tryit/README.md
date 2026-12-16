@@ -173,3 +173,10 @@ Run `nix develop --command bash tryit/check-inkling-consent.sh` from the repo ro
 The check starts its own fixture server on port 8765. Pass a different port when that port
 is in use. It tests both season and episode picks, including keys sent during search and
 Ctrl-C. It prints the scratch directory with terminal captures and the fixture downloads.
+
+### Bulk TV confirmation
+
+Use a fresh fixture root with the server at scale 1000. Seed the history with
+`usenaut --pick 1 --no-llm "rick and morty s09"`. Open the series and press
+`D`, then Enter for the 720p floor. At the confirmation one episode remains
+in season 8. Escape goes back to the floor. Press Y on the confirmation to save it. A repeat run reports that there is nothing new to get.

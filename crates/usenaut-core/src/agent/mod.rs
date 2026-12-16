@@ -89,6 +89,8 @@ pub struct Facts {
     pub seen_hashes: std::collections::HashSet<String>,
     pub(crate) posters: std::collections::HashSet<String>,
     pub(crate) archive_pool: Option<crate::ladder::Pool>,
+    pub(crate) rule_season: Option<(u32, SeasonEvidence)>,
+    pub(crate) tv_pages: Vec<TvSearchPage>,
 }
 
 impl Facts {
@@ -112,6 +114,8 @@ impl Facts {
             seen_hashes: Default::default(),
             posters: Default::default(),
             archive_pool: None,
+            rule_season: None,
+            tv_pages: Vec::new(),
         }
     }
     pub(crate) fn remember_posters<'a>(
@@ -196,6 +200,21 @@ pub struct Dug {
     pub(crate) episode_pages: Vec<RowSource>,
     pub(crate) archive_pages: Vec<RowSource>,
     pub(crate) film_pages: Vec<RowSource>,
+    pub(crate) tv_pages: Vec<TvSearchPage>,
+    pub(crate) season_pages: std::collections::BTreeMap<u32, SeasonEvidence>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TvSearchPage {
+    pub season: u32,
+    pub only: Option<u32>,
+    pub source: RowSource,
+}
+
+#[derive(Clone)]
+pub(crate) struct SeasonEvidence {
+    pub episodes: Vec<crate::metadata::Episode>,
+    pub whole_show_step: Option<usize>,
 }
 
 impl Move {
@@ -295,6 +314,8 @@ impl Dug {
             episode_pages: vec![],
             archive_pages: vec![],
             film_pages: vec![],
+            season_pages: Default::default(),
+            tv_pages: Vec::new(),
         }
     }
     fn retain_season_row(
@@ -365,6 +386,8 @@ pub async fn dig(
         return Dug::new(DigEnd::NoLlm);
     };
     let mut dug = Dug::new(DigEnd::OutOfMoves);
+    dug.tv_pages = std::mem::take(&mut facts.tv_pages);
+    dug.season_pages.extend(facts.rule_season.take());
     let mut bad_answers = 0;
     let mut seen: std::collections::HashSet<_> = rules
         .rows
@@ -391,7 +414,7 @@ pub async fn dig(
                     describes: "ask the user using the listed moves and results".into(),
                 },
             );
-            questions::outcomes(&facts, &dug)
+            questions::outcomes(&facts, &dug, deps)
         } else {
             Vec::new()
         };
@@ -551,7 +574,7 @@ async fn execute(
     step: &mut StepRecord,
 ) {
     use crate::{
-        easynews::{SearchQuery, search_all},
+        easynews::{SearchQuery, merge_pages, search_all, search_window},
         rank,
         request::RequestKind,
     };
@@ -613,6 +636,13 @@ async fn execute(
                 .collect();
             if target_episodes.is_empty() {
                 step.other_seasons.push((season, 0));
+                dug.season_pages.insert(
+                    season,
+                    SeasonEvidence {
+                        episodes: Vec::new(),
+                        whole_show_step: matches!(step.mv, Some(Move::WholeShow)).then_some(step.n),
+                    },
+                );
                 continue;
             }
             target_episodes
@@ -630,10 +660,46 @@ async fn execute(
         } else {
             SearchQuery::new(attempt.query.clone(), attempt.file_type)
         };
-        let Ok(page) = search_all(deps.search, &query, facts.pages).await else {
+        let window = if facts.show.is_some() && attempt.file_type == FileType::Video {
+            search_window(deps.search, &query, facts.pages).await
+        } else {
+            search_all(deps.search, &query, facts.pages)
+                .await
+                .map(|page| (vec![page], false))
+        };
+        let Ok((pages, complete)) = window else {
             step.failed = true;
             continue;
         };
+        let raw_sources = if facts.show.is_some() && attempt.file_type == FileType::Video {
+            pages
+                .iter()
+                .map(|page| RowSource {
+                    scene_episode: query.scene_episode,
+                    query: attempt.query.clone(),
+                    file_type: attempt.file_type,
+                    page: std::sync::Arc::new(page.clone()),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if let Some(season) = other_season.or(request.season) {
+            let season_wide = other_season.is_some()
+                || attempt.query.ends_with(&format!(" s{season:02}"))
+                || attempt.query.ends_with(&format!(" season {season}"));
+            let only = match request.episodes.as_slice() {
+                [episode] if !season_wide => Some(*episode),
+                _ => None,
+            };
+            dug.tv_pages
+                .extend(raw_sources.iter().cloned().map(|source| TvSearchPage {
+                    season,
+                    only,
+                    source,
+                }));
+        }
+        let page = merge_pages(pages);
         step.found += page.rows.len();
         let page = std::sync::Arc::new(page);
         facts.remember_posters(&page.rows);
@@ -642,6 +708,36 @@ async fn execute(
             query: attempt.query.clone(),
             file_type: attempt.file_type,
             page: page.clone(),
+        };
+        if let Some(show) = &facts.show
+            && let Some(season) = other_season.or(request.season)
+            && attempt.query == format!("{} s{season:02}", show.show.name.to_lowercase())
+            && complete
+        {
+            let episodes = if requested {
+                show.episodes
+                    .iter()
+                    .filter(|ep| ep.season == season)
+                    .cloned()
+                    .collect()
+            } else {
+                target_episodes.clone()
+            };
+            if !episodes.is_empty() {
+                dug.season_pages.insert(
+                    season,
+                    SeasonEvidence {
+                        episodes,
+                        whole_show_step: matches!(step.mv, Some(Move::WholeShow)).then_some(step.n),
+                    },
+                );
+            }
+        }
+        let source_for = |hash: &str| {
+            raw_sources
+                .iter()
+                .find(|candidate| candidate.page.rows.iter().any(|row| row.hash == hash))
+                .unwrap_or(&source)
         };
         if attempt.file_type == FileType::Archive {
             dug.archive_pages.push(source);
@@ -656,7 +752,7 @@ async fn execute(
             for row in &page.rows {
                 if seen.insert(row.hash.clone()) {
                     fresh.insert(row.hash.as_str());
-                    dug.remember_source(&row.hash, &source, step.n);
+                    dug.remember_source(&row.hash, source_for(&row.hash), step.n);
                     if request.kind == RequestKind::Episode {
                         dug.episode_rows.push(row.clone());
                     }
@@ -731,7 +827,8 @@ async fn execute(
                     && aired(*episode)
                 {
                     count += 1;
-                    dug.retain_season_row(None, row, &source, step.n);
+                    let origin = source_for(&row.candidate.row.hash);
+                    dug.retain_season_row(None, row, origin, step.n);
                 }
             }
             step.season_found = Some((season, count));
@@ -774,7 +871,8 @@ async fn execute(
             let hash = &candidate.row.hash;
             if !requested {
                 if let Some(season) = other_season {
-                    dug.retain_season_row(Some(season), scored, &source, step.n);
+                    let origin = source_for(hash);
+                    dug.retain_season_row(Some(season), scored, origin, step.n);
                 }
                 continue;
             }
@@ -789,7 +887,7 @@ async fn execute(
 
             step.meets_bar |= rank::grade(candidate, &facts.prefs, runtime).meets(facts.bar);
             if !refinable {
-                dug.remember_source(hash, &source, step.n);
+                dug.remember_source(hash, source_for(hash), step.n);
             }
             dug.rows.push(scored);
         }

@@ -8,8 +8,10 @@
 
 mod archive;
 mod choice;
+mod desperate;
 pub(crate) mod movie;
 mod naming;
+pub use desperate::{DesperateApproval, DesperatePlan, DesperateSeason, Floor, floor_counts};
 mod season;
 mod series;
 pub use series::{SeasonRow, SeriesSession};
@@ -53,6 +55,7 @@ use crate::request::{
 use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 
 pub use choice::{Action, State};
+pub(crate) use season::already_have;
 pub use season::{
     EpisodeOutcome, PlanAdvice, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession,
     advised_plans, close_plans, plan_season, plan_season_with,
@@ -846,6 +849,7 @@ impl Usenaut {
         let tv = resolved.as_ref().map(|r| r.episode.clone());
         let mut facts_failed = false;
         let mut film_facts = None;
+        let mut tv_pages = Vec::new();
         let (page, mut climb, mut ranking) = if ladder {
             let (facts, failed) = self.film_facts(looked_up.found.as_mut()).await;
             facts_failed = failed;
@@ -864,14 +868,35 @@ impl Usenaut {
             film_facts = facts;
             (first, Some(climb), ranking)
         } else {
-            let page = Arc::new(
-                search_all(
-                    &*self.deps.search,
-                    &SearchQuery::new(query.clone(), self.file_type),
-                    self.pages,
-                )
-                .await?,
-            );
+            let search_query = SearchQuery::new(query.clone(), self.file_type);
+            let page = if resolved
+                .as_ref()
+                .is_some_and(|resolved| resolved.show.is_some())
+            {
+                let (pages, _) =
+                    crate::easynews::search_window(&*self.deps.search, &search_query, self.pages)
+                        .await?;
+                if let Some(season) = request.season {
+                    let only = request.episodes.first().copied();
+                    tv_pages = pages
+                        .iter()
+                        .map(|page| crate::agent::TvSearchPage {
+                            season,
+                            only,
+                            source: RowSource {
+                                scene_episode: search_query.scene_episode,
+                                query: query.clone(),
+                                file_type: self.file_type,
+                                page: Arc::new(page.clone()),
+                            },
+                        })
+                        .collect();
+                }
+                crate::easynews::merge_pages(pages)
+            } else {
+                search_all(&*self.deps.search, &search_query, self.pages).await?
+            };
+            let page = Arc::new(page);
             let ranking =
                 self.rank_found(&page.rows, &request, tv.as_ref(), looked_up.found.as_ref());
             (page, None, ranking)
@@ -906,6 +931,7 @@ impl Usenaut {
                 .or_else(|| looked_up.found.as_ref().and_then(|f| f.runtime_mins));
             facts.pages = self.pages;
             facts.show = resolved.as_ref().and_then(|r| r.show.clone());
+            facts.tv_pages = tv_pages;
             facts.remember_names(&ranking.candidates);
             if let Some(result) = &climb {
                 result.remember_posters(&mut facts);

@@ -19,7 +19,7 @@ use super::sisters::{
 };
 use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
 use crate::download::{CancelHandle, FetchedFile, FileProgress, ProgressEvent, ProgressSink};
-use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
+use crate::easynews::{FileType, SearchPage, SearchQuery};
 use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
 use crate::llm::{
@@ -363,13 +363,16 @@ impl fmt::Display for SeasonReport {
 
 /// A page of results and the query that found it, kept to sign downloads from and to search
 /// again when a signature has gone stale.
+#[derive(Clone)]
 struct FoundPage {
     scene_episode: bool,
     query: String,
     page: SearchPage,
+    only: Option<u32>,
 }
 
 /// A season request that found plans and is waiting for a pick.
+#[derive(Clone)]
 pub struct SeasonSession {
     pub agent_steps: Vec<crate::agent::StepRecord>,
     pub agent_rules: Vec<crate::agent::StepRecord>,
@@ -395,9 +398,13 @@ pub struct SeasonSession {
     /// What the user typed; history keeps it.
     text: String,
     /// What the files are saved and recorded under.
-    title: String,
-    year: Option<u16>,
-    season: u32,
+    pub(super) title: String,
+    pub(super) year: Option<u16>,
+    pub(super) season: u32,
+    aired: Vec<u32>,
+    show: Option<crate::metadata::ShowMatch>,
+    rows_by_episode: BTreeMap<u32, Vec<Scored>>,
+    pub(super) incomplete: bool,
     auth: Authorisation,
     pages: Vec<FoundPage>,
     /// Which of `pages` each row came from, by hash.
@@ -420,6 +427,42 @@ fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
 }
 
 impl SeasonSession {
+    pub fn aired(&self) -> &[u32] {
+        &self.aired
+    }
+    pub fn rows_by_episode(&self) -> &BTreeMap<u32, Vec<Scored>> {
+        &self.rows_by_episode
+    }
+    pub fn show(&self) -> Option<&crate::metadata::ShowMatch> {
+        self.show.as_ref()
+    }
+
+    pub(super) fn bulk_key(&self, candidate: &Candidate) -> SisterKey {
+        sister_key_with(candidate, &self.also_throwaway)
+    }
+
+    pub(super) fn bulk_have(&self, history: &history::History) -> Result<Vec<u32>> {
+        already_have(history, &self.title, self.year, self.season, &self.aired).map_err(|warning| {
+            Error::Unsupported {
+                what: format!("history unavailable: {warning}"),
+            }
+        })
+    }
+
+    pub(super) fn verify_bulk_history(&self, history: &history::History) -> Result<()> {
+        let have = self.bulk_have(history)?;
+        if self
+            .plans
+            .first()
+            .is_some_and(|plan| plan.episodes.iter().any(|ep| have.contains(&ep.episode)))
+        {
+            return Err(Error::Unsupported {
+                what: "bulk download history changed; review the plan again".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn reading_reason(&self) -> Option<&str> {
         self.reading_reason.as_deref()
     }
@@ -694,12 +737,13 @@ impl Run<'_> {
         );
         let sink: ProgressSink =
             Arc::new(move |e| progress.set(episode, e.bytes_done, e.bytes_per_sec));
-        let query = if found.scene_episode {
+        let mut query = if found.scene_episode {
             SearchQuery::scene_episode(found.query.clone(), FileType::Video)
         } else {
             SearchQuery::new(found.query.clone(), FileType::Video)
         };
 
+        query.page = found.page.page.max(1);
         let fetched = app
             .fetch_row(&target, &query, &found.page, row, app.timed(sink))
             .await;
@@ -904,6 +948,36 @@ impl Usenaut {
             .any(|row| crate::rank::grade(&row.candidate, &self.prefs, runtime).meets(bar));
         let mut facts = crate::agent::Facts::new(text, reading.clone(), bar, self.prefs.clone());
         facts.show = resolved.show.clone();
+        if let Some(show) = &facts.show {
+            facts.tv_pages = search
+                .pages
+                .iter()
+                .map(|found| crate::agent::TvSearchPage {
+                    season,
+                    only: found.only,
+                    source: crate::ladder::RowSource {
+                        query: found.query.clone(),
+                        scene_episode: found.scene_episode,
+                        file_type: FileType::Video,
+                        page: Arc::new(found.page.clone()),
+                    },
+                })
+                .collect();
+            if !degraded && !search.incomplete && search.failed.is_empty() {
+                facts.rule_season = Some((
+                    season,
+                    crate::agent::SeasonEvidence {
+                        episodes: show
+                            .episodes
+                            .iter()
+                            .filter(|ep| ep.season == season)
+                            .cloned()
+                            .collect(),
+                        whole_show_step: None,
+                    },
+                ));
+            }
+        }
         facts.seen_hashes = search
             .pages
             .iter()
@@ -972,6 +1046,10 @@ impl Usenaut {
         use crate::agent::Outcome;
         let (text, reading_reason) = reading;
         match outcome {
+            Outcome::GoDesperate => self
+                .bulk_series_from_agent(show, reading_reason, text.into(), parsed, llm, dug)
+                .await
+                .map(|session| super::Started::Series(Box::new(session))),
             Outcome::Series => {
                 // Keep the original request's limits when scanning or opening a season.
                 self.series_with_request(show.show, reading_reason, text.into(), parsed, llm)
@@ -998,6 +1076,7 @@ impl Usenaut {
                     resolved.episode.runtime_mins,
                     season,
                 );
+                search.incomplete = !dug.season_pages.contains_key(&season);
                 let retained = if show_season == Some(season) {
                     std::mem::take(&mut dug.own_season_rows)
                 } else {
@@ -1103,6 +1182,7 @@ impl Usenaut {
             rows,
             by_episode,
             failed,
+            incomplete,
             ..
         } = search;
 
@@ -1119,7 +1199,7 @@ impl Usenaut {
             rules_margin: None,
             bar: crate::rank::effective_bar(self.bar, &parsed.request, &self.prefs),
             searches: pages.len() + failed.len(),
-            banners: failed,
+            banners: failed.clone(),
             ignored_clause: parsed.ignored_clause.clone(),
             history_warning: None,
             failure: None,
@@ -1127,6 +1207,10 @@ impl Usenaut {
             title: resolved.title.clone(),
             year: resolved.year,
             season,
+            aired: aired.clone(),
+            show: resolved.show.as_ref().map(|facts| facts.show.clone()),
+            rows_by_episode: by_episode.clone(),
+            incomplete: degraded || incomplete || !failed.is_empty(),
             auth,
             page_of,
             details: by_episode
@@ -1239,7 +1323,7 @@ impl Usenaut {
     }
 }
 
-pub(super) fn already_have(
+pub(crate) fn already_have(
     history: &history::History,
     title: &str,
     year: Option<u16>,
@@ -1278,6 +1362,7 @@ pub(super) struct Searching<'a> {
     pub(super) by_episode: BTreeMap<u32, Vec<Scored>>,
     /// A banner for each gap query that failed.
     failed: Vec<String>,
+    pub(super) incomplete: bool,
 }
 
 impl<'a> Searching<'a> {
@@ -1301,6 +1386,7 @@ impl<'a> Searching<'a> {
             unmapped_kept: 0,
             by_episode: BTreeMap::new(),
             failed: Vec::new(),
+            incomplete: false,
         }
     }
 
@@ -1322,6 +1408,7 @@ impl<'a> Searching<'a> {
                     query: source.query.clone(),
                     scene_episode: source.scene_episode,
                     page: (*source.page).clone(),
+                    only: None,
                 });
                 self.pages.len() - 1
             });
@@ -1333,18 +1420,11 @@ impl<'a> Searching<'a> {
     /// Run `query`, rank what it found, and add the rows of the season (or of the episode
     /// `only`) to `by_episode`.
     pub(super) async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
-        let app = self.app;
         self.attempted.push(crate::agent::Attempt {
             query: query.to_owned(),
             file_type: FileType::Video,
         });
-        let page = match search_all(
-            &*app.deps.search,
-            &SearchQuery::new(query.to_owned(), FileType::Video),
-            SEARCH_PAGES,
-        )
-        .await
-        {
+        let pages = match self.fetch_pages(query).await {
             Ok(page) => page,
             Err(error) => {
                 self.rules.push(crate::agent::StepRecord {
@@ -1357,14 +1437,50 @@ impl<'a> Searching<'a> {
                 return Err(error);
             }
         };
-        self.rows += page.rows.len();
+        self.add_pages(query, false, only, pages, false);
+        Ok(())
+    }
+
+    pub(super) fn reuse_page(&mut self, source: &crate::ladder::RowSource, only: Option<u32>) {
+        self.add_pages(
+            &source.query,
+            source.scene_episode,
+            only,
+            vec![(*source.page).clone()],
+            true,
+        );
+    }
+
+    fn add_pages(
+        &mut self,
+        query: &str,
+        scene_episode: bool,
+        only: Option<u32>,
+        pages: Vec<SearchPage>,
+        retained: bool,
+    ) {
+        let app = self.app;
+        let raw = pages
+            .iter()
+            .flat_map(|page| page.rows.iter().cloned())
+            .collect::<Vec<_>>();
+        self.rows += raw.len();
         let ranking = rank_for_episode(
-            &page.rows,
+            &raw,
             &self.request,
             &app.prefs,
             &app.config.behaviour,
             self.runtime,
         );
+        if retained
+            && !ranking.candidates.iter().any(|row| {
+                row.candidate.parsed.season == Some(self.season)
+                    && matches!(row.candidate.parsed.episodes.as_slice(), [_])
+            })
+        {
+            self.dropped.extend(ranking.dropped);
+            return;
+        }
         let bar = crate::rank::effective_bar(app.bar, &self.request, &app.prefs);
         let meets_bar = ranking
             .candidates
@@ -1373,11 +1489,23 @@ impl<'a> Searching<'a> {
         self.rules.push(crate::agent::initial_step(
             query,
             FileType::Video,
-            page.rows.len(),
+            raw.len(),
             &ranking,
             meets_bar,
         ));
-        let at = self.pages.len();
+        let mut origins = HashMap::new();
+        for page in pages {
+            let at = self.pages.len();
+            for row in &page.rows {
+                origins.entry(row.hash.clone()).or_insert(at);
+            }
+            self.pages.push(FoundPage {
+                scene_episode,
+                query: query.to_owned(),
+                page,
+                only,
+            });
+        }
         self.dropped.extend(ranking.dropped);
         for scored in ranking.candidates {
             let parsed = &scored.candidate.parsed;
@@ -1386,16 +1514,69 @@ impl<'a> Searching<'a> {
                 continue;
             };
             if parsed.season == Some(self.season) && only.is_none_or(|n| n == *episode) {
-                self.page_of.insert(scored.candidate.row.hash.clone(), at);
-                self.by_episode.entry(*episode).or_default().push(scored);
+                let hash = &scored.candidate.row.hash;
+                if let Some(at) = origins.get(hash)
+                    && let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.page_of.entry(hash.clone())
+                {
+                    entry.insert(*at);
+                    self.by_episode.entry(*episode).or_default().push(scored);
+                }
             }
         }
-        self.pages.push(FoundPage {
-            scene_episode: false,
-            query: query.to_owned(),
-            page,
-        });
-        Ok(())
+    }
+
+    async fn fetch_pages(&mut self, query: &str) -> Result<Vec<SearchPage>> {
+        let request = SearchQuery::new(query, FileType::Video);
+        let (pages, complete) =
+            crate::easynews::search_window(&*self.app.deps.search, &request, SEARCH_PAGES).await?;
+        self.incomplete |= !complete;
+        Ok(pages)
+    }
+
+    pub(super) fn snapshot(self, series: &super::SeriesSession, aired: Vec<u32>) -> SeasonSession {
+        let details = self
+            .by_episode
+            .values()
+            .flatten()
+            .map(|row| {
+                (
+                    row.candidate.row.hash.clone(),
+                    (row.score, choice::breakdown(row)),
+                )
+            })
+            .collect();
+        SeasonSession {
+            agent_steps: Vec::new(),
+            agent_rules: Vec::new(),
+            agent_banner: None,
+            agent_provenance: HashMap::new(),
+            agent_other_seasons: BTreeMap::new(),
+            agent_other_sources: HashMap::new(),
+            plan_advice: None,
+            rules_margin: None,
+            bar: series.bar(),
+            plans: Vec::new(),
+            searches: self.attempted.len(),
+            banners: Vec::new(),
+            ignored_clause: None,
+            history_warning: None,
+            failure: None,
+            reading_reason: Some(series.reason.clone()),
+            text: series.text.clone(),
+            title: series.show.name.clone(),
+            year: series.show.premiered_year,
+            season: self.season,
+            aired,
+            show: Some(series.show.clone()),
+            rows_by_episode: self.by_episode,
+            auth: Authorisation::Asked,
+            pages: self.pages,
+            page_of: self.page_of,
+            details,
+            also_throwaway: BTreeSet::new(),
+            incomplete: self.incomplete,
+        }
     }
 }
 
