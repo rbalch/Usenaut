@@ -259,6 +259,18 @@ A list reads one result page for a film or episode by default. Set `--pages N` t
 change that limit. The bare request and `get` read up to three pages. Season and
 sister-episode searches keep their three-page limit in all forms.
 
+For a bare video title, Usenaut asks TVmaze and TMDB at the same time. The first
+exact TV show match wins over an unreleased film. The first released exact film
+match wins when TVmaze has no matching show. When both fit, Usenaut uses the film
+and says so. A show opens its latest aired season. A season or episode marker
+keeps its explicit meaning.
+
+The reading appears before other notices in the list, plain prompt and screens.
+When neither service can name a match, Usenaut keeps the original routing.
+It searches the original film title once and can still look up a different
+title suggested after an empty TMDB result. Raw and audio listings bypass this
+classification.
+
 Running `usenaut` alone gives clap's missing `TEXT` error. A subcommand name takes
 precedence over request text. `usenaut doctor` runs the health check, and
 `usenaut "doctor who"` searches for Doctor Who.

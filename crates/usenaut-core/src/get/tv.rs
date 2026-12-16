@@ -147,6 +147,7 @@ pub(super) async fn resolve_season(
     metadata: &dyn MetadataProvider,
     request: &Request,
     season: u32,
+    selected_show: Option<crate::metadata::ShowMatch>,
 ) -> Result<Resolved> {
     let from_the_request = |why: Option<Error>| Resolved {
         title: title_case(&request.title),
@@ -164,12 +165,16 @@ pub(super) async fn resolve_season(
         }),
         aired: Vec::new(),
     };
-    let shows = match metadata.find_show(&request.title, request.year).await {
-        Ok(shows) => shows,
-        Err(e) => return Ok(from_the_request(Some(e))),
-    };
-    let Some(show) = shows.into_iter().next() else {
-        return Ok(from_the_request(None));
+    let show = if let Some(show) = selected_show {
+        show
+    } else {
+        match metadata.find_show(&request.title, request.year).await {
+            Ok(shows) => match shows.into_iter().next() {
+                Some(show) => show,
+                None => return Ok(from_the_request(None)),
+            },
+            Err(e) => return Ok(from_the_request(Some(e))),
+        }
     };
     let seasons = match metadata.seasons(show.tvmaze_id).await {
         Ok(seasons) => seasons,

@@ -47,6 +47,17 @@ pub(crate) async fn resolve(
     request: &Request,
     text: &str,
 ) -> Resolution {
+    let movies = metadata.find_movie(&request.title, request.year).await;
+    resolve_with_lookup(metadata, llm, request, text, movies).await
+}
+
+pub(super) async fn resolve_with_lookup(
+    metadata: &dyn MetadataProvider,
+    llm: Option<&dyn LlmClient>,
+    request: &Request,
+    text: &str,
+    movies: crate::resolve::Movies,
+) -> Resolution {
     let mut out = Resolution::default();
     let unavailable = |mut out: Resolution, error: Error| {
         out.found = None;
@@ -55,22 +66,23 @@ pub(crate) async fn resolve(
         out.banners = vec![METADATA_UNAVAILABLE_BANNER.to_owned()];
         out
     };
-    let matches = match metadata.find_movie(&request.title, request.year).await {
+    let matches = match movies {
         // This provider looks up no movies: nothing to say.
         Ok(None) => return out,
         Err(e) => return unavailable(out, e),
         Ok(Some(matches)) => matches,
     };
-    if let Some(first) = matches.into_iter().next() {
+    let original_title = normalise_title(&request.title, true);
+    if let Some(chosen) = choose_movie(matches, &original_title) {
         // Say so when the film is not the one named, apart from how it is spelt.
-        if normalise_title(&first.title, true) != normalise_title(&request.title, true) {
+        if normalise_title(&chosen.title, true) != original_title {
             out.banners.push(format!(
                 "using \"{}\" for \"{}\"",
-                label(&first),
+                label(&chosen),
                 request.title
             ));
         }
-        adopt(&mut out, request, first);
+        adopt(&mut out, request, chosen);
         return out;
     }
 
@@ -88,11 +100,15 @@ pub(crate) async fn resolve(
     };
     let mut found: Vec<MovieMatch> = Vec::new();
     for title in suggestions {
+        let normalised = normalise_title(&title, true);
+        if normalised == original_title {
+            continue;
+        }
         match metadata.find_movie(&title, request.year).await {
             Err(e) => return unavailable(out, e),
             Ok(Some(matches)) => {
                 // Two suggestions can be the same film.
-                if let Some(m) = matches.into_iter().next()
+                if let Some(m) = choose_movie(matches, &normalised)
                     && !found.iter().any(|f| f.tmdb_id == m.tmdb_id)
                 {
                     found.push(m);
@@ -125,6 +141,12 @@ pub(crate) async fn resolve(
     out.swapped = true;
     adopt(&mut out, request, chosen);
     out
+}
+
+/// Use the detail lookup's choice while keeping the provider's best fallback.
+fn choose_movie(matches: Vec<MovieMatch>, normalised_title: &str) -> Option<MovieMatch> {
+    let index = MovieMatch::released_title_index(&matches, normalised_title).unwrap_or(0);
+    matches.into_iter().nth(index)
 }
 
 /// `Title (2024)`, or `Title` when TMDB has no date.

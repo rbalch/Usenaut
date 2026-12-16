@@ -505,6 +505,7 @@ impl MetadataProvider for OneFilm {
     }
     async fn find_movie(&self, _: &str, _: Option<u16>) -> CoreResult<Option<Vec<MovieMatch>>> {
         Ok(Some(vec![MovieMatch {
+            released: true,
             tmdb_id: 1,
             title: "Tryit Rar Movie".to_owned(),
             year: Some(2001),

@@ -147,3 +147,12 @@ order = [
   { id = "p2", reason = "canned: Ivy includes episode titles" },
   { id = "p1", reason = "canned: Kontrast covers the whole season" },
 ]
+
+[[route]]
+query = "rick and morty s09"
+page = 1
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
+
+[[route]]
+query = "fargo"
+file = "docs/specs/easynews-api/fixtures/search-empty.json"

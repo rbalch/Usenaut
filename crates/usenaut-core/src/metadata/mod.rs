@@ -170,8 +170,17 @@ pub struct MovieMatch {
     pub tmdb_id: u32,
     pub title: String,
     pub year: Option<u16>,
+    pub released: bool,
     pub popularity: f64,
     pub runtime_mins: Option<u32>,
+}
+
+impl MovieMatch {
+    /// The first released exact title in provider rank order.
+    pub(crate) fn released_title_index(hits: &[Self], normalised_title: &str) -> Option<usize> {
+        hits.iter()
+            .position(|hit| hit.released && normalise_title(&hit.title, true) == normalised_title)
+    }
 }
 
 /// A title a film is known by in one country.

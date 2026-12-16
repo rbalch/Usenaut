@@ -54,17 +54,22 @@ Quit the screen with `q` to skip the download.
 The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
 `search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
 `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
-Try-it config points `[metadata] tvmaze_base_url` at it.
+Try-it config points `[metadata] tvmaze_base_url` at it. A missing show search
+returns an empty list. An unknown show ID returns 404. The Rick and Morty episode
+capture contains the episodes aired by 2026-12-15.
 
 The server also stands in for TMDB: `GET /3/search/movie?query=<text>` answers the captured
 `search-dune-part-two.json` when the query, normalised (lower-case, punctuation to single spaces),
 is `dune part two`, `search-transformers-revenge-of-the-fallen.json` when it is `transformers
-revenge of the fallen`, and an empty result list for any other; `GET /3/movie/<id>` answers
+revenge of the fallen`, synthetic film facts for `rick and morty` and `fargo`,
+and an empty result list for any other; `GET /3/movie/<id>` answers
 `movie-<id>.json` (with any `append_to_response`: `movie-8373.json` holds the alternative titles
 and external ids) and `GET /3/collection/<id>` answers `collection-<id>.json`. All read
 `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key` value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
 `USENAUT_TMDB_API_KEY=tryit` to look films up, or leave it unset to see the
-`metadata unavailable` banner.
+`metadata unavailable` banner. Use that fixture key for the movie or TV
+walkthrough. `rick and morty` opens the fixture's season 9 plans and `fargo`
+shows the conflicting show and film matches before its empty file results.
 
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
 `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of `routes.toml` (each is the

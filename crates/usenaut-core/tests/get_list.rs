@@ -131,3 +131,20 @@ async fn parse_failure_is_reported_in_lead_only() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reading_reason_is_separate_from_session_banners() -> TestResult {
+    let (app, _) = rig(None)?;
+    let session = start(&app.with_pages(1), "dune part two").await?;
+    assert_eq!(
+        session.reading_reason(),
+        Some("read as typed (TVmaze unreachable) (TMDB unreachable)")
+    );
+    assert!(
+        !session
+            .banners
+            .iter()
+            .any(|line| line.starts_with("read as"))
+    );
+    Ok(())
+}

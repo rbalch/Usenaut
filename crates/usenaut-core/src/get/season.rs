@@ -370,6 +370,7 @@ struct FoundPage {
 
 /// A season request that found plans and is waiting for a pick.
 pub struct SeasonSession {
+    pub(super) reading_reason: Option<String>,
     pub plan_advice: Option<PlanAdvice>,
     rules_margin: Option<i32>,
     pub bar: super::Bar,
@@ -412,6 +413,10 @@ fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
 }
 
 impl SeasonSession {
+    pub fn reading_reason(&self) -> Option<&str> {
+        self.reading_reason.as_deref()
+    }
+
     /// How many episodes picking plan `plan` (0-based) fetches; 0 when there is no such plan.
     pub fn fetch_count(&self, plan: usize, redownload: bool) -> usize {
         self.plans
@@ -821,12 +826,14 @@ impl Usenaut {
         auth: Authorisation,
         parsed: ParsedRequest,
         llm: Option<Arc<dyn LlmClient>>,
+        selected_show: Option<crate::metadata::ShowMatch>,
     ) -> Result<SeasonSession> {
         let request = parsed.request.clone();
         let season = request.season.ok_or_else(|| Error::Unsupported {
             what: "a season request needs a season".to_owned(),
         })?;
-        let resolved = tv::resolve_season(&*self.deps.metadata, &request, season).await?;
+        let resolved =
+            tv::resolve_season(&*self.deps.metadata, &request, season, selected_show).await?;
         let name = resolved
             .episode
             .canonical
@@ -881,6 +888,7 @@ impl Usenaut {
         } = search;
 
         let mut session = SeasonSession {
+            reading_reason: None,
             plans: Vec::new(),
             plan_advice: None,
             rules_margin: None,
