@@ -1,5 +1,7 @@
 //! The shortlist screen: drawing and keys.
 
+use std::time::Instant;
+
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyModifiers;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -14,6 +16,7 @@ use super::dig::render_dig;
 use super::dropped::{PANEL_HEIGHT, render_dropped_list, render_dropped_panel};
 use super::input::{InputOutcome, LineInput, on_input_key};
 use super::theme::{self, component_colour};
+use super::thinking::thinking_line;
 use super::{KeyCode, KeyEvent, PartView, RowView, ShortlistModel};
 
 /// The screen's own state: the cursor and which panels are open.
@@ -107,7 +110,9 @@ fn chrome(model: &ShortlistModel, state: &ViewState, area: Rect) -> Chrome {
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(rows_of(model.banners.len())),
-        Constraint::Length(u16::from(model.status.is_some())),
+        Constraint::Length(u16::from(
+            model.status.is_some() || model.thinking.is_some(),
+        )),
         Constraint::Length(u16::from(state.refine.is_some())),
         Constraint::Length(1),
     ])
@@ -195,7 +200,9 @@ pub fn render(frame: &mut Frame, model: &ShortlistModel, state: &ViewState) {
             .join("\n")
     };
     frame.render_widget(Paragraph::new(text(&model.banners)), chrome.banners);
-    if let Some(line) = &model.status {
+    if let Some(thinking) = &model.thinking {
+        frame.render_widget(thinking_line(thinking, Instant::now()), chrome.status);
+    } else if let Some(line) = &model.status {
         frame.render_widget(Paragraph::new(clean(line)), chrome.status);
     }
     if let Some(input) = &state.refine {
@@ -571,7 +578,7 @@ pub(super) fn clean(text: &str) -> String {
 }
 
 /// `text` cut to `width` cells, ending in `…` when anything was cut.
-pub(super) fn truncate(text: &str, width: usize) -> String {
+pub(crate) fn truncate(text: &str, width: usize) -> String {
     if text.chars().map(cells).sum::<usize>() <= width {
         return text.to_owned();
     }

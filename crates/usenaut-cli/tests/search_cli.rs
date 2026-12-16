@@ -486,7 +486,7 @@ fn ranked_rows_show_the_merged_resolution_like_why_does() -> TestResult {
 
 // ---- G-07: the LLM as an adviser ----
 
-const ASKING: &str = "asking the LLM…";
+const READING: &str = "inkling · reading the request…";
 
 /// What the `[llm]` of a run is.
 enum Llm {
@@ -620,7 +620,7 @@ fn an_llm_that_read_the_clause_drops_the_rows_it_excludes_and_the_clause_is_neve
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(got.queries, ["dune part two"]);
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(o.err.contains(READING), "{}", o.err);
     assert!(!o.out.contains("LLM offline"));
     let (ranked, dropped) = o.out.split_once("dropped:").ok_or("no dropped section")?;
     assert!(!ranked.contains("Kebab"), "{}", o.out);
@@ -647,7 +647,11 @@ fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestR
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(got.llm_requests, 1);
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(
+        o.err.contains("inkling · ranking 2 close releases…"),
+        "{}",
+        o.err
+    );
     // Step 1's line comes before the rows; the rows and their reasons follow it.
     let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
     assert!(lines[0].contains("ildragonero2"), "{}", o.out);
@@ -738,7 +742,10 @@ fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult 
         o.out
     );
     assert_eq!(
-        o.err.lines().filter(|l| *l == ASKING).count(),
+        o.err
+            .lines()
+            .filter(|l| l.starts_with("inkling · "))
+            .count(),
         1,
         "{}",
         o.err
@@ -766,7 +773,7 @@ fn no_llm_asks_nothing_and_reports_the_ignored_clause_on_stderr() -> TestResult 
         "{}",
         o.err
     );
-    assert!(!o.out.contains("LLM") && !o.err.contains(ASKING));
+    assert!(!o.out.contains("LLM") && !o.err.contains("inkling · "));
     assert_eq!(got.queries, ["dune part two"]);
     Ok(())
 }

@@ -179,6 +179,7 @@ fn shortlist(dig: DigModel) -> ShortlistModel {
         banners: Vec::new(),
         report: Vec::new(),
         status: None,
+        thinking: None,
         command: "get \"transformers revenge of the fallen\"".to_owned(),
         bar: "1080p".to_owned(),
         met: 1,

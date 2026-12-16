@@ -82,6 +82,7 @@ pub fn run(
                 plain: args.plain,
             },
             env,
+            terminals,
             out,
             err,
         );

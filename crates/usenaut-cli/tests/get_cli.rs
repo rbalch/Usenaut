@@ -373,6 +373,8 @@ fn run_setup(
             terminals: usenaut_cli::Terminals {
                 input: tty,
                 output: setup.output_is_tty,
+                error: false,
+                error_columns: || None,
                 screen,
             },
             out: &mut out,
@@ -1188,6 +1190,8 @@ mod interrupt {
                 terminals: Terminals {
                     input: false,
                     output: false,
+                    error: false,
+                    error_columns: || None,
                     screen: false,
                 },
                 out: &mut out,
@@ -1763,7 +1767,7 @@ fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, B
     run_setup(&setup, args, input, tty)
 }
 
-const ASKING: &str = "asking the LLM…";
+const READING: &str = "inkling · reading the request…";
 
 /// Under `--scale 1000` ildragonero2 (37) is `c1` and Kebab (31) is `c2`: the one near-tie.
 fn kebab_first() -> serde_json::Value {
@@ -1777,6 +1781,33 @@ fn saved_bytes(o: &Outcome) -> Result<u64, Box<dyn Error>> {
     let line = o.saved_line().ok_or("no saved line")?;
     let (_, tail) = line.rsplit_once(" (").ok_or("no size")?;
     Ok(tail.strip_suffix(" bytes)").ok_or("tail")?.parse()?)
+}
+
+#[test]
+fn get_names_the_request_job_on_stderr_when_the_model_answers() -> TestResult {
+    let llm = Llm::Serves {
+        request: Some(serde_json::json!({
+            "kind": "Movie", "title": "dune part two", "latest_season": false,
+            "overrides": {"exclude_resolutions": ["2160p"], "max_resolution": null, "max_size_gb": null}
+        })),
+        advice: None,
+    };
+    let o = llm_run(
+        llm,
+        &["get", "dune part two but not 4k", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.llm_requests >= 1);
+    assert_eq!(
+        o.err.lines().filter(|line| *line == READING).count(),
+        1,
+        "{}",
+        o.err
+    );
+    assert!(!o.err.contains("asking the LLM"));
+    Ok(())
 }
 
 #[test]
@@ -1795,12 +1826,17 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
         o.out
     );
     assert_eq!(
-        o.err.lines().filter(|l| *l == ASKING).count(),
+        o.err
+            .lines()
+            .filter(|l| l.starts_with("inkling · "))
+            .count(),
         1,
         "a down LLM costs one call: {}",
         o.err
     );
-    assert!(!o.out.contains(ASKING));
+    assert!(o.err.contains(READING), "{}", o.err);
+    assert!(!o.err.contains("asking the LLM"));
+    assert!(!o.out.contains("inkling · "));
     assert!(
         !o.out.contains("LLM:"),
         "no reason without advice: {}",
@@ -1837,7 +1873,11 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(o.llm_requests, 2, "the name rescue, then the advice");
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(
+        o.err.contains("inkling · ranking 2 close releases…"),
+        "{}",
+        o.err
+    );
     let lines: Vec<&str> = o.out.lines().collect();
     let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
     let kebab = at("MAX.WEB-DL").ok_or("no Kebab row")?;
@@ -1898,7 +1938,7 @@ fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResu
     assert_eq!(o.llm_requests, 0);
     assert!(!o.out.contains("LLM"), "{}", o.out);
     assert!(
-        !o.err.contains("LLM") && !o.err.contains(ASKING),
+        !o.err.contains("LLM") && !o.err.contains("inkling · "),
         "{}",
         o.err
     );
@@ -1923,7 +1963,7 @@ fn no_llm_still_reports_a_clause_the_rules_left_out_on_stderr() -> TestResult {
         o.err
     );
     assert!(!o.out.contains("LLM offline"), "{}", o.out);
-    assert!(!o.err.contains(ASKING));
+    assert!(!o.err.contains("inkling · "));
     Ok(())
 }
 
@@ -1971,6 +2011,11 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
     };
     let o = llm_run(llm, &["get", "dune part two"], "r nothing huge\ns\n", true)?;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.err.contains("inkling · reading your change…"),
+        "{}",
+        o.err
+    );
     // At a real terminal the user's Enter ends the prompt line; the scripted input does not.
     let out = o.out.replace("s to skip: ", "s to skip: \n");
     assert!(

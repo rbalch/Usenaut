@@ -11,7 +11,7 @@ use usenaut_core::config::Config;
 use usenaut_core::easynews::{SearchBackend, SearchPage, SearchQuery};
 use usenaut_core::error::Error as CoreError;
 use usenaut_core::get::{Authorisation, Deps, DownloadOverrides, Session, Usenaut};
-use usenaut_core::llm::LlmClient;
+use usenaut_core::llm::{Job, LlmClient};
 use usenaut_core::prefs::VideoPrefs;
 use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
 
@@ -42,6 +42,7 @@ struct Down;
 impl LlmClient for Down {
     async fn chat_json(
         &self,
+        _: &Job,
         _: &str,
         _: &str,
         _: &str,

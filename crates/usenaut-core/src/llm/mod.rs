@@ -11,12 +11,79 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::request::ParsedRequest;
 
 pub use client::OpenAiCompatible;
 pub use jobs::advise;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Job {
+    ReadRequest,
+    OrderNearTies(usize),
+    ReadPosterNames(usize),
+    SuggestTitles,
+    ReadOddNames(usize),
+    ReadRefinement,
+    SuggestPreference,
+    DidYouMean,
+}
+
+impl std::fmt::Display for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadRequest => f.write_str("reading the request"),
+            Self::OrderNearTies(n) => write!(f, "ranking {n} close releases"),
+            Self::ReadPosterNames(n) => write!(f, "reading {n} uploader names"),
+            Self::SuggestTitles => f.write_str("thinking of other titles"),
+            Self::ReadOddNames(n) => write!(f, "reading {n} odd release names"),
+            Self::ReadRefinement => f.write_str("reading your change"),
+            Self::SuggestPreference => f.write_str("reading your preference"),
+            Self::DidYouMean => f.write_str("checking the spelling"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Activity {
+    Started(String),
+    Finished,
+}
+
+/// Reports calls to the adapter. Place this inside a [`Tripping`] so skipped calls stay quiet.
+pub struct Announcing {
+    inner: Arc<dyn LlmClient>,
+    activity: mpsc::UnboundedSender<Activity>,
+}
+
+impl Announcing {
+    pub fn new(inner: Arc<dyn LlmClient>) -> (Self, mpsc::UnboundedReceiver<Activity>) {
+        let (activity, receiver) = mpsc::unbounded_channel();
+        (Self { inner, activity }, receiver)
+    }
+}
+
+#[async_trait]
+impl LlmClient for Announcing {
+    async fn chat_json(
+        &self,
+        job: &Job,
+        system: &str,
+        user: &str,
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let _ = self.activity.send(Activity::Started(job.to_string()));
+        let answer = self
+            .inner
+            .chat_json(job, system, user, schema_name, schema)
+            .await;
+        let _ = self.activity.send(Activity::Finished);
+        answer
+    }
+}
 
 /// One structured chat call.
 #[async_trait]
@@ -26,6 +93,7 @@ pub trait LlmClient: Send + Sync {
     /// Sends only `Content-Type`.
     async fn chat_json(
         &self,
+        job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,
@@ -158,6 +226,7 @@ impl Tripping {
 impl LlmClient for Tripping {
     async fn chat_json(
         &self,
+        job: &Job,
         system: &str,
         user: &str,
         schema_name: &str,
@@ -170,7 +239,7 @@ impl LlmClient for Tripping {
         }
         let answer = self
             .inner
-            .chat_json(system, user, schema_name, schema)
+            .chat_json(job, system, user, schema_name, schema)
             .await;
         if matches!(
             answer,
@@ -182,39 +251,6 @@ impl LlmClient for Tripping {
     }
 }
 
-/// Wraps a client so `hook` runs before each call: an adapter's way to say "asking the LLM"
-/// without the core knowing how it says it. Put it inside a [`Tripping`] and a skipped call
-/// says nothing.
-pub struct OnCall {
-    inner: Arc<dyn LlmClient>,
-    hook: Box<dyn Fn() + Send + Sync>,
-}
-
-impl OnCall {
-    pub fn new(inner: Arc<dyn LlmClient>, hook: impl Fn() + Send + Sync + 'static) -> OnCall {
-        OnCall {
-            inner,
-            hook: Box::new(hook),
-        }
-    }
-}
-
-#[async_trait]
-impl LlmClient for OnCall {
-    async fn chat_json(
-        &self,
-        system: &str,
-        user: &str,
-        schema_name: &str,
-        schema: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        (self.hook)();
-        self.inner
-            .chat_json(system, user, schema_name, schema)
-            .await
-    }
-}
-
 /// A client whose every call fails `LlmUnreachable`: what the CLI uses when it cannot build
 /// the real one.
 pub struct Unreachable;
@@ -223,6 +259,7 @@ pub struct Unreachable;
 impl LlmClient for Unreachable {
     async fn chat_json(
         &self,
+        _job: &Job,
         _system: &str,
         _user: &str,
         _schema_name: &str,

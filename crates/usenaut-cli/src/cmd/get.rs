@@ -23,6 +23,7 @@ use usenaut_core::get::{
 };
 use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::ladder::{Provenance, Step};
+use usenaut_core::llm::Activity;
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::{Bar, VideoPrefs};
 use usenaut_core::release::parse;
@@ -92,7 +93,7 @@ pub struct Args {
 struct Ctx {
     on_clear_winner: OnClearWinner,
     live: bool,
-    /// Shows `asking the LLM…` while the LLM is asked.
+    /// Shows which job Inkling is doing while it waits.
     ask: Ask,
     /// Has the "history unavailable" line been printed? It is, at most once per run.
     history_noted: Cell<bool>,
@@ -133,15 +134,25 @@ impl Ctx {
     }
 }
 
-/// Which of the standard streams are terminals. Named, so the two cannot be swapped.
+/// Which of the standard streams are terminals.
 #[derive(Debug, Clone, Copy)]
 pub struct Terminals {
     /// Input is a terminal: a prompt can be answered.
     pub input: bool,
     /// Output is a terminal: the progress line can be redrawn in place.
     pub output: bool,
+    /// Standard error is a terminal: Inkling activity can be redrawn in place.
+    pub error: bool,
+    /// The current column count of the terminal on standard error, when known.
+    pub error_columns: fn() -> Option<u16>,
     /// Usenaut may take over this terminal: only `main` sets it, when both are terminals.
     pub screen: bool,
+}
+
+impl Terminals {
+    pub(crate) fn error_width(self) -> Option<fn() -> Option<u16>> {
+        self.error.then_some(self.error_columns)
+    }
 }
 
 /// What ends the command early: the exit code, and the line for stderr.
@@ -312,7 +323,7 @@ fn execute(
         config.downloads.bandwidth_limit.as_deref(),
     );
     let shown_home = home.clone();
-    let (llm, ask) = llm::client(&config.llm, args.no_llm);
+    let (llm, ask) = llm::client(&config.llm, args.no_llm, terminals.error_width());
     let deps = Deps::production(
         &config,
         &secrets.easynews,
@@ -1051,6 +1062,7 @@ async fn choose_on_screen(
     deferred: &mut Vec<u8>,
 ) -> Result<Chosen, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
+    use crate::tui::thinking::Thinking;
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
     let (mut terminal, _screen) = enter_screen()?;
@@ -1109,12 +1121,29 @@ async fn choose_on_screen(
                     .map_err(on_terminal)?;
                 let note = usenaut_core::get::nothing_matched_note(&text);
                 forget_note(&mut session.banners, &note);
+                let mut redraw = Ok(());
                 ctx.ask
-                    .during(
-                        &mut std::io::sink(),
-                        act(app, session, Action::Refine(text)),
-                    )
+                    .during_live(act(app, session, Action::Refine(text)), |activity| {
+                        match activity {
+                            Some(Activity::Started(label)) => {
+                                model.thinking = Some(Thinking {
+                                    label: label.clone(),
+                                    started: Instant::now(),
+                                    facts: Vec::new(),
+                                });
+                            }
+                            Some(Activity::Finished) => model.thinking = None,
+                            None if model.thinking.is_none() => return,
+                            None => {}
+                        }
+                        if redraw.is_ok() {
+                            redraw = terminal
+                                .draw(|frame| render(frame, &model, &state))
+                                .map(|_| ());
+                        }
+                    })
                     .await?;
+                redraw.map_err(on_terminal)?;
                 ctx.note_session(session, deferred);
                 let status = take_note(&mut session.banners, &note);
                 model = shortlist_model(session, None, status, command);
@@ -1661,6 +1690,7 @@ pub fn shortlist_model(
         report: report.lines().iter().map(|l| printable(l)).collect(),
         dig: dig_model(session),
         status: status.map(|s| printable(&s)),
+        thinking: None,
         command: format!("get \"{}\"", printable(command)),
         bar: report.bar.to_string(),
         met: report.met,
