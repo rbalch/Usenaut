@@ -17,6 +17,7 @@ record design choices; they are not enforced rules (those live in
 
 | ID | Title | Date | Components |
 |----|-------|------|------------|
+| ADR-0003 | [Use one command that resolves the request](0003-use-one-command-that-resolves-the-request.md) | 2026-12-15 | usenaut-cli, usenaut-core/request, usenaut-core/get |
 
 ### Superseded
 
