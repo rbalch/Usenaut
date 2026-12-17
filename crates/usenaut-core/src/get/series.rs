@@ -436,3 +436,106 @@ impl Usenaut {
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
+
+#[cfg(test)]
+mod fd10 {
+    use super::{SeasonRow, SeriesSession, season_request};
+    use crate::{metadata::ShowMatch, request::parse_request};
+
+    #[test]
+    fn season_requests_keep_the_canonical_title_and_series_reports_scanned_range() {
+        let mut series = SeriesSession::new(
+            ShowMatch {
+                tvmaze_id: 1,
+                name: "Canonical Show".into(),
+                premiered_year: None,
+                status: "Ended".into(),
+            },
+            "matched show".into(),
+        );
+        series.parsed.request = parse_request("Alternate Show");
+        assert_eq!(season_request(&series, 9).title, "Canonical Show");
+        assert_eq!(series.searched_line(), None);
+        series.rows.push(SeasonRow {
+            season: 9,
+            aired: 10,
+            found: 8,
+            best: Some(1080),
+            have: 3,
+            note: String::new(),
+        });
+        series
+            .searched
+            .extend(["Canonical Show s01".into(), "Canonical Show s09".into()]);
+        assert_eq!(
+            series.searched_line().as_deref(),
+            Some("searched each season once: \"Canonical Show s01\" … \"s09\"")
+        );
+        let debug = format!("{series:?}");
+        for part in [
+            "SeriesSession",
+            "Canonical Show",
+            "found: 8",
+            "matched show",
+        ] {
+            assert!(debug.contains(part), "{debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scans_reuse_only_pages_for_the_retained_season()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::agent::{SeasonEvidence, TvSearchPage};
+        use crate::get::season::fd10::{app, row, source};
+        use crate::metadata::Episode;
+
+        let tmp = tempfile::tempdir()?;
+        let app = app(&tmp)?;
+        let mut series = SeriesSession::new(
+            ShowMatch {
+                tvmaze_id: 1,
+                name: "Example Show".into(),
+                premiered_year: None,
+                status: "Ended".into(),
+            },
+            "fixture".into(),
+        );
+        for season in [1, 2] {
+            series.retained.insert(
+                season,
+                SeasonEvidence {
+                    episodes: vec![Episode {
+                        season,
+                        number: 2,
+                        name: "Second".into(),
+                        aired: true,
+                        airdate: None,
+                        runtime_mins: Some(60),
+                    }],
+                    whole_show_step: None,
+                },
+            );
+        }
+        series.retained_rows.push(TvSearchPage {
+            season: 1,
+            only: None,
+            source: source("example show s01", false, 1, vec![row("S01E02")?])?,
+        });
+        series.retained_rows.push(TvSearchPage {
+            season: 2,
+            only: None,
+            source: source("example show s02", false, 1, vec![row("S02E02")?])?,
+        });
+        let (first, _, _, session) = app.scan_season(&series, None, 1).await?;
+        assert_eq!((first.found, session.searches), (1, 0));
+        assert_eq!(
+            session.rows_by_episode()[&2][0].candidate.row.hash,
+            "S01E02"
+        );
+        series.retained.remove(&1);
+        let (failed, _, _, session) = app.scan_season(&series, None, 1).await?;
+        assert_eq!(failed.note, "episode metadata unavailable");
+        assert!(session.rows_by_episode().is_empty());
+        Ok(())
+    }
+}

@@ -302,3 +302,71 @@ pub(crate) fn merge_pages(mut pages: Vec<SearchPage>) -> SearchPage {
     }
     merged
 }
+
+#[cfg(test)]
+mod fd10 {
+    use super::{FileType, SearchBackend, SearchPage, SearchQuery, search_window};
+    use crate::error::{Error, Result};
+    use serde_json::json;
+
+    struct Pages(Vec<SearchPage>);
+
+    #[async_trait::async_trait]
+    impl SearchBackend for Pages {
+        async fn search(&self, query: &SearchQuery) -> Result<SearchPage> {
+            self.0
+                .get(query.page.saturating_sub(1) as usize)
+                .cloned()
+                .ok_or_else(|| Error::Unsupported {
+                    what: "unplanned search page".into(),
+                })
+        }
+    }
+
+    fn response(page: u32, pages: u32, hash: Option<&str>) -> serde_json::Result<SearchPage> {
+        let data = hash.map(|hash| {
+            json!({
+                "hash": hash, "fn": "Sample.s01e01.1080p", "extension": ".mkv",
+                "rawSize": 10000, "sig": "fixture", "type": "VIDEO"
+            })
+        });
+        serde_json::from_value(json!({
+            "page": page, "numPages": pages, "sid": "fixture",
+            "downURL": "https://fixture.invalid/download", "dlFarm": "fixture",
+            "dlPort": 443, "data": data.into_iter().collect::<Vec<_>>()
+        }))
+    }
+
+    #[tokio::test]
+    async fn empty_window_needs_all_three_zero_values_for_the_shortcut()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let query = SearchQuery::new("sample", FileType::Video);
+        let (_, complete) = search_window(&Pages(vec![response(0, 0, None)?]), &query, 3).await?;
+        assert!(complete);
+        let (_, complete) = search_window(&Pages(vec![response(0, 2, None)?]), &query, 3).await?;
+        assert!(!complete);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_and_inconsistent_windows_cannot_count_as_complete()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let query = SearchQuery::new("sample", FileType::Video);
+        let first = response(1, 2, Some("first"))?;
+        let (_, complete) = search_window(&Pages(vec![first.clone()]), &query, 1).await?;
+        assert!(!complete);
+        for (page, advertised, expected) in [(2, 2, true), (1, 2, false), (2, 3, false)] {
+            let (_, complete) = search_window(
+                &Pages(vec![
+                    first.clone(),
+                    response(page, advertised, Some("next"))?,
+                ]),
+                &query,
+                2,
+            )
+            .await?;
+            assert_eq!(complete, expected, "page {page} of {advertised}");
+        }
+        Ok(())
+    }
+}

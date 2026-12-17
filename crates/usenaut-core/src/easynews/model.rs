@@ -189,3 +189,28 @@ pub fn download_url(row: &Row, page: &SearchPage) -> Secret {
         )
     }))
 }
+
+#[cfg(test)]
+mod fd10 {
+    use super::{FileType, SearchQuery};
+
+    #[test]
+    fn keeps_dots_only_for_valid_video_episode_queries() {
+        assert!(SearchQuery::scene_episode("sample.show.s01e02", FileType::Video).scene_episode);
+        for (text, kind) in [
+            ("sample.show.s01e02", FileType::Archive),
+            ("sample.show.s1e02", FileType::Video),
+            ("sample.show.s01e2", FileType::Video),
+            ("sample.show.s01eXX", FileType::Video),
+            ("sample.show.sXXe02", FileType::Video),
+            ("sample..show.s01e02", FileType::Video),
+            ("sample+show.s01e02", FileType::Video),
+            ("sample.show.s01", FileType::Video),
+        ] {
+            assert!(
+                !SearchQuery::scene_episode(text, kind).scene_episode,
+                "{text:?} {kind:?}"
+            );
+        }
+    }
+}
