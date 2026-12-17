@@ -166,7 +166,7 @@ fn screen(
     let (mut terminal, guard) = enter_screen()?;
     let mut selected = Floor::default_for(bar);
     let audio = app.bulk_audio();
-    drain_search_keys()?;
+    drain_search_keys(read_pending_key)?;
     loop {
         let mut floor_readable = false;
         let floor_drawn = terminal
@@ -199,7 +199,7 @@ fn screen(
             .map_err(Stop::from_error)?;
         // Discard input queued while the floor was still on screen. Once a
         // confirmation is visible, check that it still fits on the current pane.
-        drain_search_keys()?;
+        drain_search_keys(read_pending_key)?;
         let mut first = true;
         let mut scroll = 0usize;
         loop {
@@ -209,7 +209,7 @@ fn screen(
                 .map_err(on_terminal)?
                 .area;
             if first {
-                drain_search_keys()?;
+                drain_search_keys(read_pending_key)?;
                 first = false;
             }
             let Event::Key(key) = event::read().map_err(on_terminal)? else {
@@ -231,7 +231,7 @@ fn screen(
             }
             match on_confirm_key(&plan, key) {
                 ConfirmOutcome::Back => {
-                    drain_search_keys()?;
+                    drain_search_keys(read_pending_key)?;
                     break;
                 }
                 ConfirmOutcome::Go
@@ -259,5 +259,24 @@ fn interrupted() -> Stop {
     Stop {
         code: INTERRUPTED,
         line: "download choice interrupted".into(),
+    }
+}
+
+#[cfg(test)]
+mod fd09 {
+    use super::*;
+
+    #[test]
+    fn an_empty_line_and_end_of_input_differ() {
+        let mut input = "\n".as_bytes();
+        let mut out = Vec::new();
+        assert_eq!(
+            answer(&mut input, &mut out).unwrap_or_else(|stop| panic!("{}", stop.line)),
+            Some(String::new())
+        );
+        assert_eq!(
+            answer(&mut input, &mut out).unwrap_or_else(|stop| panic!("{}", stop.line)),
+            None
+        );
     }
 }
