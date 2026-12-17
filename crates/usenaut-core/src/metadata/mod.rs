@@ -319,3 +319,55 @@ fn no_tmdb_key() -> Error {
 
 /// Shown when TVmaze could not be asked or knew no such show.
 pub const METADATA_UNAVAILABLE_BANNER: &str = "metadata unavailable: names from the request";
+
+#[cfg(test)]
+mod fd10 {
+    use super::{Episode, MetadataProvider, Providers, ShowMatch, SystemCalendar, Tvmaze};
+    use crate::error::Result;
+    use std::sync::Arc;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct WithoutAliases;
+
+    #[async_trait::async_trait]
+    impl MetadataProvider for WithoutAliases {
+        async fn find_show(&self, _: &str, _: Option<u16>) -> Result<Vec<ShowMatch>> {
+            Ok(Vec::new())
+        }
+        async fn episodes(&self, _: u32, _: u32) -> Result<Vec<Episode>> {
+            Ok(Vec::new())
+        }
+        async fn seasons(&self, _: u32) -> Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+        async fn latest_aired_season(&self, _: u32) -> Result<Option<u32>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_without_alias_support_returns_no_names() -> Result<()> {
+        assert!(WithoutAliases.other_names(475, "Sample").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn providers_forward_alias_requests_to_tvmaze() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(path("/shows/475/akas"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "First Alias"},
+                {"name": "Second Alias"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let providers = Providers::new(Tvmaze::new(&server.uri(), Arc::new(SystemCalendar))?, None);
+        assert_eq!(
+            providers.other_names(475, "Sample").await?,
+            ["First Alias", "Second Alias"]
+        );
+        Ok(())
+    }
+}

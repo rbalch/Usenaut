@@ -494,3 +494,134 @@ async fn nobody_keeps_the_ask_action_out_of_the_prompts_and_schema() -> TestResu
     }
     Ok(())
 }
+
+#[test]
+fn fd10_first_aired_episode_controls_dotted_search() -> TestResult {
+    let mut facts = facts()?;
+    let show = facts.show.as_mut().ok_or("expected show")?;
+    let mut second = show.episodes[0].clone();
+    show.episodes[0].aired = false;
+    second.number = 2;
+    let mut another_season = second.clone();
+    another_season.season = 2;
+    another_season.number = 1;
+    show.episodes.extend([second, another_season]);
+    let done = [StepRecord {
+        query: Some(" RICK AND   MORTY season 1 ".into()),
+        ..StepRecord::default()
+    }];
+    let menu = agent::menu::build(&facts, &done);
+    let searches: Vec<_> = menu
+        .iter()
+        .filter_map(|option| match &option.mv {
+            Move::Search { query } => Some(query.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        searches,
+        [
+            "rick.and.morty.s01e02",
+            "rick and morty",
+            "rick and morty 2013"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn fd10_archive_searches_keep_distinct_aliases_and_omit_attempted_queries() -> TestResult {
+    use usenaut_core::agent::Attempt;
+    use usenaut_core::easynews::FileType;
+    let mut facts = Facts::new(
+        "sample",
+        Resolved {
+            reading: Reading::AsTyped { film: None },
+            reason: "read as typed".into(),
+        },
+        Bar::P1080,
+        VideoPrefs::defaults()?,
+    );
+    facts.film = Some(FilmFacts {
+        tmdb_id: 1,
+        title: "Sample".into(),
+        year: None,
+        runtime_mins: None,
+        imdb_id: None,
+        original_title: "First Alias".into(),
+        original_language: "en".into(),
+        alternative_titles: vec![
+            AltTitle {
+                country: "GB".into(),
+                title: "Second Alias".into(),
+            },
+            AltTitle {
+                country: "US".into(),
+                title: " FIRST   ALIAS ".into(),
+            },
+        ],
+        collection: Vec::new(),
+    });
+    facts.attempted.push(Attempt {
+        query: "First Alias".into(),
+        file_type: FileType::Archive,
+    });
+    let done = [StepRecord {
+        query: Some("sample".into()),
+        ..StepRecord::default()
+    }];
+    assert!(
+        agent::menu::build(&facts, &done)
+            .iter()
+            .any(|option| option.mv == Move::RarSets)
+    );
+    for query in ["sample", "second alias"] {
+        facts.attempted.push(Attempt {
+            query: query.into(),
+            file_type: FileType::Archive,
+        });
+    }
+    assert!(
+        !agent::menu::build(&facts, &done)
+            .iter()
+            .any(|option| option.mv == Move::RarSets)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_ask_schema_lists_results_and_regular_moves_without_a_nested_question() -> TestResult {
+    let llm = FakeLlm::new(|call| {
+        let options = &call.schema["properties"]["options"]["items"]["enum"];
+        assert!(
+            options.as_array().is_some_and(|options| {
+                ["m1", "stop", "open_series"]
+                    .iter()
+                    .all(|id| options.contains(&json!(id)))
+                    && !options.contains(&json!("ask"))
+            }),
+            "{options}"
+        );
+        Ok(json!({"move":"stop","reason":"done","question":"","options":[]}))
+    });
+    let answers = Answers {
+        answer: agent::Answer::Stop,
+        seen: Default::default(),
+    };
+    let _result = run_question(Some(&llm), 1, false, &answers).await?;
+    assert_eq!(llm.calls().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn fd10_drops_are_visible_in_each_move_outcome() {
+    let step = StepRecord {
+        mv: Some(Move::Search {
+            query: "example show s01".into(),
+        }),
+        kept: 2,
+        dropped: vec![("sample".into(), 1)],
+        ..StepRecord::default()
+    };
+    assert!(step.line().ends_with("2 kept · 1 sample"));
+}

@@ -1649,3 +1649,6 @@ pub async fn advised_plans(
     };
     (plans, Some(advice))
 }
+
+#[cfg(test)]
+pub(super) mod fd10;

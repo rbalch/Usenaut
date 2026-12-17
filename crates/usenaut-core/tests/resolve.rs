@@ -301,3 +301,23 @@ async fn settle_uses_only_the_actual_pair_and_handles_missing_details() {
         })
     );
 }
+
+#[tokio::test]
+async fn fd10_only_matching_unreleased_film_changes_show_reason() {
+    let matched_show = show("Fargo");
+    for films in [vec![], vec![film(42, "Unrelated Film", false)]] {
+        let metadata = Provider {
+            show: Some(matched_show.clone()),
+            films: Some(films),
+            ..Provider::default()
+        };
+        let result = resolve(&parse_request("fargo"), &metadata).await;
+        assert_eq!(
+            result.reading,
+            Reading::Show {
+                show: matched_show.clone()
+            }
+        );
+        assert_eq!(result.reason, "read as TV: TVmaze has the show");
+    }
+}

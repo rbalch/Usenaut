@@ -2900,6 +2900,26 @@ mod plan_advice {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn fd10_plan_prompt_counts_missing_episodes_in_the_total() -> TestResult {
+        let plans = plan_season(
+            &pool(&[("Alpha", &[1, 2], 1, 40), ("Beta", &[1, 2], 1, 38)])?,
+            &[1, 2, 3],
+            &VideoPrefs::defaults()?.tv,
+            5,
+        );
+        let fake = FakeLlm::new(|_| Ok(json!({"order":[{"id":"p1","reason":"fixture"}]})));
+        ask(Some(&fake), plans).await?;
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].user.contains("2/3 from one release, 0 filled"),
+            "{}",
+            calls[0].user
+        );
+        Ok(())
+    }
+
     async fn advice_release_fields(
         first_poster: &str,
         second_poster: &str,
@@ -4107,6 +4127,287 @@ async fn control_bulk_option_counts_the_initial_season_and_whole_show_results() 
         options[1].contains("(2 new; you have 1)"),
         "DEC-2: include the initial season and all later pages in the bulk totals: {}",
         options[1]
+    );
+    Ok(())
+}
+
+struct EpisodePageFixture {
+    initial: (u32, u32),
+    moves: Vec<(String, SearchPage)>,
+}
+
+#[async_trait]
+impl SearchBackend for EpisodePageFixture {
+    async fn search(&self, query: &SearchQuery) -> usenaut_core::error::Result<SearchPage> {
+        let text = query.text.to_lowercase();
+        if let Some((_, page)) = self.moves.iter().find(|(name, _)| *name == text) {
+            return Ok(page.clone());
+        }
+        let data = json!({
+            "data": [], "page": self.initial.0, "numPages": self.initial.1, "sid": "fixture",
+            "downURL": "https://fixture.invalid/", "dlFarm": "fixture", "dlPort": 443,
+        });
+        serde_json::from_value(data).map_err(|err| CoreError::Unsupported {
+            what: err.to_string(),
+        })
+    }
+}
+
+fn fd10_tv_page(items: &[(u32, &str)]) -> Result<SearchPage, Box<dyn Error>> {
+    let mut page = fixture_page("season-babylon5-s05-p1.json")?;
+    let template = page.rows.first().ok_or("missing fixture row")?.clone();
+    page.rows.clear();
+    page.page = 1;
+    page.num_pages = 1;
+    page.total = 0;
+    page.returned = 0;
+    for &(episode, group) in items {
+        let mut row = template.clone();
+        row.name = format!("Test.Show.S01E{episode:02}.1080p.WEB-DL.H264-{group}");
+        row.hash = format!("ep{episode}-{group}");
+        row.raw_size = 4 * 1024 * 1024 * 1024;
+        row.xres = Some(1920);
+        row.yres = Some(1080);
+        row.runtime_secs = Some(2700);
+        row.alangs = Some(vec!["eng".into()]);
+        page.rows.push(row);
+    }
+    Ok(page)
+}
+
+#[tokio::test]
+async fn fd10_episode_listing_uses_first_positive_page_if_initial_page_was_missing() -> TestResult {
+    let query_page = |page, num_pages| -> Result<SearchPage, Box<dyn Error>> {
+        let mut result = fd10_tv_page(&[])?;
+        result.page = page;
+        result.num_pages = num_pages;
+        Ok(result)
+    };
+    for (initial, first, expected) in [
+        ((1, 3), (1, 2), (1, 3)),
+        ((0, 0), (1, 3), (1, 3)),
+        ((0, 0), (0, 3), (1, 2)),
+    ] {
+        let search = Arc::new(EpisodePageFixture {
+            initial,
+            moves: vec![
+                ("test show s01".into(), query_page(first.0, first.1)?),
+                ("test show season 1".into(), query_page(1, 2)?),
+            ],
+        });
+        let fake = Arc::new(FakeLlm::new(|call| {
+            let id = call
+                .user
+                .lines()
+                .find_map(|line| {
+                    let (id, value) = line.split_once(": ")?;
+                    matches!(
+                        value,
+                        "\"search \\\"test show s01\\\"\""
+                            | "\"search \\\"test show season 1\\\"\""
+                    )
+                    .then_some(id)
+                })
+                .unwrap_or("stop");
+            Ok(json!({"move":id,"reason":"fixture","question":"","options":[]}))
+        }));
+        let r = rig_llm(
+            test_show(1),
+            Arc::new(FakeSearch::with_page(fd10_tv_page(&[])?)),
+            search,
+            Arc::new(FakeTransport::failing(Vec::new())),
+            "[behaviour]\nmax_agent_steps=2",
+            Some(fake),
+        )?;
+        let session = r
+            .app
+            .start_get("test show s01e01", Authorisation::Asked, noop())
+            .await?
+            .into_session()?;
+        assert_eq!(
+            session.listing().page,
+            expected,
+            "initial {initial:?}, first move {first:?}"
+        );
+        assert_eq!(session.agent_steps.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_season_bulk_preview_keeps_complete_and_incomplete_searches_distinct() -> TestResult {
+    use usenaut_core::get::{Floor, SeriesSession};
+    use usenaut_core::prefs::Bar;
+    for (failure, truncated, complete) in [
+        (None, false, true),
+        (Some("test show s01e02"), false, false),
+        (None, true, false),
+    ] {
+        let mut found = fd10_tv_page(&[(1, "Alpha")])?;
+        found.num_pages = if truncated { 2 } else { 1 };
+        let paging = EpisodePageFixture {
+            initial: (0, 0),
+            moves: vec![("test show s01".into(), found.clone())],
+        };
+        let search = Arc::new(FakeSearch::by_query_with_failure(
+            vec![("test show s01", found)],
+            failure,
+        ));
+        let model = Arc::new(FakeLlm::new(|_| {
+            Ok(json!({"move":"stop","reason":"fixture","question":"","options":[]}))
+        }));
+        let mut r = rig_llm(
+            test_show(2),
+            search.clone(),
+            if truncated { Arc::new(paging) } else { search },
+            Arc::new(FakeTransport::failing(Vec::new())),
+            "[behaviour]\nmax_agent_steps=1",
+            Some(model.clone()),
+        )?;
+        r.app = r
+            .app
+            .with_bar(Some(Bar::P2160))
+            .with_questions(Arc::new(StopAtQuestion));
+        let season = season_of(&r, "test show s01", Authorisation::Asked).await?;
+        let series = SeriesSession::from_season(&season)?;
+        let bulk = r.app.desperate_plan(&series, Floor::P720, Bar::P2160);
+        assert_eq!(bulk.is_ok(), complete, "{failure:?}, truncated {truncated}");
+        let call = model
+            .calls()
+            .into_iter()
+            .find(|call| call.schema_name == "next_move")
+            .ok_or("expected a search move")?;
+        assert_eq!(
+            call.user.contains("1 new; you have 0"),
+            complete,
+            "{}",
+            call.user
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_season_plan_ordering_does_not_repeat_the_agent_outage_notice() -> TestResult {
+    use usenaut_core::{
+        llm::{AdviceSource, RulesOnlyReason},
+        prefs::Bar,
+    };
+    let found = fd10_tv_page(&[(1, "Alpha"), (1, "Beta")])?;
+    let search = Arc::new(FakeSearch::by_query(vec![("test show s01", found)]));
+    let model = Arc::new(FakeLlm::new(|_| Err(fake_llm::unreachable_error())));
+    let mut r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "[behaviour]\nmax_agent_steps=1",
+        Some(model),
+    )?;
+    r.app = r.app.with_bar(Some(Bar::P2160));
+    let session = season_of(&r, "test show s01", Authorisation::Asked).await?;
+    assert_eq!(
+        session.plan_advice.as_ref().map(|advice| advice.source),
+        Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))
+    );
+    assert!(
+        session
+            .agent_banner
+            .as_ref()
+            .is_some_and(|banner| banner == usenaut_core::agent::UNAVAILABLE)
+    );
+    assert!(
+        !session
+            .banners
+            .iter()
+            .any(|banner| banner.contains("LLM offline"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_an_opened_retained_season_preserves_complete_pages_without_refetching() -> TestResult
+{
+    let seed = fd10_tv_page(&[])?;
+    let mut whole = fd10_tv_page(&[(1, "Alpha"), (2, "Alpha")])?;
+    whole.rows[0].yres = Some(720);
+    whole.rows[0].xres = Some(1280);
+    whole.rows[0].name = whole.rows[0].name.replace("1080p", "720p");
+    let search = Arc::new(FakeSearch::by_query(vec![
+        ("test show s01e01", seed),
+        ("test show s01", whole),
+    ]));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" if call.user.contains("moves left: 2") => {
+            Ok(json!({"move":"m1","reason":"check the season","question":"","options":[]}))
+        }
+        "next_move" => Ok(
+            json!({"move":"ask","reason":"choose a view","question":"Open this season?","options":["open_season:1"]}),
+        ),
+        "poster_names" => Ok(json!({"throwaway":[]})),
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let mut r = rig_llm(
+        test_show(2),
+        search.clone(),
+        search.clone(),
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "[behaviour]\nmax_agent_steps=2",
+        Some(llm),
+    )?;
+    r.app = r.app.with_questions(Arc::new(ChooseOwnSeason));
+    let season = season_of(&r, "test show s01e01", Authorisation::Asked).await?;
+    let series = usenaut_core::get::SeriesSession::from_season(&season)?;
+    let bulk = r.app.desperate_plan(
+        &series,
+        usenaut_core::get::Floor::P720,
+        usenaut_core::prefs::Bar::P1080,
+    )?;
+    assert_eq!(bulk.episodes, 2);
+    assert_eq!(search.queries().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_episode_parse_notice_keeps_the_distinct_search_stop_reason() -> TestResult {
+    let search = Arc::new(FakeSearch::with_page(fd10_tv_page(&[])?));
+    let llm = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "request" => Ok(json!({"bad reply": true})),
+        "next_move" => {
+            Ok(json!({"move":"stop","reason":"fixture stop","question":"","options":[]}))
+        }
+        _ => Err(fake_llm::unreachable_error()),
+    }));
+    let r = rig_llm(
+        test_show(1),
+        search.clone(),
+        search,
+        Arc::new(FakeTransport::failing(Vec::new())),
+        "[behaviour]\nmax_agent_steps=1",
+        Some(llm.clone()),
+    )?;
+    let session = r
+        .app
+        .start_get(
+            "test show s01e01 but nothing huge",
+            Authorisation::Asked,
+            noop(),
+        )
+        .await?
+        .into_session()?;
+    assert!(llm.calls().iter().any(|call| call.schema_name == "request"));
+    assert!(
+        session
+            .listing()
+            .lead
+            .iter()
+            .any(|line| line.contains("discarded"))
+    );
+    assert!(
+        session
+            .agent_banner
+            .as_ref()
+            .is_some_and(|line| line.contains("fixture stop"))
     );
     Ok(())
 }

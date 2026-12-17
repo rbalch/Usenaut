@@ -407,3 +407,22 @@ async fn open_series_season_keeps_the_selected_show_limit_and_ignored_notice() -
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn fd10_series_distinguishes_samples_from_wrong_season_rows() -> TestResult {
+    let search = Arc::new(FakeSearch::by_query(vec![
+        (
+            "Test Show s01",
+            page(&["Test.Show.S01E01.1080p.WEB.h264-LAB.sample"])?,
+        ),
+        (
+            "Test Show s02",
+            page(&["Test.Show.S01E01.1080p.WEB.h264-LAB"])?,
+        ),
+    ]));
+    let (app, _tmp) = rig(Arc::new(metadata()), search)?;
+    let series = app.start_series(&test_show(), "fixture".into()).await?;
+    assert_eq!(series.rows[0].note, "samples only");
+    assert_eq!(series.rows[1].note, "nothing kept");
+    Ok(())
+}

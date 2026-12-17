@@ -432,3 +432,34 @@ impl MetadataProvider for Tmdb {
 fn not_tv() -> Error {
     failed("TMDB looks up films, not shows")
 }
+
+#[cfg(test)]
+mod fd10 {
+    use super::{Tmdb, release_date};
+    use crate::metadata::SystemCalendar;
+    use crate::secrets::Secret;
+    use std::sync::Arc;
+
+    #[test]
+    fn release_dates_follow_month_lengths_and_leap_years() {
+        for valid in ["2024-02-29", "2000-02-29", "2024-04-30", "0001-01-01"] {
+            assert!(release_date(valid).is_some(), "{valid}");
+        }
+        for invalid in ["2023-02-29", "1900-02-29", "2024-04-31", "0000-01-01"] {
+            assert!(release_date(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tmdb_debug_shows_type_and_omits_connection_details() -> std::result::Result<(), String>
+    {
+        let client = Tmdb::new(
+            "https://metadata.invalid/v3/",
+            Some(Secret::new("test-only-value")),
+            Arc::new(SystemCalendar),
+        )
+        .map_err(|error| format!("fixture client setup failed: {error:?}"))?;
+        assert_eq!(format!("{client:?}"), "Tmdb { .. }");
+        Ok(())
+    }
+}

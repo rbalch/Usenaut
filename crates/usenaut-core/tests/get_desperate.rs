@@ -629,3 +629,56 @@ async fn bulk_blocks_an_incorrect_positive_returned_count_on_any_page() -> TestR
     assert_eq!(app.floor_counts(&series, Bar::P1080)?[2].1, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn fd10_bulk_audio_reports_preferred_languages() -> TestResult {
+    for (codes, expected) in [
+        (&[][..], "any audio language"),
+        (
+            &["eng", "fr", "deu", "ja", "es"],
+            "English or French or German or Japanese or Spanish audio",
+        ),
+    ] {
+        let mut prefs = VideoPrefs::defaults()?;
+        prefs.language.audio = codes.iter().map(|code| (*code).to_owned()).collect();
+        let (app, _tmp) = rig(
+            Arc::new(metadata()),
+            Arc::new(FakeSearch::with_page(page(&[])?)),
+            prefs,
+            Arc::new(FakeTransport::failing(Vec::new())),
+        )?;
+        assert_eq!(app.bulk_audio(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fd10_bulk_confirmation_checks_the_planned_rows() -> TestResult {
+    use usenaut_core::{get::Floor, history::PickedBy, prefs::Bar};
+    let search = Arc::new(FakeSearch::by_query(vec![(
+        "Test Show s01",
+        page(&["Test.Show.S01E01.1080p.WEB.h264-LAB"])?,
+    )]));
+    let (app, _tmp) = rig(
+        Arc::new(metadata()),
+        search,
+        VideoPrefs::defaults()?,
+        Arc::new(FakeTransport::failing(Vec::new())),
+    )?;
+    let series = app.start_series(&test_show(), String::new()).await?;
+    let mut plan = app.desperate_plan(&series, Floor::P720, Bar::P1080)?;
+    let season = plan
+        .seasons
+        .iter_mut()
+        .find(|season| season.season == 1)
+        .ok_or("missing first season")?;
+    assert!(!season.nothing);
+    assert!(season.have.is_empty());
+    let entry = season.fetch.first_mut().ok_or("missing planned download")?;
+    entry.candidate.row.hash = "different-row".into();
+    assert!(
+        app.confirm_desperate(&series, &plan, Floor::P720, PickedBy::Typed)
+            .is_err()
+    );
+    Ok(())
+}
