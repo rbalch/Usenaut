@@ -136,3 +136,36 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod fd09 {
+    use super::stderr_columns;
+
+    #[test]
+    fn reports_the_stderr_pane_width() -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "USENAUT_FD09_WIDTH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(stderr_columns(), Some(80));
+            return Ok(());
+        }
+        let output = std::process::Command::new("timeout")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("SHELL", "/bin/sh")
+            .args([
+                "--kill-after=1s", "5s", "script",
+                "-qec",
+                "stty cols 80 && exec \"$USENAUT_FD09_WIDTH_CHILD\" --exact fd09::reports_the_stderr_pane_width",
+                "/dev/null",
+            ])
+            .env(CHILD, std::env::current_exe()?)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        Ok(())
+    }
+}

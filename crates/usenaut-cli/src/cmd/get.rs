@@ -455,6 +455,10 @@ fn execute(
     runtime.block_on(drive(&app, args, &ctx, input, out, err))
 }
 
+fn accepts_search_questions(input_is_tty: bool, pick: Option<usize>, yes: bool) -> bool {
+    input_is_tty && pick.is_none() && !yes
+}
+
 async fn drive(
     app: &Usenaut,
     args: &Args,
@@ -471,7 +475,7 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let started = if ctx.input_is_tty && args.pick.is_none() && !args.yes {
+    let started = if accepts_search_questions(ctx.input_is_tty, args.pick, args.yes) {
         let plain = (!ctx.screen || args.plain).then_some((&mut *input, &mut *out));
         watch_search(
             ctx,
@@ -796,7 +800,7 @@ fn choose_series_on_screen(
         terminal
             .draw(|frame| render_series(frame, model, *selected, banner))
             .map_err(on_terminal)?;
-        finish_search_handoff(ctx)?;
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
         if let Event::Key(key) = event::read().map_err(on_terminal)?
             && key.kind != KeyEventKind::Release
         {
@@ -996,7 +1000,7 @@ fn choose_plan_on_screen(
             .draw(|frame| render_season(frame, &model, *selected, scroll))
             .map_err(on_terminal)?
             .area;
-        finish_search_handoff(ctx)?;
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -1094,12 +1098,23 @@ fn write_agent_step(
     Ok(())
 }
 
-/// Ignore keys pressed before the first choice frame is visible, except Ctrl-C.
-fn drain_search_keys() -> Result<(), Stop> {
-    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+fn read_pending_key() -> Result<Option<ratatui::crossterm::event::Event>, Stop> {
+    use ratatui::crossterm::event;
+    if event::poll(Duration::ZERO).map_err(on_terminal)? {
+        event::read().map(Some).map_err(on_terminal)
+    } else {
+        Ok(None)
+    }
+}
 
-    while event::poll(Duration::ZERO).map_err(on_terminal)? {
-        if let Event::Key(key) = event::read().map_err(on_terminal)?
+/// Ignore keys pressed before the first choice frame is visible, except Ctrl-C.
+fn drain_search_keys(
+    mut next: impl FnMut() -> Result<Option<ratatui::crossterm::event::Event>, Stop>,
+) -> Result<(), Stop> {
+    use ratatui::crossterm::event::{Event, KeyEventKind};
+
+    while let Some(event) = next()? {
+        if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
             && crate::tui::progress::is_ctrl_c(&key)
         {
@@ -1112,9 +1127,12 @@ fn drain_search_keys() -> Result<(), Stop> {
     Ok(())
 }
 
-fn finish_search_handoff(ctx: &Ctx) -> Result<(), Stop> {
-    if ctx.hidden_input.replace(false) {
-        drain_search_keys()?;
+fn finish_search_handoff(
+    hidden_input: &Cell<bool>,
+    next: impl FnMut() -> Result<Option<ratatui::crossterm::event::Event>, Stop>,
+) -> Result<(), Stop> {
+    if hidden_input.replace(false) {
+        drain_search_keys(next)?;
     }
     Ok(())
 }
@@ -1288,7 +1306,7 @@ fn screen_question(
     };
     use ratatui::crossterm::event::{self, Event};
     use usenaut_core::agent::Answer;
-    drain_search_keys()?;
+    drain_search_keys(read_pending_key)?;
     let mut selected = 0;
     loop {
         let mut visible = 0..0;
@@ -1311,7 +1329,7 @@ fn screen_question(
             });
         }
         let size = terminal.size().map_err(on_terminal)?;
-        if size.width != drawn_area.width || size.height != drawn_area.height {
+        if question_frame_resized(size, drawn_area) {
             continue;
         }
         match on_drawn_key(question, selected, key, visible) {
@@ -1321,6 +1339,10 @@ fn screen_question(
             AskOutcome::Ignored => {}
         }
     }
+}
+
+fn question_frame_resized(size: ratatui::layout::Size, drawn: ratatui::layout::Rect) -> bool {
+    size.width != drawn.width || size.height != drawn.height
 }
 
 async fn watch_search<T>(
@@ -1416,7 +1438,7 @@ async fn watch_search<T>(
             }
             if screen.is_some()
                 && stop.is_none()
-                && let Err(error) = drain_search_keys()
+                && let Err(error) = drain_search_keys(read_pending_key)
             {
                 stop = Some(error);
                 interrupted.notify_one();
@@ -1439,7 +1461,7 @@ async fn watch_search<T>(
         return Err(stop);
     }
     if screen.is_some() {
-        drain_search_keys()?;
+        drain_search_keys(read_pending_key)?;
     }
     result.ok_or_else(|| Stop {
         code: INTERRUPTED,
@@ -1811,6 +1833,26 @@ impl Drop for Screen {
     }
 }
 
+fn update_refine_activity(
+    thinking: &mut Option<crate::tui::thinking::Thinking>,
+    activity: Option<&Activity>,
+) -> bool {
+    use crate::tui::thinking::Thinking;
+    match activity {
+        Some(Activity::Started(label)) => {
+            *thinking = Some(Thinking {
+                label: label.clone(),
+                started: Instant::now(),
+                facts: Vec::new(),
+            });
+        }
+        Some(Activity::Finished) => *thinking = None,
+        None if thinking.is_none() => return false,
+        None => {}
+    }
+    true
+}
+
 /// Show the shortlist full-screen and return the action that ends the choice. Explain and More
 /// run here, on the one screen, because they download nothing: the screen stays up, the cursor
 /// stays put, and only the model is rebuilt. The panic hook ratatui installs restores the
@@ -1823,7 +1865,6 @@ async fn choose_on_screen(
     deferred: &mut Vec<u8>,
 ) -> Result<Chosen, Stop> {
     use crate::tui::shortlist::{KeyOutcome, on_key, render, start};
-    use crate::tui::thinking::Thinking;
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
     let (mut terminal, _screen) = enter_screen()?;
@@ -1837,7 +1878,7 @@ async fn choose_on_screen(
         let (width, height) = (size.width, size.height);
         // What on_key needs to know of the drawing: how tall the detail pane came out.
         state.pane = crate::tui::shortlist::pane_height(&model, &state, width, height);
-        finish_search_handoff(ctx)?;
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -1886,17 +1927,8 @@ async fn choose_on_screen(
                 let mut redraw = Ok(());
                 ctx.ask
                     .during_live(act(app, session, Action::Refine(text)), |activity| {
-                        match activity {
-                            Some(Activity::Started(label)) => {
-                                model.thinking = Some(Thinking {
-                                    label: label.clone(),
-                                    started: Instant::now(),
-                                    facts: Vec::new(),
-                                });
-                            }
-                            Some(Activity::Finished) => model.thinking = None,
-                            None if model.thinking.is_none() => return,
-                            None => {}
+                        if !update_refine_activity(&mut model.thinking, activity) {
+                            return;
                         }
                         if redraw.is_ok() {
                             redraw = terminal
@@ -2840,5 +2872,78 @@ mod tests {
         assert_eq!(percent(1, 3), 33);
         // Huge numbers saturate instead of wrapping.
         assert_eq!(percent(u64::MAX, 1), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod fd09 {
+    use super::*;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use ratatui::layout::{Rect, Size};
+
+    #[test]
+    fn only_interactive_requests_without_flags_wait_for_questions() {
+        assert!(accepts_search_questions(true, None, false));
+        assert!(!accepts_search_questions(false, None, false));
+        assert!(!accepts_search_questions(true, Some(1), false));
+        assert!(!accepts_search_questions(true, None, true));
+    }
+
+    #[test]
+    fn stderr_width_is_available_only_on_a_terminal() {
+        let mut tty = Terminals {
+            input: false,
+            output: false,
+            error: true,
+            error_columns: || Some(80),
+            screen: false,
+        };
+        assert_eq!(tty.error_width().and_then(|width| width()), Some(80));
+        tty.error = false;
+        assert!(tty.error_width().is_none());
+    }
+
+    #[test]
+    fn a_queued_ctrl_c_press_interrupts_the_handoff() {
+        let hidden = Cell::new(true);
+        let mut keys = [
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release,
+            ),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ]
+        .into_iter()
+        .map(Event::Key);
+        let error = finish_search_handoff(&hidden, || Ok(keys.next())).err();
+        assert_eq!(error.map(|stop| stop.code), Some(INTERRUPTED));
+        assert!(!hidden.get());
+        assert!(keys.next().is_none());
+    }
+
+    #[test]
+    fn stale_question_frames_reject_either_dimension_change() {
+        let drawn = Rect::new(0, 0, 80, 24);
+        assert!(!question_frame_resized(Size::new(80, 24), drawn));
+        assert!(question_frame_resized(Size::new(79, 24), drawn));
+        assert!(question_frame_resized(Size::new(80, 23), drawn));
+    }
+
+    #[test]
+    fn only_active_refine_ticks_cause_redraws() {
+        let mut thinking = None;
+        assert!(!update_refine_activity(&mut thinking, None));
+        assert!(update_refine_activity(
+            &mut thinking,
+            Some(&Activity::Started("fixture".into()))
+        ));
+        assert!(update_refine_activity(&mut thinking, None));
+        assert!(update_refine_activity(
+            &mut thinking,
+            Some(&Activity::Finished)
+        ));
+        assert!(!update_refine_activity(&mut thinking, None));
     }
 }

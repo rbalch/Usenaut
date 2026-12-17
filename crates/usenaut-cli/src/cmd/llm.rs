@@ -22,6 +22,10 @@ pub(super) struct Ask {
     terminal_columns: Option<fn() -> Option<u16>>,
 }
 
+fn first_tick(now: tokio::time::Instant) -> tokio::time::Instant {
+    now + TICK
+}
+
 enum Update {
     Activity(Activity),
     Line(String),
@@ -139,7 +143,7 @@ impl Ask {
             None => None,
         };
         let mut work = std::pin::pin!(work);
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + TICK, TICK);
+        let mut tick = tokio::time::interval_at(first_tick(tokio::time::Instant::now()), TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -196,4 +200,47 @@ pub(super) fn client(
             terminal_columns,
         },
     )
+}
+
+#[cfg(test)]
+mod fd09 {
+    use super::*;
+
+    async fn started_at_width(width: fn() -> Option<u16>) -> String {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let ask = Ask {
+            calls: Some(Mutex::new(receive)),
+            terminal_columns: Some(width),
+        };
+        let mut err = Vec::new();
+        ask.during(&mut err, async {
+            assert!(
+                send.send(Activity::Started("fixture work".to_owned()))
+                    .is_ok()
+            );
+        })
+        .await;
+        String::from_utf8(err).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn redraw_starts_after_one_interval() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(first_tick(now), now + Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn draws_at_most_one_less_than_the_width() {
+        let printed = started_at_width(|| Some(10)).await;
+        let Some(drawn) = printed.strip_prefix(CLEAR_LINE) else {
+            panic!("missing animated line: {printed:?}");
+        };
+        assert_eq!(drawn.chars().count(), 9);
+    }
+
+    #[tokio::test]
+    async fn a_one_column_terminal_uses_plain_output() {
+        let printed = started_at_width(|| Some(1)).await;
+        assert_eq!(printed, "inkling · fixture work…\n");
+    }
 }

@@ -1161,7 +1161,7 @@ fn plain_ambiguous_title_choices_keep_the_two_readings() -> TestResult {
 }
 
 #[test]
-fn a_plain_ask_opens_retained_season_results_before_a_separate_pick() -> TestResult {
+fn fd09_a_plain_ask_opens_retained_season_results_before_a_separate_pick() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let rig = Rig::new(false, false)?;
     let config = rig.tmp.path().join("usenaut/config.toml");
@@ -1212,6 +1212,7 @@ fn a_plain_ask_opens_retained_season_results_before_a_separate_pick() -> TestRes
             .1;
     }
     assert_eq!(out.out.matches("you chose: Open season 9").count(), 1);
+    assert_eq!(out.out.matches("step 3 · asked:").count(), 1);
     let calls = rig
         .rt
         .block_on(rig.server.received_requests())
@@ -1298,3 +1299,6 @@ fn bulk_model_choice_scans_the_show_and_stops_before_fetching() -> TestResult {
     }
     Ok(())
 }
+
+#[path = "support/front_door_terminal.rs"]
+mod fd09;
