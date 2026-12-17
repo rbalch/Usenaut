@@ -358,6 +358,7 @@ pub enum OnClearWinner {
 pub struct BehaviourConfig {
     pub on_clear_winner: OnClearWinner,
     pub max_choices: usize,
+    pub max_agent_steps: usize,
     /// How far #1 must beat #2 (in score points) to count as a clear winner.
     pub clear_winner_margin: f64,
     /// The most queries one rung of the title ladder runs (and phrases the LLM may suggest).
@@ -369,6 +370,7 @@ impl Default for BehaviourConfig {
         Self {
             on_clear_winner: OnClearWinner::Ask,
             max_choices: 5,
+            max_agent_steps: 8,
             clear_winner_margin: 10.0,
             max_variant_queries: 4,
         }

@@ -1,0 +1,38 @@
+ ◢ USENAUT "rick and morty s01" · inkling is digging                                                    step 5 of at most 8 · 0 meet 1080p
+╭ RULES · first pass ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│TVmaze Rick and Morty (2013) · s01 · 11 episodes                                                                                          │
+│search "rick and morty s01"  133 rows · 0 kept (129 samples, 3 wrong season, 1 other show)                                                │
+│nothing meets your bar: handing over to inkling                                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ INKLING ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  1 search    "rick and morty season 1"                           0 kept · 41 samples                                                     │
+│      why: spelled-out seasons are common for older posts                                                                                 │
+│  2 search    "rick.and.morty.s01e01"                             0 kept · 12 samples                                                     │
+│      why: one episode by its scene name, in case season packs were removed                                                               │
+│  3 tvmaze    other names of Rick and Morty                       Rick & Morty, Рик и Морти                                               │
+│  4 search    "rick & morty s01"                                  0 kept                                                                  │
+│  5 search    "rick and morty" (whole show)                       s08 1 · s09 3 · s01–s07 none                                            │
+│      why: is the whole show gone, or only season 1?                                                                                      │
+│                                                                                                                                          │
+│  ⠹ inkling · deciding: is season 1 gone, or worth one more search? · 7 s                                                                 │
+│     ▰▰▰▰▰▰▱▱▱▱  usually ~11 s                                                                                                            │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ q stop digging   esc stop and show what was found

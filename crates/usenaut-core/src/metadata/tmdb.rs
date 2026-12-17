@@ -6,6 +6,7 @@
 //! the key is a [`Secret`], which prints as `[redacted]` even in `Debug`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,7 +15,8 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use super::{
-    AltTitle, Date, Episode, FilmFacts, MetadataProvider, MovieMatch, ShowMatch, normalise_title,
+    AltTitle, Calendar, Date, Episode, FilmFacts, MetadataProvider, MovieMatch, ShowMatch,
+    normalise_title,
 };
 use crate::config::is_http_url;
 use crate::error::{Error, Result};
@@ -36,15 +38,25 @@ pub enum TmdbSetup {
 }
 
 /// Talks to a TMDB v3 API (`[metadata] tmdb_base_url`): `search/movie` and `movie/{id}`.
-#[derive(Debug)]
 pub struct Tmdb {
     http: reqwest::Client,
     base: Url,
     key: Secret,
+    calendar: Arc<dyn Calendar>,
+}
+
+impl std::fmt::Debug for Tmdb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tmdb").finish_non_exhaustive()
+    }
 }
 
 impl Tmdb {
-    pub fn new(base_url: &str, api_key: Option<Secret>) -> std::result::Result<Tmdb, TmdbSetup> {
+    pub fn new(
+        base_url: &str,
+        api_key: Option<Secret>,
+        calendar: Arc<dyn Calendar>,
+    ) -> std::result::Result<Tmdb, TmdbSetup> {
         let key = api_key
             .filter(|k| !k.expose().is_empty())
             .ok_or(TmdbSetup::NotConfigured)?;
@@ -68,7 +80,12 @@ impl Tmdb {
             .timeout(TOTAL_TIMEOUT)
             .build()
             .map_err(|e| TmdbSetup::Client(transport_error(&e)))?;
-        Ok(Tmdb { http, base, key })
+        Ok(Tmdb {
+            http,
+            base,
+            key,
+            calendar,
+        })
     }
 
     /// `base` with `segments` added to its path and the key as a query parameter, then
@@ -235,6 +252,24 @@ struct RawPart {
     release_date: Option<String>,
 }
 
+fn release_date(text: &str) -> Option<Date> {
+    if text.len() != 10 {
+        return None;
+    }
+    let date = Date::parse(text)?;
+    let days = match date.month {
+        2 if date.year.is_multiple_of(4)
+            && (!date.year.is_multiple_of(100) || date.year.is_multiple_of(400)) =>
+        {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (date.year > 0 && date.day <= days).then_some(date)
+}
+
 fn year_of(date: Option<&str>) -> Option<u16> {
     date.and_then(Date::parse).map(|d| d.year)
 }
@@ -286,6 +321,7 @@ impl MetadataProvider for Tmdb {
         let search: Search = self
             .get_json(self.url(&["search", "movie"], Some(title))?)
             .await?;
+        let today = self.calendar.today();
         let hits = search
             .results
             .into_iter()
@@ -310,6 +346,11 @@ impl MetadataProvider for Tmdb {
                             .as_deref()
                             .and_then(Date::parse)
                             .map(|d| d.year),
+                        released: r
+                            .release_date
+                            .as_deref()
+                            .and_then(release_date)
+                            .is_some_and(|date| date <= today),
                         popularity: r.popularity,
                         runtime_mins: None,
                     },
@@ -317,11 +358,12 @@ impl MetadataProvider for Tmdb {
             })
             .collect();
         let mut matches = order(hits, year);
-        if let Some(first) = matches.first_mut() {
-            let id = first.tmdb_id.to_string();
+        let detail_index = MovieMatch::released_title_index(&matches, &wanted).unwrap_or(0);
+        if let Some(chosen) = matches.get_mut(detail_index) {
+            let id = chosen.tmdb_id.to_string();
             let detail: Detail = self.get_json(self.url(&["movie", &id], None)?).await?;
             // TMDB writes 0 for a runtime it does not know.
-            first.runtime_mins = detail.runtime.filter(|m| *m > 0);
+            chosen.runtime_mins = detail.runtime.filter(|m| *m > 0);
         }
         Ok(Some(matches))
     }
@@ -389,4 +431,35 @@ impl MetadataProvider for Tmdb {
 
 fn not_tv() -> Error {
     failed("TMDB looks up films, not shows")
+}
+
+#[cfg(test)]
+mod fd10 {
+    use super::{Tmdb, release_date};
+    use crate::metadata::SystemCalendar;
+    use crate::secrets::Secret;
+    use std::sync::Arc;
+
+    #[test]
+    fn release_dates_follow_month_lengths_and_leap_years() {
+        for valid in ["2024-02-29", "2000-02-29", "2024-04-30", "0001-01-01"] {
+            assert!(release_date(valid).is_some(), "{valid}");
+        }
+        for invalid in ["2023-02-29", "1900-02-29", "2024-04-31", "0000-01-01"] {
+            assert!(release_date(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tmdb_debug_shows_type_and_omits_connection_details() -> std::result::Result<(), String>
+    {
+        let client = Tmdb::new(
+            "https://metadata.invalid/v3/",
+            Some(Secret::new("test-only-value")),
+            Arc::new(SystemCalendar),
+        )
+        .map_err(|error| format!("fixture client setup failed: {error:?}"))?;
+        assert_eq!(format!("{client:?}"), "Tmdb { .. }");
+        Ok(())
+    }
 }

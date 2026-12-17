@@ -344,3 +344,19 @@ fn a_base_url_that_is_not_http_is_refused() {
         assert!(Tvmaze::new(bad, Arc::new(Today(DEC_9))).is_err(), "{bad:?}");
     }
 }
+
+#[tokio::test]
+async fn other_names_keep_latin_in_file_order_and_skip_the_canonical_name() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/shows/216/akas"))
+        .respond_with(json_body(fixture("show-216-akas-mixed.json")?))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        tvmaze(&server)?.other_names(216, "Rick and Morty").await?,
+        ["Rick and Morty US", "Rick et Morté"]
+    );
+    Ok(())
+}

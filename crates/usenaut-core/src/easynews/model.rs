@@ -29,6 +29,7 @@ impl FileType {
 /// One search request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
+    pub(crate) scene_episode: bool,
     pub text: String,
     pub file_type: FileType,
     /// 1-based.
@@ -37,10 +38,26 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
+    /// Keep dots only in a generated alphanumeric scene episode query.
+    pub fn scene_episode(text: impl Into<String>, kind: FileType) -> Self {
+        let mut query = Self::new(text, kind);
+        query.scene_episode = kind == FileType::Video
+            && query.text.rsplit_once('.').is_some_and(|(title, suffix)| {
+                let marker = suffix.strip_prefix('s').and_then(|s| s.split_once('e'));
+                let digits = |s: &str| s.len() >= 2 && s.bytes().all(|b| b.is_ascii_digit());
+                marker.is_some_and(|(season, episode)| digits(season) && digits(episode))
+                    && title
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric))
+            });
+        query
+    }
+
     /// Page 1, 250 results per page (the largest page size known to work).
     pub fn new(text: impl Into<String>, file_type: FileType) -> Self {
         Self {
             text: text.into(),
+            scene_episode: false,
             file_type,
             page: 1,
             per_page: 250,
@@ -171,4 +188,29 @@ pub fn download_url(row: &Row, page: &SearchPage) -> Secret {
             row.sig.expose()
         )
     }))
+}
+
+#[cfg(test)]
+mod fd10 {
+    use super::{FileType, SearchQuery};
+
+    #[test]
+    fn keeps_dots_only_for_valid_video_episode_queries() {
+        assert!(SearchQuery::scene_episode("sample.show.s01e02", FileType::Video).scene_episode);
+        for (text, kind) in [
+            ("sample.show.s01e02", FileType::Archive),
+            ("sample.show.s1e02", FileType::Video),
+            ("sample.show.s01e2", FileType::Video),
+            ("sample.show.s01eXX", FileType::Video),
+            ("sample.show.sXXe02", FileType::Video),
+            ("sample..show.s01e02", FileType::Video),
+            ("sample+show.s01e02", FileType::Video),
+            ("sample.show.s01", FileType::Video),
+        ] {
+            assert!(
+                !SearchQuery::scene_episode(text, kind).scene_episode,
+                "{text:?} {kind:?}"
+            );
+        }
+    }
 }

@@ -4,6 +4,8 @@
 //! `usenaut-core`. Nothing downloads without a `--pick`, a typed choice, or a `--yes` that
 //! the user's `on_clear_winner = "auto"` preference honours.
 
+mod desperate;
+
 use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -23,6 +25,7 @@ use usenaut_core::get::{
 };
 use usenaut_core::history::{History, PickedBy, PreviousDownload};
 use usenaut_core::ladder::{Provenance, Step};
+use usenaut_core::llm::Activity;
 use usenaut_core::paths::{self, EnvLookup};
 use usenaut_core::prefs::{Bar, VideoPrefs};
 use usenaut_core::release::parse;
@@ -43,7 +46,7 @@ const TICK: Duration = Duration::from_millis(50);
 
 /// What `get` searches for.
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Kind {
+pub(super) enum Kind {
     /// Video files, as they are.
     Video,
     /// RAR sets: downloaded, unpacked, and the volumes removed. Movies only.
@@ -54,48 +57,97 @@ enum Kind {
 pub struct Args {
     /// What to get, for example `dune part two`.
     #[arg(required = true, num_args = 1..)]
-    text: Vec<String>,
+    pub(super) text: Vec<String>,
     /// Download this row of the shortlist without asking.
     #[arg(long, value_name = "N")]
-    pick: Option<usize>,
+    pub(super) pick: Option<usize>,
     /// Download #1 without asking, when `on_clear_winner = "auto"` and it is a clear winner.
     #[arg(long)]
-    yes: bool,
+    pub(super) yes: bool,
     /// Cap the download rate for this run, for example `5MB/s`; replaces `bandwidth_limit`.
     #[arg(long, value_name = "RATE")]
-    limit_rate: Option<String>,
+    pub(super) limit_rate: Option<String>,
     /// Fetch again something history says was already downloaded.
     #[arg(long)]
-    redownload: bool,
+    pub(super) redownload: bool,
     /// Do not ask the LLM: parse the request and rank by the rules alone.
     #[arg(long)]
-    no_llm: bool,
+    pub(super) no_llm: bool,
     /// The quality bar to report against: 2160p, 1080p or 720p. Beats "in 4k" in the request;
     /// a season is planned as before.
     #[arg(long, value_name = "BAR", value_parser = clap::value_parser!(Bar))]
-    bar: Option<Bar>,
+    pub(super) bar: Option<Bar>,
     /// What to search for: `video` files (the default) or RAR sets (`archive`), which are
     /// downloaded and unpacked; movies only.
     #[arg(long = "type", value_enum, default_value_t = Kind::Video)]
-    kind: Kind,
+    pub(super) kind: Kind,
     /// Search the film's own title only: do not try its other titles, the LLM's phrases or RAR
     /// sets when it is not found.
     #[arg(long)]
-    no_dig: bool,
+    pub(super) no_dig: bool,
     /// Always ask with the numbered prompt, even on a terminal that could show the full-screen
     /// table.
     #[arg(long)]
-    plain: bool,
+    pub(super) plain: bool,
 }
 
 /// Settings `drive` reads: what the user's config says, and how to draw progress.
+use usenaut_core::agent::{Answer, Question, StepRecord};
+
+struct QuestionCall {
+    question: Question,
+    step: Option<StepRecord>,
+    reply: tokio::sync::oneshot::Sender<Answer>,
+}
+
+struct TerminalQuestions(tokio::sync::mpsc::UnboundedSender<QuestionCall>);
+
+impl TerminalQuestions {
+    async fn request(&self, question: &Question, step: Option<StepRecord>) -> Answer {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self
+            .0
+            .send(QuestionCall {
+                question: question.clone(),
+                step,
+                reply,
+            })
+            .is_err()
+        {
+            return Answer::Stop;
+        }
+        rx.await.unwrap_or(Answer::Stop)
+    }
+}
+
+#[async_trait::async_trait]
+impl usenaut_core::agent::Questions for TerminalQuestions {
+    fn can_answer(&self) -> bool {
+        !self.0.is_closed()
+    }
+
+    async fn ask(&self, question: &Question) -> Answer {
+        self.request(question, None).await
+    }
+
+    async fn ask_step(&self, question: &Question, step: &StepRecord) -> Answer {
+        self.request(question, Some(step.clone())).await
+    }
+}
+
+/// Settings `drive` reads for a request.
 struct Ctx {
+    questions: Mutex<UnboundedReceiver<QuestionCall>>,
+    printed_agent: Cell<bool>,
+    agent: Mutex<UnboundedReceiver<usenaut_core::agent::Event>>,
     on_clear_winner: OnClearWinner,
     live: bool,
-    /// Shows `asking the LLM…` while the LLM is asked.
+    /// Shows which job Inkling is doing while it waits.
     ask: Ask,
     /// Has the "history unavailable" line been printed? It is, at most once per run.
     history_noted: Cell<bool>,
+    /// A search ran before the next visible choice. Its queued keys cannot pick.
+    hidden_input: Cell<bool>,
     /// Input is a terminal: a prompt can be answered.
     input_is_tty: bool,
     /// Usenaut may take over the terminal for a full-screen choice.
@@ -133,15 +185,25 @@ impl Ctx {
     }
 }
 
-/// Which of the standard streams are terminals. Named, so the two cannot be swapped.
+/// Which of the standard streams are terminals.
 #[derive(Debug, Clone, Copy)]
 pub struct Terminals {
     /// Input is a terminal: a prompt can be answered.
     pub input: bool,
     /// Output is a terminal: the progress line can be redrawn in place.
     pub output: bool,
+    /// Standard error is a terminal: Inkling activity can be redrawn in place.
+    pub error: bool,
+    /// The current column count of the terminal on standard error, when known.
+    pub error_columns: fn() -> Option<u16>,
     /// Usenaut may take over this terminal: only `main` sets it, when both are terminals.
     pub screen: bool,
+}
+
+impl Terminals {
+    pub(crate) fn error_width(self) -> Option<fn() -> Option<u16>> {
+        self.error.then_some(self.error_columns)
+    }
 }
 
 /// What ends the command early: the exit code, and the line for stderr.
@@ -312,7 +374,7 @@ fn execute(
         config.downloads.bandwidth_limit.as_deref(),
     );
     let shown_home = home.clone();
-    let (llm, ask) = llm::client(&config.llm, args.no_llm);
+    let (llm, ask) = llm::client(&config.llm, args.no_llm, terminals.error_width());
     let deps = Deps::production(
         &config,
         &secrets.easynews,
@@ -327,6 +389,8 @@ fn execute(
     .map_err(Stop::failed)?;
     let (notes_tx, notes_rx) = unbounded_channel::<String>();
     let (steps_tx, steps_rx) = unbounded_channel::<String>();
+    let (agent_tx, agent_rx) = unbounded_channel();
+    let (question_tx, question_rx) = unbounded_channel();
     let file_type = match args.kind {
         Kind::Video => FileType::Video,
         Kind::Archive => FileType::Archive,
@@ -343,16 +407,28 @@ fn execute(
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = notes_tx.send(line);
         }))
+        .with_agent_events(Arc::new(move |event| {
+            let _ = agent_tx.send(event);
+        }))
         .with_step_notes(Arc::new(move |line| {
             // Ignored on purpose: the receiver only goes away when the command is over.
             let _ = steps_tx.send(printable(&line));
         }));
+    let app = if terminals.input && !args.yes && args.pick.is_none() {
+        app.with_questions(Arc::new(TerminalQuestions(question_tx)))
+    } else {
+        app
+    };
     let ctx = Ctx {
+        questions: Mutex::new(question_rx),
+        printed_agent: Cell::new(false),
+        agent: Mutex::new(agent_rx),
         on_clear_winner,
         // The in-place progress line is for a person watching a terminal.
         live: terminals.output,
         ask,
         history_noted: Cell::new(false),
+        hidden_input: Cell::new(false),
         input_is_tty: terminals.input,
         screen: terminals.screen,
         cancel,
@@ -379,6 +455,10 @@ fn execute(
     runtime.block_on(drive(&app, args, &ctx, input, out, err))
 }
 
+fn accepts_search_questions(input_is_tty: bool, pick: Option<usize>, yes: bool) -> bool {
+    input_is_tty && pick.is_none() && !yes
+}
+
 async fn drive(
     app: &Usenaut,
     args: &Args,
@@ -395,23 +475,53 @@ async fn drive(
     } else {
         Authorisation::Asked
     };
-    let started = ctx
-        .ask
-        .during_with(
+    let started = if accepts_search_questions(ctx.input_is_tty, args.pick, args.yes) {
+        let plain = (!ctx.screen || args.plain).then_some((&mut *input, &mut *out));
+        watch_search(
+            ctx,
             err,
-            Some(&ctx.steps),
-            with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
-                app.start_get(&text, auth, sink)
-            }),
+            plain,
+            app.start_get(&text, auth, Arc::new(|_| {})),
         )
-        .await;
+        .await?
+    } else {
+        ctx.ask
+            .during_with(
+                err,
+                Some(&ctx.steps),
+                with_progress_notes(out, ctx.live, Some(&ctx.notes), |sink| {
+                    app.start_get(&text, auth, sink)
+                }),
+            )
+            .await
+    };
     let mut session = match started.map_err(Stop::from_error)? {
+        Started::Stopped => {
+            let _ = writeln!(out, "stopped: nothing searched");
+            return Ok(());
+        }
         Started::Single(session) => *session,
+        Started::Series(series) => {
+            return drive_series(app, args, ctx, &series, input, out, err).await;
+        }
         Started::Season(season) => {
-            return drive_season(app, args, ctx, *season, input, out, err).await;
+            let why = season.failure.clone();
+            return match drive_season(app, args, ctx, *season, input, out, err).await? {
+                SeasonEnd::Picked(report) => season_exit(&report),
+                SeasonEnd::Skipped | SeasonEnd::BulkPicked => Ok(()),
+                SeasonEnd::NoPlans => Err(Stop::failed(why.as_deref().unwrap_or("no results"))),
+            };
         }
     };
     ctx.note_session(&session, err);
+    if ctx.screen
+        && !args.plain
+        && args.pick.is_none()
+        && !session.shortlist.is_empty()
+        && let Some(banner) = &session.agent_banner
+    {
+        session.banners.push(banner.clone());
+    }
     if args.no_llm
         && let Some(clause) = &session.ignored_clause
     {
@@ -422,7 +532,7 @@ async fn drive(
     if session.state != State::Choosing {
         // Fetched at once, or nothing to choose from.
         write_banners(&session, out);
-        write_steps(&session, out);
+        write_steps(&session, ctx, out);
         return finish(&session, out);
     }
     // What history says was fetched before. It always needs a "yes" of its own: `--yes`
@@ -445,7 +555,7 @@ async fn drive(
         if earlier.is_some() && args.redownload && app.would_fetch_at_once(&session) {
             // `start_get` never fetches at once on a hit, so this is the pick it would have made.
             write_banners(&session, out);
-            write_steps(&session, out);
+            write_steps(&session, ctx, out);
             pick(app, &mut session, 0, PickedBy::Auto, ctx, out).await?;
             ctx.note_session(&session, err);
             return finish(&session, out);
@@ -467,7 +577,7 @@ async fn drive(
     }
     let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     write_banners(&session, out);
-    write_steps(&session, out);
+    write_steps(&session, ctx, out);
     if !on_screen {
         write_shortlist(&session, out);
     }
@@ -513,15 +623,207 @@ async fn drive(
 
 /// A season: show the plans, take a pick (never `--yes`: a season is not fetched at once),
 /// download that plan and report each episode.
-async fn drive_season(
+enum SeasonEnd {
+    BulkPicked,
+    Picked(SeasonReport),
+    Skipped,
+    NoPlans,
+}
+
+pub(super) fn write_series(
+    series: &usenaut_core::get::SeriesSession,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", printable(&series.reason))?;
+    for banner in &series.banners {
+        writeln!(out, "{}", printable(banner))?;
+    }
+    for row in &series.rows {
+        let best = row
+            .best
+            .map_or_else(|| "—".to_owned(), |best| format!("{best}p"));
+        let coverage = format!("{}/{}", row.found, row.aired);
+        writeln!(
+            out,
+            "s{:02}  {:>3}  {coverage:>5}  {best:<5}  {}",
+            row.season,
+            row.aired,
+            printable(&row.note)
+        )?;
+    }
+    if let Some(line) = series.searched_line() {
+        writeln!(out, "{}", printable(&line))?;
+    }
+    Ok(())
+}
+
+async fn drive_series(
     app: &Usenaut,
     args: &Args,
     ctx: &Ctx,
-    season: SeasonSession,
+    series: &usenaut_core::get::SeriesSession,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Stop> {
+    if args.pick.is_some() || args.yes {
+        return Err(Stop::usage(format!(
+            "pick a season first: usenaut \"{} sNN\"",
+            printable(&series.show.name)
+        )));
+    }
+    if args.no_llm
+        && let Some(clause) = series.ignored_clause()
+    {
+        let _ = writeln!(err, "ignored: {}", printable(clause));
+    }
+    let on_screen = ctx.screen && !args.plain;
+    if !on_screen {
+        write_series(series, out).map_err(|e| Stop::failed(format!("cannot write output: {e}")))?;
+        if !ctx.input_is_tty {
+            return Err(Stop::usage(REFUSAL));
+        }
+    }
+    let mut request_bulk = series.bulk_requested;
+    let mut current = None;
+    let mut model = crate::tui::series::SeriesModel::from_series(series, &ctx.typed);
+    let mut selected = model.opening();
+    let mut banner = None;
+    loop {
+        let series = current.as_deref().unwrap_or(series);
+        let choice = if request_bulk {
+            request_bulk = false;
+            Some(SeriesChoice::Desperate)
+        } else if on_screen {
+            choose_series_on_screen(&model, &mut selected, banner.as_deref(), ctx)?
+        } else {
+            choose_series_plain(series, input, out, err)?
+        };
+        let n = match choice {
+            None => return Ok(()),
+            Some(SeriesChoice::Open(n)) => n,
+            Some(SeriesChoice::Desperate) => {
+                match desperate::choose(app, series, ctx, on_screen, input, out, err).await? {
+                    desperate::BulkResult::Downloaded => return Ok(()),
+                    desperate::BulkResult::Blocked(message) if on_screen => banner = Some(message),
+                    desperate::BulkResult::Blocked(message) => {
+                        let _ = writeln!(err, "{message}");
+                    }
+                    desperate::BulkResult::Back => {}
+                }
+                continue;
+            }
+        };
+        let plain = (!on_screen).then_some((&mut *input, &mut *out));
+        let next = watch_search(ctx, err, plain, app.open_series_result(series, n))
+            .await?
+            .map_err(Stop::from_error)?;
+        let season = match next {
+            Started::Season(season) => *season,
+            Started::Series(new) => {
+                model = crate::tui::series::SeriesModel::from_series(&new, &ctx.typed);
+                selected = model.opening();
+                banner = None;
+                if !on_screen {
+                    write_series(&new, out)
+                        .map_err(|e| Stop::failed(format!("cannot write output: {e}")))?;
+                }
+                request_bulk = new.bulk_requested;
+                current = Some(new);
+                continue;
+            }
+            Started::Stopped | Started::Single(_) => return Ok(()),
+        };
+        match drive_season(app, args, ctx, season, input, out, err).await? {
+            SeasonEnd::NoPlans => {
+                let message = format!("s{n:02}: nothing to plan");
+                if !on_screen {
+                    let _ = writeln!(out, "{message}");
+                }
+                banner = Some(message);
+            }
+            SeasonEnd::Skipped => banner = None,
+            SeasonEnd::BulkPicked => return Ok(()),
+            SeasonEnd::Picked(report) => return season_exit(&report),
+        }
+    }
+}
+
+enum SeriesChoice {
+    Open(u32),
+    Desperate,
+}
+
+fn choose_series_plain(
+    series: &usenaut_core::get::SeriesSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Option<SeriesChoice>, Stop> {
+    loop {
+        let _ = write!(out, "season? (number, D for desperate, or q) ");
+        let _ = out.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| Stop::failed(format!("cannot read the answer: {e}")))?;
+        if read == 0 || line.trim() == "q" {
+            return Ok(None);
+        }
+        if line.trim() == "D" {
+            return Ok(Some(SeriesChoice::Desperate));
+        }
+        if let Ok(n) = line.trim().parse::<u32>()
+            && series.rows.iter().any(|row| row.season == n)
+        {
+            return Ok(Some(SeriesChoice::Open(n)));
+        }
+        let _ = writeln!(
+            err,
+            "usenaut: {} is not a season choice",
+            printable(line.trim())
+        );
+    }
+}
+
+fn choose_series_on_screen(
+    model: &crate::tui::series::SeriesModel,
+    selected: &mut usize,
+    banner: Option<&str>,
+    ctx: &Ctx,
+) -> Result<Option<SeriesChoice>, Stop> {
+    use crate::tui::series::{SeriesOutcome, on_series_key, render_series};
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+    let (mut terminal, _screen) = enter_screen()?;
+    loop {
+        terminal
+            .draw(|frame| render_series(frame, model, *selected, banner))
+            .map_err(on_terminal)?;
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
+        if let Event::Key(key) = event::read().map_err(on_terminal)?
+            && key.kind != KeyEventKind::Release
+        {
+            match on_series_key(model, *selected, key) {
+                SeriesOutcome::Move(to) => *selected = to,
+                SeriesOutcome::Open(n) => return Ok(Some(SeriesChoice::Open(n))),
+                SeriesOutcome::Desperate => return Ok(Some(SeriesChoice::Desperate)),
+                SeriesOutcome::Quit => return Ok(None),
+                SeriesOutcome::Ignored => {}
+            }
+        }
+    }
+}
+
+async fn drive_season(
+    app: &Usenaut,
+    args: &Args,
+    ctx: &Ctx,
+    mut season: SeasonSession,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<SeasonEnd, Stop> {
     // The same gate as the shortlist's: the plans and banners then live on the screen only.
     let on_screen = ctx.screen && !args.plain && args.pick.is_none();
     if let Some(reason) = &season.history_warning {
@@ -534,16 +836,34 @@ async fn drive_season(
         let _ = writeln!(err, "ignored: {}", printable(clause));
     }
     if season.plans.is_empty() || !on_screen {
-        for banner in &season.banners {
+        for banner in season
+            .reading_reason()
+            .into_iter()
+            .chain(season.banners.iter().map(String::as_str))
+        {
             let _ = writeln!(out, "{}", printable(banner));
         }
     }
+    if season.plans.is_empty() || !on_screen {
+        let _ = write_agent(
+            &season.agent_rules,
+            if ctx.printed_agent.get() {
+                &[]
+            } else {
+                &season.agent_steps
+            },
+            season.agent_banner.as_deref(),
+            out,
+        );
+    }
+    if on_screen && let Some(banner) = &season.agent_banner {
+        season.banners.push(banner.clone());
+    }
     if season.plans.is_empty() {
-        let why = season.failure.as_deref().unwrap_or("no results");
-        return Err(Stop::failed(why));
+        return Ok(SeasonEnd::NoPlans);
     }
     if !on_screen {
-        write_plans(&season, out);
+        let _ = write_plans(&season, false, out);
     }
     if args.yes && args.pick.is_none() {
         let _ = writeln!(
@@ -554,31 +874,58 @@ async fn drive_season(
 
     let shown = season.plans.len();
     let mut held = None;
-    let (index, by) = match args.pick {
-        Some(n) if (1..=shown).contains(&n) => (n - 1, PickedBy::PickFlag),
-        Some(_) => {
-            return Err(Stop::usage(format!(
-                "usenaut: --pick must be between 1 and {shown}"
-            )));
+    let mut selection = 0;
+    let (index, by) = loop {
+        let choice = match args.pick {
+            Some(n) if (1..=shown).contains(&n) => break (n - 1, PickedBy::PickFlag),
+            Some(_) => {
+                return Err(Stop::usage(format!(
+                    "usenaut: --pick must be between 1 and {shown}"
+                )));
+            }
+            None if on_screen => choose_plan_on_screen(&season, ctx, &mut selection)?,
+            None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
+            None => season_prompt(&season, input, out, err)?,
+        };
+        match choice {
+            None => {
+                let _ = writeln!(out, "skipped");
+                return Ok(SeasonEnd::Skipped);
+            }
+            Some(SeasonChoice::Pick(plan, screen)) => {
+                held = screen;
+                break (plan, PickedBy::Typed);
+            }
+            Some(SeasonChoice::Desperate) => {
+                if on_screen {
+                    ctx.hidden_input.set(true);
+                }
+                let result = if args.yes || args.pick.is_some() {
+                    desperate::BulkResult::Blocked(
+                        "bulk downloads need an interactive request without --yes or --pick".into(),
+                    )
+                } else {
+                    match usenaut_core::get::SeriesSession::from_season(&season) {
+                        Ok(series) => {
+                            desperate::choose(app, &series, ctx, on_screen, input, out, err).await?
+                        }
+                        Err(error) => desperate::BulkResult::Blocked(printable(&error.to_string())),
+                    }
+                };
+                match result {
+                    desperate::BulkResult::Downloaded => return Ok(SeasonEnd::BulkPicked),
+                    desperate::BulkResult::Blocked(message) if on_screen => {
+                        if !season.banners.contains(&message) {
+                            season.banners.push(message);
+                        }
+                    }
+                    desperate::BulkResult::Blocked(message) => {
+                        let _ = writeln!(err, "{message}");
+                    }
+                    desperate::BulkResult::Back => {}
+                }
+            }
         }
-        None if on_screen => match choose_plan_on_screen(&season)? {
-            Some((index, screen)) => {
-                held = Some(screen);
-                (index, PickedBy::Typed)
-            }
-            None => {
-                let _ = writeln!(out, "skipped");
-                return Ok(());
-            }
-        },
-        None if !ctx.input_is_tty => return Err(Stop::usage(REFUSAL)),
-        None => match season_prompt(&season, input, out, err)? {
-            Some(chosen) => chosen,
-            None => {
-                let _ = writeln!(out, "skipped");
-                return Ok(());
-            }
-        },
     };
     let report = match held {
         Some(held) => {
@@ -622,14 +969,23 @@ async fn drive_season(
     for line in report.lines() {
         let _ = writeln!(out, "{}", printable(&line));
     }
-    season_exit(&report)
+    Ok(SeasonEnd::Picked(report))
 }
 
 /// Show the season's plans full-screen and return the plan picked with the screen still up for
 /// its progress, or `None` for a skip. Only an explicit pick (Enter or a digit) returns a plan:
 /// moving, scrolling and `x` download nothing. Nothing is written to stderr while the screen is
 /// up.
-fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>, Stop> {
+enum SeasonChoice {
+    Pick(usize, Option<Held>),
+    Desperate,
+}
+
+fn choose_plan_on_screen(
+    season: &SeasonSession,
+    ctx: &Ctx,
+    selected: &mut usize,
+) -> Result<Option<SeasonChoice>, Stop> {
     use crate::tui::season::{
         SeasonModel, SeasonOutcome, on_season_key, render_season, season_scroll_limit,
     };
@@ -637,27 +993,32 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
 
     let (mut terminal, _screen) = enter_screen()?;
     let mut model = SeasonModel::from_season(season);
-    let mut selected = 0;
     let mut scroll = 0;
     loop {
         // The drawn frame's size: what the scroll limit must be worked out from.
         let drawn = terminal
-            .draw(|frame| render_season(frame, &model, selected, scroll))
+            .draw(|frame| render_season(frame, &model, *selected, scroll))
             .map_err(on_terminal)?
             .area;
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        match on_season_key(&model, selected, scroll, key) {
+        match on_season_key(&model, *selected, scroll, key) {
             SeasonOutcome::Move(plan) => {
-                selected = plan;
+                *selected = plan;
                 model.explanation = None;
                 scroll = 0;
             }
-            SeasonOutcome::Pick(plan) => return Ok(Some((plan, Held { terminal, _screen }))),
+            SeasonOutcome::Pick(plan) => {
+                return Ok(Some(SeasonChoice::Pick(
+                    plan,
+                    Some(Held { terminal, _screen }),
+                )));
+            }
             SeasonOutcome::Explain(plan) => {
                 model.explanation = match model.explanation {
                     Some(_) => None,
@@ -669,11 +1030,12 @@ fn choose_plan_on_screen(season: &SeasonSession) -> Result<Option<(usize, Held)>
                 // Not past what the pane, as drawn, can show: PgUp then moves what PgDn moved.
                 scroll = to.min(season_scroll_limit(
                     &model,
-                    selected,
+                    *selected,
                     drawn.width,
                     drawn.height,
                 ));
             }
+            SeasonOutcome::Desperate => return Ok(Some(SeasonChoice::Desperate)),
             SeasonOutcome::Skip => return Ok(None),
             SeasonOutcome::Ignored => {}
         }
@@ -699,11 +1061,447 @@ fn season_exit(report: &SeasonReport) -> Result<(), Stop> {
 }
 
 /// The plans, numbered, as the rows of a shortlist are.
-fn write_plans(season: &SeasonSession, out: &mut dyn Write) {
+pub(super) fn write_agent(
+    rules: &[usenaut_core::agent::StepRecord],
+    steps: &[usenaut_core::agent::StepRecord],
+    banner: Option<&str>,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    for step in rules {
+        writeln!(out, "rules {}", printable(&step.rule_line()))?;
+    }
+    for step in steps {
+        write_agent_step(step, out)?;
+    }
+    if let Some(banner) = banner {
+        writeln!(out, "{}", printable(banner))?;
+    }
+    Ok(())
+}
+
+fn write_agent_step(
+    step: &usenaut_core::agent::StepRecord,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", printable(&step.line()))?;
+    if step.mv.as_ref().is_some_and(|mv| {
+        !matches!(
+            mv,
+            usenaut_core::agent::Move::Stop | usenaut_core::agent::Move::Ask
+        )
+    }) {
+        writeln!(out, "  why: {}", printable(&step.reason))?;
+    }
+    if let Some(choice) = step.choice_line() {
+        writeln!(out, "{}", printable(&choice))?;
+    }
+    Ok(())
+}
+
+fn read_pending_key() -> Result<Option<ratatui::crossterm::event::Event>, Stop> {
+    use ratatui::crossterm::event;
+    if event::poll(Duration::ZERO).map_err(on_terminal)? {
+        event::read().map(Some).map_err(on_terminal)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Ignore keys pressed before the first choice frame is visible, except Ctrl-C.
+fn drain_search_keys(
+    mut next: impl FnMut() -> Result<Option<ratatui::crossterm::event::Event>, Stop>,
+) -> Result<(), Stop> {
+    use ratatui::crossterm::event::{Event, KeyEventKind};
+
+    while let Some(event) = next()? {
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+            && crate::tui::progress::is_ctrl_c(&key)
+        {
+            return Err(Stop {
+                code: INTERRUPTED,
+                line: "search interrupted".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn finish_search_handoff(
+    hidden_input: &Cell<bool>,
+    next: impl FnMut() -> Result<Option<ratatui::crossterm::event::Event>, Stop>,
+) -> Result<(), Stop> {
+    if hidden_input.replace(false) {
+        drain_search_keys(next)?;
+    }
+    Ok(())
+}
+
+fn update_search_model(
+    model: &mut Option<crate::tui::inkling::InklingModel>,
+    event: usenaut_core::agent::Event,
+) -> bool {
+    use crate::tui::inkling::InklingModel;
+    use usenaut_core::agent::Event;
+
+    match event {
+        Event::Begin { header, rules, cap } => {
+            *model = Some(InklingModel {
+                header,
+                rules,
+                cap,
+                steps: vec![],
+                thinking: None,
+            });
+            return true;
+        }
+        Event::Step(step) => {
+            if let Some(current) = model.as_mut() {
+                if let Some(last) = current.steps.last_mut().filter(|last| last.n == step.n) {
+                    *last = *step;
+                } else {
+                    current.steps.push(*step);
+                }
+            }
+        }
+        Event::End => {
+            // The request can still ask for ranking advice. Keep the completed moves
+            // and the protected screen until that work and the choice handoff finish.
+            if let Some(current) = model.as_mut() {
+                current.thinking = None;
+            }
+        }
+    }
+    false
+}
+
+fn update_search_activity(
+    model: &mut crate::tui::inkling::InklingModel,
+    activity: Option<&Activity>,
+) {
+    use crate::tui::{inkling::sonar_fact, thinking::Thinking};
+
+    match activity {
+        Some(Activity::Started(label)) => {
+            model.thinking = Some(Thinking {
+                label: label.clone(),
+                started: Instant::now(),
+                facts: model.steps.iter().rev().take(4).map(sonar_fact).collect(),
+            })
+        }
+        Some(Activity::Finished) => model.thinking = None,
+        None => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_search_shows_the_next_job_and_keeps_the_final_move()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::tui::inkling::render_inkling;
+    use ratatui::{Terminal, backend::TestBackend};
+    use usenaut_core::agent::{Event, Move, StepRecord};
+
+    let mut model = None;
+    assert!(update_search_model(
+        &mut model,
+        Event::Begin {
+            header: "the test request".into(),
+            rules: vec![],
+            cap: 3,
+        }
+    ));
+    assert!(!update_search_model(
+        &mut model,
+        Event::Step(Box::new(StepRecord {
+            n: 2,
+            mv: Some(Move::Stop),
+            reason: "last move".into(),
+            ..Default::default()
+        }))
+    ));
+    assert!(!update_search_model(&mut model, Event::End));
+    let model = model
+        .as_mut()
+        .ok_or("search screen disappeared before the next job")?;
+    let job = Activity::Started("ranking 2 close releases".into());
+    update_search_activity(model, Some(&job));
+    let began = model
+        .thinking
+        .as_ref()
+        .ok_or("missing thinking state")?
+        .started;
+    let mut terminal = Terminal::new(TestBackend::new(120, 18))?;
+    terminal.draw(|frame| render_inkling(frame, model, began + Duration::from_secs(2)))?;
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("last move"));
+    assert!(screen.contains("ranking 2 close releases · 2 s"));
+    Ok(())
+}
+
+fn plain_question(
+    question: &usenaut_core::agent::Question,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    has_step: bool,
+) -> std::io::Result<usenaut_core::agent::Answer> {
+    use usenaut_core::agent::Answer;
+    if !has_step {
+        writeln!(out, "{}", printable(&question.text))?;
+    }
+    for (i, entry) in question.options.iter().enumerate() {
+        let label = printable(&entry.text);
+        if entry.backed_by.is_empty() {
+            writeln!(out, "{}  {label}", i + 1)?;
+        } else {
+            writeln!(out, "{}  {label}  {}", i + 1, printable(&entry.backed_by))?;
+        }
+    }
+    let mut line = Vec::new();
+    loop {
+        write!(out, "answer (1-{})? ", question.options.len())?;
+        out.flush()?;
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            return Ok(Answer::Stop);
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if line.trim().eq_ignore_ascii_case("q") {
+            return Ok(Answer::Stop);
+        }
+        if let Some(i) = line
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            && let Some(entry) = question.options.get(i)
+        {
+            if entry.id == "stop" {
+                return Ok(Answer::Stop);
+            }
+            if !has_step {
+                writeln!(out, "you chose: {}", printable(&entry.text))?;
+            }
+            return Ok(Answer::Chose(i));
+        }
+    }
+}
+
+fn screen_question(
+    terminal: &mut ratatui::DefaultTerminal,
+    question: &usenaut_core::agent::Question,
+    model: Option<&crate::tui::inkling::InklingModel>,
+) -> Result<usenaut_core::agent::Answer, Stop> {
+    use crate::tui::{
+        ask::{AskOutcome, draw_ask, on_drawn_key},
+        inkling::render_inkling,
+    };
+    use ratatui::crossterm::event::{self, Event};
+    use usenaut_core::agent::Answer;
+    drain_search_keys(read_pending_key)?;
+    let mut selected = 0;
+    loop {
+        let mut visible = 0..0;
+        let drawn_area = terminal
+            .draw(|frame| {
+                if let Some(model) = model {
+                    render_inkling(frame, model, Instant::now());
+                }
+                visible = draw_ask(frame, question, selected);
+            })
+            .map_err(on_terminal)?
+            .area;
+        let Event::Key(key) = event::read().map_err(on_terminal)? else {
+            continue;
+        };
+        if crate::tui::progress::is_ctrl_c(&key) {
+            return Err(Stop {
+                code: INTERRUPTED,
+                line: "search interrupted".into(),
+            });
+        }
+        let size = terminal.size().map_err(on_terminal)?;
+        if question_frame_resized(size, drawn_area) {
+            continue;
+        }
+        match on_drawn_key(question, selected, key, visible) {
+            AskOutcome::Move(next) => selected = next,
+            AskOutcome::Answer(i) => return Ok(Answer::Chose(i)),
+            AskOutcome::Stop => return Ok(Answer::Stop),
+            AskOutcome::Ignored => {}
+        }
+    }
+}
+
+fn question_frame_resized(size: ratatui::layout::Size, drawn: ratatui::layout::Rect) -> bool {
+    size.width != drawn.width || size.height != drawn.height
+}
+
+async fn watch_search<T>(
+    ctx: &Ctx,
+    err: &mut dyn Write,
+    mut plain: Option<(&mut (dyn BufRead + '_), &mut (dyn Write + '_))>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, Stop> {
+    use crate::tui::inkling::{InklingModel, render_inkling};
+    use usenaut_core::agent::{Answer, Event};
+    let mut events = ctx.agent.lock().await;
+    let mut questions = ctx.questions.lock().await;
+    let mut model: Option<InklingModel> = None;
+    let mut screen = None;
+    let interrupted = tokio::sync::Notify::new();
+    let mut stop = None;
+    ctx.printed_agent.set(false);
+    let work = ctx
+        .ask
+        .during_search(err, Some(&ctx.steps), work, |activity| {
+            while let Ok(event) = events.try_recv() {
+                if ctx.printed_agent.get()
+                    && let Some((_, out)) = plain.as_mut()
+                    && let Event::Step(step) = &event
+                {
+                    let same = model
+                        .as_ref()
+                        .and_then(|model| model.steps.last())
+                        .is_some_and(|last| last.n == step.n);
+                    if same {
+                        if let Some(line) = step.choice_line() {
+                            let _ = writeln!(out, "{}", printable(&line));
+                        }
+                    } else {
+                        let _ = write_agent_step(step, *out);
+                    }
+                }
+                if update_search_model(&mut model, event) && plain.is_none() {
+                    screen = enter_screen().ok();
+                    if screen.is_some() {
+                        ctx.hidden_input.set(true);
+                    }
+                }
+            }
+            if let Ok(QuestionCall {
+                question,
+                step,
+                reply,
+            }) = questions.try_recv()
+            {
+                let has_step = step.is_some();
+                if let Some(step) = step
+                    && let Some(model) = &mut model
+                {
+                    model.thinking = None;
+                    model.steps.push(step.clone());
+                    if ctx.printed_agent.get()
+                        && let Some((_, out)) = plain.as_mut()
+                    {
+                        let _ = write_agent_step(&step, *out);
+                    }
+                }
+                let result = if let Some((input, out)) = plain.as_mut() {
+                    if has_step
+                        && !ctx.printed_agent.replace(true)
+                        && let Some(model) = &model
+                    {
+                        for step in &model.steps {
+                            let _ = write_agent_step(step, *out);
+                        }
+                    }
+                    plain_question(&question, *input, *out, has_step).map_err(on_terminal)
+                } else {
+                    if screen.is_none() {
+                        screen = enter_screen().ok();
+                        if screen.is_some() {
+                            ctx.hidden_input.set(true);
+                        }
+                    }
+                    screen.as_mut().map_or(Ok(Answer::Stop), |(terminal, _)| {
+                        screen_question(terminal, &question, model.as_ref())
+                    })
+                };
+                match result {
+                    Ok(answer) => {
+                        let _ = reply.send(answer);
+                    }
+                    Err(error) => {
+                        stop = Some(error);
+                        interrupted.notify_one();
+                    }
+                }
+            }
+            if screen.is_some()
+                && stop.is_none()
+                && let Err(error) = drain_search_keys(read_pending_key)
+            {
+                stop = Some(error);
+                interrupted.notify_one();
+            }
+            if let Some((terminal, _)) = &mut screen {
+                if let Some(model) = &mut model {
+                    update_search_activity(model, activity);
+                    let _ = terminal.draw(|frame| render_inkling(frame, model, Instant::now()));
+                } else {
+                    screen = None;
+                }
+            }
+            screen.is_some()
+        });
+    let result = tokio::select! {
+        done = work => Some(done),
+        _ = interrupted.notified() => None,
+    };
+    if let Some(stop) = stop {
+        return Err(stop);
+    }
+    if screen.is_some() {
+        drain_search_keys(read_pending_key)?;
+    }
+    result.ok_or_else(|| Stop {
+        code: INTERRUPTED,
+        line: "search interrupted".into(),
+    })
+}
+
+pub(super) fn write_plans(
+    season: &SeasonSession,
+    explain: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
     for (i, plan) in season.plans.iter().enumerate() {
         let notes = plan_notes(plan.already_have.len(), plan.missing.len());
-        let _ = writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary));
+        writeln!(out, "{:>3}  {}{notes}", i + 1, printable(&plan.summary))?;
+        if let Some(reason) = season
+            .plan_advice
+            .as_ref()
+            .and_then(|advice| advice.reason(i))
+        {
+            writeln!(out, "  inkling: {}", printable(reason))?;
+        }
+        if explain {
+            for episode in &plan.episodes {
+                if let Some(how) = season.agent_provenance.get(&episode.candidate.row.hash) {
+                    writeln!(
+                        out,
+                        "      E{:02} found by: \"{}\" ({})",
+                        episode.episode,
+                        printable(how.query()),
+                        how.kind()
+                    )?;
+                }
+            }
+            for line in season.explain(i) {
+                writeln!(out, "      {}", printable(&line))?;
+            }
+        }
     }
+    Ok(())
 }
 
 /// What a plan line says besides its summary: `  [3 already have, 1 missing]`, or nothing.
@@ -729,11 +1527,14 @@ fn season_prompt(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<Option<(usize, PickedBy)>, Stop> {
+) -> Result<Option<SeasonChoice>, Stop> {
     let shown = season.plans.len();
     let valid = |n: usize| (1..=shown).contains(&n);
     loop {
-        let _ = write!(out, "Pick 1-{shown}, x N to explain, s to skip: ");
+        let _ = write!(
+            out,
+            "Pick 1-{shown}, x N to explain, D for desperate, s to skip: "
+        );
         let _ = out.flush();
         let mut line = String::new();
         let read = input
@@ -743,6 +1544,9 @@ fn season_prompt(
         if read == 0 || answer == "s" {
             return Ok(None);
         }
+        if answer == "D" {
+            return Ok(Some(SeasonChoice::Desperate));
+        }
         if let Some(n) = answer.strip_prefix('x').and_then(|n| n.trim().parse().ok())
             && valid(n)
         {
@@ -750,7 +1554,7 @@ fn season_prompt(
                 let _ = writeln!(out, "  {}", printable(&line));
             }
         } else if let Some(n) = answer.parse().ok().filter(|n| valid(*n)) {
-            return Ok(Some((n - 1, PickedBy::Typed)));
+            return Ok(Some(SeasonChoice::Pick(n - 1, None)));
         } else {
             let _ = writeln!(err, "usenaut: {answer:?} is not a choice");
         }
@@ -1029,6 +1833,26 @@ impl Drop for Screen {
     }
 }
 
+fn update_refine_activity(
+    thinking: &mut Option<crate::tui::thinking::Thinking>,
+    activity: Option<&Activity>,
+) -> bool {
+    use crate::tui::thinking::Thinking;
+    match activity {
+        Some(Activity::Started(label)) => {
+            *thinking = Some(Thinking {
+                label: label.clone(),
+                started: Instant::now(),
+                facts: Vec::new(),
+            });
+        }
+        Some(Activity::Finished) => *thinking = None,
+        None if thinking.is_none() => return false,
+        None => {}
+    }
+    true
+}
+
 /// Show the shortlist full-screen and return the action that ends the choice. Explain and More
 /// run here, on the one screen, because they download nothing: the screen stays up, the cursor
 /// stays put, and only the model is rebuilt. The panic hook ratatui installs restores the
@@ -1054,6 +1878,7 @@ async fn choose_on_screen(
         let (width, height) = (size.width, size.height);
         // What on_key needs to know of the drawing: how tall the detail pane came out.
         state.pane = crate::tui::shortlist::pane_height(&model, &state, width, height);
+        finish_search_handoff(&ctx.hidden_input, read_pending_key)?;
         let Event::Key(key) = event::read().map_err(on_terminal)? else {
             continue;
         };
@@ -1099,12 +1924,20 @@ async fn choose_on_screen(
                     .map_err(on_terminal)?;
                 let note = usenaut_core::get::nothing_matched_note(&text);
                 forget_note(&mut session.banners, &note);
+                let mut redraw = Ok(());
                 ctx.ask
-                    .during(
-                        &mut std::io::sink(),
-                        act(app, session, Action::Refine(text)),
-                    )
+                    .during_live(act(app, session, Action::Refine(text)), |activity| {
+                        if !update_refine_activity(&mut model.thinking, activity) {
+                            return;
+                        }
+                        if redraw.is_ok() {
+                            redraw = terminal
+                                .draw(|frame| render(frame, &model, &state))
+                                .map(|_| ());
+                        }
+                    })
                     .await?;
+                redraw.map_err(on_terminal)?;
                 ctx.note_session(session, deferred);
                 let status = take_note(&mut session.banners, &note);
                 model = shortlist_model(session, None, status, command);
@@ -1308,17 +2141,37 @@ fn finish(session: &Session, out: &mut dyn Write) -> Result<(), Stop> {
 }
 
 fn write_banners(session: &Session, out: &mut dyn Write) {
-    for banner in &session.banners {
+    let listing = session.listing();
+    for banner in session.reading_reason().into_iter().chain(
+        listing
+            .lead
+            .iter()
+            .chain(&session.banners)
+            .map(String::as_str),
+    ) {
         let _ = writeln!(out, "{}", printable(banner));
     }
 }
 
 /// What each step of the title ladder found, once more, above the shortlist.
-fn write_steps(session: &Session, out: &mut dyn Write) {
+fn write_steps(session: &Session, ctx: &Ctx, out: &mut dyn Write) {
     let bar = session.bar_report().bar;
     for step in session.steps() {
         let _ = writeln!(out, "{}", printable(&step.line(bar)));
     }
+    let _ = write_agent(
+        &[],
+        if ctx.printed_agent.get() {
+            &[]
+        } else {
+            &session.agent_steps
+        },
+        session
+            .agent_banner
+            .as_deref()
+            .filter(|banner| !session.banners.iter().any(|s| s == *banner)),
+        out,
+    );
 }
 
 /// The page on show as `search` prints its rows, each ending in its grade, with `▶` on the
@@ -1641,10 +2494,23 @@ pub fn shortlist_model(
     crate::tui::ShortlistModel {
         rows,
         preselected: session.preselected,
-        banners: session.banners.iter().map(|b| printable(b)).collect(),
+        banners: session
+            .reading_reason()
+            .into_iter()
+            .chain(
+                session
+                    .listing()
+                    .lead
+                    .iter()
+                    .chain(&session.banners)
+                    .map(String::as_str),
+            )
+            .map(printable)
+            .collect(),
         report: report.lines().iter().map(|l| printable(l)).collect(),
         dig: dig_model(session),
         status: status.map(|s| printable(&s)),
+        thinking: None,
         command: format!("get \"{}\"", printable(command)),
         bar: report.bar.to_string(),
         met: report.met,
@@ -1798,8 +2664,9 @@ mod tests {
         }
     }
 
+    // governance: enforces DEC-1
     #[test]
-    fn an_escape_in_a_set_name_is_not_printed_in_an_unpack_refusal() {
+    fn control_unpack_error_cleans_the_set_name() {
         let hostile = "cannot unpack \u{1b}[31mFilm\u{202E}: compressed";
         let stop = Stop::from_error(Error::Unsupported {
             what: hostile.to_owned(),
@@ -1807,9 +2674,12 @@ mod tests {
         assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
         assert!(!stop.line.contains('\u{202E}'), "{:?}", stop.line);
         assert!(stop.line.contains("cannot unpack ?[31mFilm?: compressed"));
-        // Any other failure is printed the same way.
-        let stop = Stop::failed("a \u{1b}[0m b");
-        assert!(!stop.line.chars().any(char::is_control), "{:?}", stop.line);
+        // A failed download can send the message straight to Stop::failed.
+        let stop = Stop::failed(hostile);
+        assert_eq!(
+            stop.line, "usenaut: cannot unpack ?[31mFilm?: compressed",
+            "DEC-1: clean outside text with printable in cmd/get.rs Stop::failed"
+        );
     }
 
     #[test]
@@ -2002,5 +2872,78 @@ mod tests {
         assert_eq!(percent(1, 3), 33);
         // Huge numbers saturate instead of wrapping.
         assert_eq!(percent(u64::MAX, 1), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod fd09 {
+    use super::*;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use ratatui::layout::{Rect, Size};
+
+    #[test]
+    fn only_interactive_requests_without_flags_wait_for_questions() {
+        assert!(accepts_search_questions(true, None, false));
+        assert!(!accepts_search_questions(false, None, false));
+        assert!(!accepts_search_questions(true, Some(1), false));
+        assert!(!accepts_search_questions(true, None, true));
+    }
+
+    #[test]
+    fn stderr_width_is_available_only_on_a_terminal() {
+        let mut tty = Terminals {
+            input: false,
+            output: false,
+            error: true,
+            error_columns: || Some(80),
+            screen: false,
+        };
+        assert_eq!(tty.error_width().and_then(|width| width()), Some(80));
+        tty.error = false;
+        assert!(tty.error_width().is_none());
+    }
+
+    #[test]
+    fn a_queued_ctrl_c_press_interrupts_the_handoff() {
+        let hidden = Cell::new(true);
+        let mut keys = [
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release,
+            ),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ]
+        .into_iter()
+        .map(Event::Key);
+        let error = finish_search_handoff(&hidden, || Ok(keys.next())).err();
+        assert_eq!(error.map(|stop| stop.code), Some(INTERRUPTED));
+        assert!(!hidden.get());
+        assert!(keys.next().is_none());
+    }
+
+    #[test]
+    fn stale_question_frames_reject_either_dimension_change() {
+        let drawn = Rect::new(0, 0, 80, 24);
+        assert!(!question_frame_resized(Size::new(80, 24), drawn));
+        assert!(question_frame_resized(Size::new(79, 24), drawn));
+        assert!(question_frame_resized(Size::new(80, 23), drawn));
+    }
+
+    #[test]
+    fn only_active_refine_ticks_cause_redraws() {
+        let mut thinking = None;
+        assert!(!update_refine_activity(&mut thinking, None));
+        assert!(update_refine_activity(
+            &mut thinking,
+            Some(&Activity::Started("fixture".into()))
+        ));
+        assert!(update_refine_activity(&mut thinking, None));
+        assert!(update_refine_activity(
+            &mut thinking,
+            Some(&Activity::Finished)
+        ));
+        assert!(!update_refine_activity(&mut thinking, None));
     }
 }

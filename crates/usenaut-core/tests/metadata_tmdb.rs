@@ -2,6 +2,18 @@
 //! wiremock. Nothing here reaches the real api.themoviedb.org.
 
 use std::error::Error;
+use std::sync::Arc;
+use usenaut_core::metadata::{Calendar, Date};
+struct Fixed;
+impl Calendar for Fixed {
+    fn today(&self) -> Date {
+        Date {
+            year: 2026,
+            month: 12,
+            day: 15,
+        }
+    }
+}
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -30,8 +42,12 @@ fn json_body(text: String) -> ResponseTemplate {
 }
 
 fn tmdb(server: &MockServer, key: &str) -> Result<Tmdb, Box<dyn Error>> {
-    Tmdb::new(&format!("{}/3", server.uri()), Some(Secret::new(key)))
-        .map_err(|e| format!("{e:?}").into())
+    Tmdb::new(
+        &format!("{}/3", server.uri()),
+        Some(Secret::new(key)),
+        Arc::new(Fixed),
+    )
+    .map_err(|e| format!("{e:?}").into())
 }
 
 /// `Dune` (2021, 50), `Dune` (1984, 20) and `Dune: Part Two` (2024, 90) for the query `dune`.
@@ -191,7 +207,7 @@ async fn a_title_tmdb_does_not_know_is_an_empty_list() -> TestResult {
 
 #[test]
 fn no_key_is_not_configured() {
-    let made = Tmdb::new("http://127.0.0.1:1/3", None);
+    let made = Tmdb::new("http://127.0.0.1:1/3", None, Arc::new(Fixed));
     assert!(matches!(made, Err(TmdbSetup::NotConfigured)), "{made:?}");
 }
 
@@ -226,9 +242,21 @@ async fn the_key_never_shows_in_a_match_an_error_or_a_debug() -> TestResult {
     let gone_uri = gone.uri();
     drop(gone);
     let tmdbs = [
-        Tmdb::new(&format!("{}/3", down.uri()), Some(Secret::new(SENTINEL))),
-        Tmdb::new(&format!("{}/3", garbled.uri()), Some(Secret::new(SENTINEL))),
-        Tmdb::new(&format!("{gone_uri}/3"), Some(Secret::new(SENTINEL))),
+        Tmdb::new(
+            &format!("{}/3", down.uri()),
+            Some(Secret::new(SENTINEL)),
+            Arc::new(Fixed),
+        ),
+        Tmdb::new(
+            &format!("{}/3", garbled.uri()),
+            Some(Secret::new(SENTINEL)),
+            Arc::new(Fixed),
+        ),
+        Tmdb::new(
+            &format!("{gone_uri}/3"),
+            Some(Secret::new(SENTINEL)),
+            Arc::new(Fixed),
+        ),
     ];
     for made in tmdbs {
         let client = made.map_err(|e| format!("{e:?}"))?;
@@ -612,5 +640,102 @@ async fn a_collection_is_in_release_order_and_an_unknown_runtime_is_none() -> Te
         .map(|a| a.title.as_str())
         .collect();
     assert_eq!(alts, ["Two"], "a blank title is no title");
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_dates_use_the_injected_calendar() -> TestResult {
+    let server = MockServer::start().await;
+    let body = json!({"results":[
+        {"id":1,"title":"Before","release_date":"2024-02-27"},
+        {"id":2,"title":"Empty","release_date":""},
+        {"id":3,"title":"Future","release_date":"2099-01-01"},
+        {"id":4,"title":"Today","release_date":"2026-12-15"},
+        {"id":5,"title":"Missing"}
+    ]});
+    Mock::given(path("/3/search/movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    Mock::given(path_regex(r"^/3/movie/[0-9]+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"runtime": 100})))
+        .mount(&server)
+        .await;
+    let mut films = tmdb(&server, SENTINEL)?
+        .find_movie("example", None)
+        .await?
+        .ok_or("no provider")?;
+    films.sort_by_key(|f| f.tmdb_id);
+    assert_eq!(
+        films.iter().map(|f| f.released).collect::<Vec<_>>(),
+        [true, false, false, true, false]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_released_exact_hit_gets_its_own_details() -> TestResult {
+    use usenaut_core::request::parse_request;
+    use usenaut_core::resolve::{Reading, resolve};
+
+    let server = MockServer::start().await;
+    let body = json!({"results":[
+        {"id":1,"title":"Example","release_date":"2099-01-01","popularity":99.0},
+        {"id":2,"title":"Example","release_date":"2024-02-27","popularity":1.0}
+    ]});
+    Mock::given(path("/3/search/movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/3/movie/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"runtime": 123})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let classified = resolve(&parse_request("example"), &tmdb(&server, SENTINEL)?).await;
+    let Reading::Film { film } = classified.reading else {
+        return Err("did not choose the released film".into());
+    };
+    assert_eq!((film.tmdb_id, film.runtime_mins), (2, Some(123)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_ladder_uses_the_same_film_as_the_runtime_lookup() -> TestResult {
+    use usenaut_core::{ladder::lookup_film, request::parse_request};
+
+    let server = MockServer::start().await;
+    let hits = json!({"results":[
+        {"id":1,"title":"Example","release_date":"2099-01-01","popularity":99.0},
+        {"id":2,"title":"Example","release_date":"2024-02-27","popularity":10.0}
+    ]});
+    Mock::given(path("/3/search/movie"))
+        .and(query_param("query", "example"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(hits))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (id, date, runtime) in [(1, "2099-01-01", 60), (2, "2024-02-27", 123)] {
+        Mock::given(path(format!("/3/movie/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id, "title": "Example", "release_date": date, "runtime": runtime
+            })))
+            .mount(&server)
+            .await;
+    }
+    let provider = tmdb(&server, SENTINEL)?;
+    let facts = lookup_film(&provider, None, &parse_request("example"), "example")
+        .await?
+        .ok_or("no facts")?;
+    assert_eq!(
+        (facts.tmdb_id, facts.year, facts.runtime_mins),
+        (2, Some(2024), Some(123))
+    );
+    let calls = server.received_requests().await.ok_or("no request log")?;
+    assert_eq!(
+        calls.iter().map(|call| call.url.path()).collect::<Vec<_>>(),
+        ["/3/search/movie", "/3/movie/2", "/3/movie/2"]
+    );
     Ok(())
 }

@@ -8,9 +8,13 @@
 
 mod archive;
 mod choice;
+mod desperate;
 pub(crate) mod movie;
 mod naming;
+pub use desperate::{DesperateApproval, DesperatePlan, DesperateSeason, Floor, floor_counts};
 mod season;
+mod series;
+pub use series::{SeasonRow, SeriesSession};
 mod sisters;
 mod tv;
 
@@ -51,24 +55,33 @@ use crate::request::{
 use crate::secrets::{EasynewsCredentials, Secret, Secrets};
 
 pub use choice::{Action, State};
+pub(crate) use season::already_have;
 pub use season::{
-    EpisodeOutcome, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession, plan_season,
-    plan_season_with,
+    EpisodeOutcome, PlanAdvice, PlannedEpisode, SeasonPlan, SeasonReport, SeasonSession,
+    advised_plans, close_plans, plan_season, plan_season_with,
 };
 pub use sisters::{SisterKey, sister_key, sister_key_with};
 
 /// What `start_get` found: one movie or episode to choose among, or a season to plan.
 pub enum Started {
+    Stopped,
     /// Boxed, both: either is far larger than a pointer.
     Single(Box<Session>),
     Season(Box<SeasonSession>),
+    Series(Box<SeriesSession>),
 }
 
 impl Started {
     /// The session of a movie or an episode; a season is `Error::Unsupported`.
     pub fn into_session(self) -> Result<Session> {
         match self {
+            Started::Stopped => Err(Error::Unsupported {
+                what: "stopped: nothing searched".into(),
+            }),
             Started::Single(session) => Ok(*session),
+            Started::Series(_) => Err(Error::Unsupported {
+                what: "expected a movie or an episode, found a series".to_owned(),
+            }),
             Started::Season(_) => Err(Error::Unsupported {
                 what: "expected a movie or an episode, found a season".to_owned(),
             }),
@@ -78,7 +91,13 @@ impl Started {
     /// The session of a season; anything else is `Error::Unsupported`.
     pub fn into_season(self) -> Result<SeasonSession> {
         match self {
+            Started::Stopped => Err(Error::Unsupported {
+                what: "stopped: nothing searched".into(),
+            }),
             Started::Season(session) => Ok(*session),
+            Started::Series(_) => Err(Error::Unsupported {
+                what: "expected a season, found a series".to_owned(),
+            }),
             Started::Single(_) => Err(Error::Unsupported {
                 what: "expected a season, found a movie or an episode".to_owned(),
             }),
@@ -94,6 +113,7 @@ const YES_IGNORED: &str = "--yes ignored";
 pub const FILM_FACTS_UNAVAILABLE_BANNER: &str = "metadata unavailable: TMDB's alternative titles could not be read, variants use the film's title only";
 
 /// Told when a set moves to a new stage (`volume 2 of 5`, `unpacking`).
+pub type AgentSink = Arc<dyn Fn(crate::agent::Event) + Send + Sync>;
 pub type NoteSink = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Result pages a search reads at most.
@@ -134,7 +154,11 @@ impl Deps {
         let clock = Arc::new(SystemClock::new());
         // Without a key there is no TMDB: a movie then keeps the request's own words, under a
         // `metadata unavailable` banner. Only a bad base URL is an error.
-        let tmdb = match Tmdb::new(&config.metadata.tmdb_base_url, tmdb_api_key) {
+        let tmdb = match Tmdb::new(
+            &config.metadata.tmdb_base_url,
+            tmdb_api_key,
+            Arc::new(crate::metadata::SystemCalendar),
+        ) {
             Ok(tmdb) => Some(tmdb),
             Err(TmdbSetup::NotConfigured) => None,
             Err(TmdbSetup::Client(e)) => return Err(e),
@@ -179,14 +203,48 @@ pub enum Authorisation {
     PreAuthorised,
 }
 
+/// The whole ranking for a movie or episode.
+pub struct Listing<'a> {
+    pub ranking: &'a Ranking,
+    /// One grade for each candidate in the full ranking, in the same order.
+    pub grades: &'a [Grade],
+    pub page: (u32, u32),
+    pub climb: Option<&'a Climb>,
+    pub film_runtime: Option<u32>,
+    agent_provenance: &'a std::collections::HashMap<String, Provenance>,
+    /// Banners raised while reading the request.
+    pub lead: &'a [String],
+    /// Request notes and lookup notices, printed before the step lines.
+    pub before_steps: &'a [String],
+    /// The first LLM failure after parsing, if there was one.
+    pub after_steps: Option<&'a str>,
+    /// Every search came back empty.
+    pub nothing_found: bool,
+}
+
+impl<'a> Listing<'a> {
+    /// The first search that found a release in the listing.
+    pub fn provenance(&self, hash: &str) -> Option<&'a Provenance> {
+        self.agent_provenance
+            .get(hash)
+            .or_else(|| self.climb?.provenance.get(hash))
+    }
+}
+
 /// One `get` in progress.
 pub struct Session {
+    pub agent_steps: Vec<crate::agent::StepRecord>,
+    pub agent_banner: Option<String>,
     /// The page on show, at most `behaviour.max_choices` long.
     pub shortlist: Vec<Scored>,
     /// `Some(0)` when the first page's #1 is a clear winner.
     pub preselected: Option<usize>,
     /// Notices to show before the shortlist.
     pub banners: Vec<String>,
+    reading_reason: Option<String>,
+    lead: Vec<String>,
+    listing_before_steps: Vec<String>,
+    listing_after_steps: Option<String>,
     /// What the LLM advised about the near-ties, when there were near-ties to advise on.
     pub advice: Option<Advice>,
     /// The clause of the request the rules could not read and left out of the search; the
@@ -212,6 +270,8 @@ pub struct Session {
 
 /// What the search found, kept to page through and to download from.
 struct Found {
+    agent_sources: std::collections::HashMap<String, crate::ladder::RowSource>,
+    agent_provenance: std::collections::HashMap<String, Provenance>,
     request: Request,
     /// What the user typed; history keeps it.
     text: String,
@@ -227,10 +287,13 @@ struct Found {
     tv: Option<tv::TvEpisode>,
     /// The first search's page, which a row with no source of its own is fetched from.
     page: Arc<SearchPage>,
+    result_page: (u32, u32),
+    direct_rows: Vec<Row>,
     /// What the title ladder found, for a movie `get`; every row is fetched from the search that
     /// found it.
     climb: Option<Climb>,
     ranking: Ranking,
+    nothing_found: bool,
     offset: usize,
     /// Who said "go" for this get; history records it. `Asked` after a title swap, whatever
     /// the caller said.
@@ -246,10 +309,16 @@ struct Found {
 impl Found {
     /// The search `hash`'s row came from: its own when the ladder ran, else the only one.
     fn source_of(&self, hash: &str, file_type: FileType) -> RowSource {
-        self.climb
-            .as_ref()
-            .and_then(|c| c.sources.get(hash).cloned())
+        self.agent_sources
+            .get(hash)
+            .cloned()
+            .or_else(|| {
+                self.climb
+                    .as_ref()
+                    .and_then(|c| c.sources.get(hash).cloned())
+            })
             .unwrap_or_else(|| RowSource {
+                scene_episode: false,
                 query: self.query.clone(),
                 file_type,
                 page: self.page.clone(),
@@ -273,6 +342,26 @@ impl Found {
 }
 
 impl Session {
+    pub fn reading_reason(&self) -> Option<&str> {
+        self.reading_reason.as_deref()
+    }
+
+    /// The full ranking, its source and the notices in listing order.
+    pub fn listing(&self) -> Listing<'_> {
+        Listing {
+            ranking: &self.search.ranking,
+            grades: &self.search.grades,
+            page: self.search.result_page,
+            agent_provenance: &self.search.agent_provenance,
+            climb: self.search.climb.as_ref(),
+            film_runtime: self.search.movie.as_ref().and_then(|m| m.runtime_mins),
+            lead: &self.lead,
+            before_steps: &self.listing_before_steps,
+            after_steps: self.listing_after_steps.as_deref(),
+            nothing_found: self.search.nothing_found,
+        }
+    }
+
     /// Did the title change because TMDB did not know the typed one? Then nothing downloads
     /// without a pick, whatever `--yes` and the user's preference say.
     pub fn title_swapped(&self) -> bool {
@@ -313,7 +402,7 @@ impl Session {
     /// What found row `index` of the page on show, when the ladder ran.
     pub fn provenance(&self, index: usize) -> Option<&Provenance> {
         let hash = &self.shortlist.get(index)?.candidate.row.hash;
-        self.search.climb.as_ref()?.provenance.get(hash)
+        self.listing().provenance(hash)
     }
 
     /// Every row the hard filter dropped from the whole ranking, in the ranking's order.
@@ -362,11 +451,13 @@ impl Session {
     /// Say once that the LLM failed, worded by that first failure, ahead of the other
     /// banners. `Disabled` is the user's choice and says nothing.
     fn note_llm_failure(&mut self, reason: RulesOnlyReason, ignored: Option<&str>) {
-        if self.llm_failure_noted {
+        if self.llm_failure_noted || self.agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE)
+        {
             return;
         }
         if let Some(line) = reason.banner(ignored) {
             self.llm_failure_noted = true;
+            self.listing_after_steps = Some(line.clone());
             self.banners.insert(0, line);
         }
     }
@@ -399,11 +490,14 @@ impl Session {
 
 /// The use case.
 pub struct Usenaut {
+    questions: Arc<dyn crate::agent::Questions>,
+    agent_sink: Option<AgentSink>,
     config: Config,
     secrets: Secrets,
     prefs: VideoPrefs,
     deps: Deps,
     history: Option<History>,
+    series_history_dir: Option<PathBuf>,
     /// `--bar`: wins over the request's own words and the prefs.
     bar: Option<Bar>,
     /// What is searched for and fetched: video files, or RAR sets to unpack.
@@ -414,6 +508,7 @@ pub struct Usenaut {
     step_notes: Option<NoteSink>,
     /// The furthest step of the ladder a movie `get` climbs.
     max_step: Step,
+    pages: u32,
 }
 
 /// Ask the LLM to order the near-ties of `ranking` (at most a page of them), and apply what it
@@ -439,18 +534,103 @@ pub async fn advised(
 }
 
 impl Usenaut {
+    /// Result pages a film or single-episode search reads at most.
+    pub fn with_agent_events(mut self, sink: AgentSink) -> Self {
+        self.agent_sink = Some(sink);
+        self
+    }
+
+    async fn dig_searches(
+        &self,
+        llm: Option<&dyn LlmClient>,
+        facts: crate::agent::Facts,
+        rules: crate::agent::RulesOutcome,
+        auth: Authorisation,
+    ) -> Option<crate::agent::Dug> {
+        use crate::agent::{DigDeps, DigEnd, Event};
+        let cap = self.config.behaviour.max_agent_steps;
+        if cap == 0 || self.max_step == Step::Title || rules.has_met == Some(true) {
+            return None;
+        }
+        let sink = self.agent_sink.as_deref();
+        let header = facts.typed.clone();
+        if llm.is_some()
+            && let Some(send) = sink
+        {
+            send(Event::Begin {
+                header,
+                rules: rules
+                    .steps
+                    .iter()
+                    .map(crate::agent::StepRecord::rule_line)
+                    .collect(),
+                cap,
+            });
+        }
+        let deps = DigDeps {
+            search: &*self.deps.search,
+            llm,
+            metadata: &*self.deps.metadata,
+            history: self.history.as_ref(),
+            prefs: &self.prefs,
+            behaviour: &self.config.behaviour,
+        };
+        let dug = crate::agent::dig(
+            &deps,
+            facts,
+            rules,
+            cap,
+            self.questions_for(auth),
+            &mut |step| {
+                if let Some(send) = sink {
+                    send(Event::Step(Box::new(step.clone())));
+                }
+            },
+        )
+        .await;
+        if llm.is_some()
+            && let Some(send) = sink
+        {
+            send(Event::End);
+        }
+        (dug.end != DigEnd::MetBar || !dug.steps.is_empty()).then_some(dug)
+    }
+
+    fn questions_for(&self, auth: Authorisation) -> &dyn crate::agent::Questions {
+        match auth {
+            Authorisation::Asked => self.questions.as_ref(),
+            Authorisation::PreAuthorised => &crate::agent::Nobody,
+        }
+    }
+
+    pub fn with_questions(mut self, questions: Arc<dyn crate::agent::Questions>) -> Self {
+        self.questions = questions;
+        self
+    }
+
+    pub fn with_pages(self, pages: u32) -> Usenaut {
+        Usenaut {
+            pages: pages.max(1),
+            ..self
+        }
+    }
+
     pub fn new(config: Config, secrets: Secrets, prefs: VideoPrefs, deps: Deps) -> Usenaut {
         Usenaut {
+            agent_sink: None,
+            questions: Arc::new(crate::agent::Nobody),
             config,
             secrets,
             prefs,
             deps,
             history: None,
+            series_history_dir: None,
             bar: None,
             file_type: FileType::Video,
             notes: None,
             step_notes: None,
             max_step: Step::Archives,
+            pages: SEARCH_PAGES,
         }
     }
 
@@ -461,6 +641,12 @@ impl Usenaut {
             history: Some(history),
             ..self
         }
+    }
+
+    /// Allow series listings to read an existing history database.
+    pub fn with_series_history_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.series_history_dir = dir;
+        self
     }
 
     /// Search for and fetch this kind of file; `Video` (the default) is a movie or episode as
@@ -543,21 +729,63 @@ impl Usenaut {
     ) -> Result<Started> {
         let llm = self.session_llm();
         let parsed = parse_request_llm(text, llm.as_deref()).await;
-        let request = parsed.request.clone();
-        if self.file_type == FileType::Archive && request.kind != RequestKind::Movie {
+        let (classified, mut movies) =
+            crate::resolve::with_lookup(&parsed.request, &*self.deps.metadata).await;
+        let crate::resolve::Settled::Read(classified) = crate::resolve::settle_title(
+            text,
+            classified,
+            &*self.deps.metadata,
+            self.questions_for(auth),
+        )
+        .await
+        else {
+            return Ok(Started::Stopped);
+        };
+        let film_hits = movies
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or_default();
+        use crate::resolve::Reading;
+        let selected_show = match classified.reading.clone() {
+            Reading::Show { show } => Some(show),
+            Reading::Film { film } | Reading::Ambiguous { film, .. } => {
+                movies = Ok(Some(vec![film]));
+                None
+            }
+            Reading::AsTyped { .. } | Reading::Typed => None,
+        };
+        let request = &parsed.request;
+        if self.file_type == FileType::Archive
+            && (request.kind != RequestKind::Movie || selected_show.is_some())
+        {
             return Err(Error::Unsupported {
                 what: "--type archive is for movies only".to_owned(),
             });
         }
+        if let Some(show) = selected_show {
+            return self
+                .series_with_request(show, classified.reason, text.to_owned(), parsed, llm)
+                .await
+                .map(|series| Started::Series(Box::new(series)));
+        }
         match (request.kind, request.season, request.episodes.as_slice()) {
-            (RequestKind::Season, Some(_), []) => self
-                .start_season(text, auth, parsed, llm)
+            (RequestKind::Season, Some(_), []) => {
+                self.start_season(text, auth, parsed, llm, None, classified)
+                    .await
+            }
+            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => {
+                self.start_single(
+                    text,
+                    auth,
+                    progress,
+                    llm,
+                    parsed,
+                    (movies, film_hits, classified),
+                )
                 .await
-                .map(|s| Started::Season(Box::new(s))),
-            (RequestKind::Movie, ..) | (RequestKind::Episode, Some(_), [_]) => self
-                .start_single(text, auth, progress, llm, parsed)
-                .await
-                .map(|s| Started::Single(Box::new(s))),
+            }
             _ => Err(Error::Unsupported {
                 what: "TV episode ranges are not supported yet".to_owned(),
             }),
@@ -571,7 +799,13 @@ impl Usenaut {
         progress: ProgressSink,
         llm: Option<Arc<dyn LlmClient>>,
         parsed: ParsedRequest,
-    ) -> Result<Session> {
+        movie_lookup: (
+            crate::resolve::Movies,
+            Vec<crate::metadata::MovieMatch>,
+            crate::resolve::Resolved,
+        ),
+    ) -> Result<Started> {
+        let (movies, film_hits, reading) = movie_lookup;
         let request = parsed.request.clone();
         let episode = match (request.kind, request.season, request.episodes.as_slice()) {
             (RequestKind::Episode, Some(season), [number]) => Some((season, *number)),
@@ -587,7 +821,14 @@ impl Usenaut {
         // A movie is named by TMDB before anything is searched.
         let looked_up = match request.kind {
             RequestKind::Movie => {
-                movie::resolve(&*self.deps.metadata, llm.as_deref(), &request, text).await
+                movie::resolve_with_lookup(
+                    &*self.deps.metadata,
+                    llm.as_deref(),
+                    &request,
+                    text,
+                    movies,
+                )
+                .await
             }
             _ => movie::Resolution::default(),
         };
@@ -607,7 +848,9 @@ impl Usenaut {
             .unwrap_or_else(|| search_text(&request));
         let tv = resolved.as_ref().map(|r| r.episode.clone());
         let mut facts_failed = false;
-        let (page, climb, ranking) = if ladder {
+        let mut film_facts = None;
+        let mut tv_pages = Vec::new();
+        let (page, mut climb, mut ranking) = if ladder {
             let (facts, failed) = self.film_facts(looked_up.found.as_mut()).await;
             facts_failed = failed;
             let canonical = canonical_request(&request, looked_up.found.as_ref());
@@ -622,27 +865,195 @@ impl Usenaut {
                     what: "the title ladder made no search".to_owned(),
                 })?;
             let ranking = climb.ranking.clone();
+            film_facts = facts;
             (first, Some(climb), ranking)
         } else {
-            let page = Arc::new(
-                search_all(
-                    &*self.deps.search,
-                    &SearchQuery::new(query.clone(), self.file_type),
-                    SEARCH_PAGES,
-                )
-                .await?,
-            );
+            let search_query = SearchQuery::new(query.clone(), self.file_type);
+            let page = if resolved
+                .as_ref()
+                .is_some_and(|resolved| resolved.show.is_some())
+            {
+                let (pages, _) =
+                    crate::easynews::search_window(&*self.deps.search, &search_query, self.pages)
+                        .await?;
+                if let Some(season) = request.season {
+                    let only = request.episodes.first().copied();
+                    tv_pages = pages
+                        .iter()
+                        .map(|page| crate::agent::TvSearchPage {
+                            season,
+                            only,
+                            source: RowSource {
+                                scene_episode: search_query.scene_episode,
+                                query: query.clone(),
+                                file_type: self.file_type,
+                                page: Arc::new(page.clone()),
+                            },
+                        })
+                        .collect();
+                }
+                crate::easynews::merge_pages(pages)
+            } else {
+                search_all(&*self.deps.search, &search_query, self.pages).await?
+            };
+            let page = Arc::new(page);
             let ranking =
                 self.rank_found(&page.rows, &request, tv.as_ref(), looked_up.found.as_ref());
             (page, None, ranking)
         };
+        let (original_grades, report) =
+            self.assess(&ranking, &request, tv.as_ref(), looked_up.found.as_ref());
+        let has_met = original_grades.iter().any(|grade| grade.meets(report.bar));
+        let mut agent_sources = std::collections::HashMap::new();
+        let mut agent_provenance = std::collections::HashMap::new();
+        let mut agent_steps = Vec::new();
+        let mut agent_banner = None;
+        let mut direct_rows = if climb.is_none() {
+            page.rows.clone()
+        } else {
+            Vec::new()
+        };
+        let mut result_page = (page.page, page.num_pages);
+        if !has_met
+            && self.file_type == FileType::Video
+            && self.max_step != Step::Title
+            && self.config.behaviour.max_agent_steps != 0
+        {
+            let mut facts =
+                crate::agent::Facts::new(text, reading.clone(), report.bar, self.prefs.clone());
+            let canonical = canonical_request(&request, looked_up.found.as_ref());
+            facts.request = Some(canonical.clone());
+            facts.films = film_hits;
+            facts.film = film_facts;
+            facts.runtime_mins = tv
+                .as_ref()
+                .and_then(|t| t.runtime_mins)
+                .or_else(|| looked_up.found.as_ref().and_then(|f| f.runtime_mins));
+            facts.pages = self.pages;
+            facts.show = resolved.as_ref().and_then(|r| r.show.clone());
+            facts.tv_pages = tv_pages;
+            facts.remember_names(&ranking.candidates);
+            if let Some(result) = &climb {
+                result.remember_posters(&mut facts);
+                facts.archive_pool = Some(result.pool.clone());
+            } else {
+                facts.remember_posters(&page.rows);
+            }
+            if let Some(history) = &self.history {
+                let (kind, title, year, season, episode) = match &resolved {
+                    Some(r) => (
+                        MediaKind::Tv,
+                        r.title.as_str(),
+                        r.year,
+                        Some(r.episode.season),
+                        Some(r.episode.episode),
+                    ),
+                    None => (
+                        MediaKind::Movie,
+                        canonical.title.as_str(),
+                        canonical.year.or_else(|| {
+                            naming::common_year(
+                                climb
+                                    .as_ref()
+                                    .map_or(page.rows.as_slice(), |c| c.video_rows()),
+                                &canonical.title,
+                            )
+                        }),
+                        None,
+                        None,
+                    ),
+                };
+                if history
+                    .previous_download(kind, title, year, season, episode)
+                    .is_ok_and(|previous| previous.is_some())
+                {
+                    facts.had.push(episode.unwrap_or(1));
+                }
+            }
+            facts.seen_hashes = if let Some(result) = &climb {
+                result.sources.keys().cloned().collect()
+            } else {
+                page.rows.iter().map(|r| r.hash.clone()).collect()
+            };
+            let rule_steps = if let Some(result) = &climb {
+                result.rule_steps.clone()
+            } else {
+                facts.searched.push(query.clone());
+                vec![crate::agent::initial_step(
+                    &query,
+                    FileType::Video,
+                    page.rows.len(),
+                    &ranking,
+                    has_met,
+                )]
+            };
+            let rules = crate::agent::RulesOutcome {
+                rows: ranking.candidates.clone(),
+                steps: rule_steps,
+                has_met: Some(false),
+            };
+            let show = facts.show.clone();
+            if let Some(dug) = self.dig_searches(llm.as_deref(), facts, rules, auth).await {
+                if let crate::agent::DigEnd::Opened(outcome) = dug.end.clone()
+                    && let Some(show) = show
+                {
+                    return self
+                        .open_agent_outcome(outcome, dug, show, parsed, (text, reading.reason), llm)
+                        .await;
+                }
+                agent_steps = dug.steps.clone();
+                let prior_failure = looked_up.llm_failure.is_some()
+                    || parsed
+                        .degraded
+                        .is_some_and(|r| r.banner(parsed.ignored_clause.as_deref()).is_some())
+                    || climb.as_ref().is_some_and(|c| {
+                        c.steps
+                            .iter()
+                            .any(|s| s.skipped.as_deref() == Some(LLM_OFFLINE))
+                    });
+                if dug.end != crate::agent::DigEnd::NoLlm || !prior_failure {
+                    agent_banner = dug.end.banner(agent_steps.len());
+                }
+                agent_provenance = dug.provenance.clone();
+                agent_sources = dug.sources.clone();
+                if let Some(result) = &mut climb {
+                    result.absorb_agent(
+                        &dug,
+                        &canonical,
+                        looked_up.found.as_ref().and_then(|f| f.runtime_mins),
+                        &self.prefs,
+                        &self.config.behaviour,
+                    );
+                    ranking = result.ranking.clone();
+                } else {
+                    // The season view may retain a copy of a row also found by
+                    // the episode's rules. Keep the rules' signing page here.
+                    for row in &page.rows {
+                        agent_sources.remove(&row.hash);
+                        agent_provenance.remove(&row.hash);
+                    }
+                    for source in &dug.episode_pages {
+                        if result_page == (0, 0) && source.page.page > 0 {
+                            result_page = (source.page.page, source.page.num_pages);
+                        }
+                    }
+                    direct_rows.extend(dug.episode_rows);
+                    ranking = self.rank_found(
+                        &direct_rows,
+                        &request,
+                        tv.as_ref(),
+                        looked_up.found.as_ref(),
+                    );
+                }
+            }
+        }
         let (ranking, advice) = self.advise_ranking(llm.as_deref(), ranking).await;
         let (grades, report) =
             self.assess(&ranking, &request, tv.as_ref(), looked_up.found.as_ref());
 
         let nothing_found = match &climb {
             Some(c) => c.provenance.is_empty(),
-            None => page.rows.is_empty(),
+            None => direct_rows.is_empty(),
         };
         let state = if nothing_found {
             State::Failed("no results".to_owned())
@@ -666,10 +1077,37 @@ impl Usenaut {
             Some(c) => c.video_rows().to_vec(),
             None => page.rows.clone(),
         };
+        let lead: Vec<_> = parsed
+            .degraded
+            .and_then(|reason| reason.banner(parsed.ignored_clause.as_deref()))
+            .into_iter()
+            .collect();
+        let llm_failure_noted = !lead.is_empty();
+        if llm_failure_noted && agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE) {
+            agent_banner = None;
+        }
+        let mut listing_before_steps = parsed.notes.clone();
+        if let Some(error) = looked_up.metadata_error {
+            // A listing stays quiet when TMDB was never configured.
+            if self.secrets.tmdb_api_key.is_some() {
+                listing_before_steps.push(format!("metadata unavailable: {error}"));
+            }
+        } else {
+            listing_before_steps.extend(looked_up.banners.iter().cloned());
+        }
+        if facts_failed {
+            listing_before_steps.push(FILM_FACTS_UNAVAILABLE_BANNER.to_owned());
+        }
         let mut session = Session {
+            reading_reason: Some(reading.reason.clone()),
+            agent_steps,
+            agent_banner,
             shortlist: Vec::new(),
             preselected,
             banners: Vec::new(),
+            lead,
+            listing_before_steps,
+            listing_after_steps: None,
             advice,
             ignored_clause: parsed.ignored_clause.clone(),
             state,
@@ -678,9 +1116,11 @@ impl Usenaut {
             history_warning: None,
             confirmed: false,
             llm,
-            llm_failure_noted: false,
+            llm_failure_noted,
             title_swapped: swapped,
             search: Found {
+                agent_sources,
+                agent_provenance,
                 request: request.clone(),
                 text: text.to_owned(),
                 query,
@@ -702,8 +1142,11 @@ impl Usenaut {
                 },
                 tv,
                 page,
+                result_page,
+                direct_rows,
                 climb,
                 ranking,
+                nothing_found,
                 offset: 0,
                 auth,
                 movie: looked_up.found,
@@ -712,9 +1155,6 @@ impl Usenaut {
             },
         };
         session.show(0, self.page_size());
-        if let Some(reason) = parsed.degraded {
-            session.note_llm_failure(reason, parsed.ignored_clause.as_deref());
-        }
         if let Some(reason) = looked_up.llm_failure {
             session.note_llm_failure(reason, None);
         }
@@ -743,8 +1183,13 @@ impl Usenaut {
 
         if let Some(r) = resolved.filter(|r| r.degraded) {
             session.note(METADATA_UNAVAILABLE_BANNER.to_owned());
+            session
+                .listing_before_steps
+                .push(METADATA_UNAVAILABLE_BANNER.to_owned());
             if let Some(why) = r.reason {
-                session.note(format!("TVmaze: {why}"));
+                let line = format!("TVmaze: {why}");
+                session.note(line.clone());
+                session.listing_before_steps.push(line);
             }
         }
         if session.state == State::Choosing {
@@ -761,7 +1206,7 @@ impl Usenaut {
         if fetch_now && session.previous.is_none() {
             self.pick(&mut session, 0, PickedBy::Auto, progress).await?;
         }
-        Ok(session)
+        Ok(Started::Single(Box::new(session)))
     }
 
     /// Apply `action` to a session that is still `Choosing`; on any other state it does
@@ -886,7 +1331,7 @@ impl Usenaut {
             &*self.deps.search,
             llm,
             &case,
-            SEARCH_PAGES,
+            self.pages,
             None,
             &mut progress,
         )
@@ -922,7 +1367,7 @@ impl Usenaut {
                 &self.config.behaviour,
             ),
             None => self.rank_found(
-                &found.page.rows,
+                &found.direct_rows,
                 &found.request,
                 found.tv.as_ref(),
                 found.movie.as_ref(),
@@ -1185,18 +1630,16 @@ impl Usenaut {
             .await
     }
 
-    /// Fetch `row`, found by `query` on `page` (a search for the kind of file the use case is
-    /// set to), into `target`. See [`Usenaut::fetch_from`].
+    /// Fetch `row` from the retained season page and repeat its exact query on expiry.
     async fn fetch_row(
         &self,
         target: &naming::Target,
-        query: &str,
+        query: &SearchQuery,
         page: &SearchPage,
         row: &Row,
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
-        self.fetch_by(target, query, self.file_type, page, row, progress)
-            .await
+        self.fetch_by(target, query, page, row, progress).await
     }
 
     /// Fetch `row` from `source`, the search that found it.
@@ -1207,15 +1650,13 @@ impl Usenaut {
         row: &Row,
         progress: ProgressSink,
     ) -> Result<FetchedFile> {
-        self.fetch_by(
-            target,
-            &source.query,
-            source.file_type,
-            &source.page,
-            row,
-            progress,
-        )
-        .await
+        let query = if source.scene_episode {
+            SearchQuery::scene_episode(source.query.clone(), source.file_type)
+        } else {
+            SearchQuery::new(source.query.clone(), source.file_type)
+        };
+        self.fetch_by(target, &query, &source.page, row, progress)
+            .await
     }
 
     /// Fetch `row`, found by `query` for `file_type` on `page`, into `target`. A refusal
@@ -1224,8 +1665,7 @@ impl Usenaut {
     async fn fetch_by(
         &self,
         target: &naming::Target,
-        query: &str,
-        file_type: FileType,
+        query: &SearchQuery,
         page: &SearchPage,
         row: &Row,
         progress: ProgressSink,
@@ -1248,8 +1688,7 @@ impl Usenaut {
             Err(Error::AuthOrStaleSig) => {}
             done => return done,
         }
-        let query = SearchQuery::new(query.to_owned(), file_type);
-        let fresh = search_all(&*self.deps.search, &query, SEARCH_PAGES).await?;
+        let fresh = search_all(&*self.deps.search, query, SEARCH_PAGES).await?;
         let Some(fresh_row) = fresh.rows.iter().find(|r| r.hash == row.hash) else {
             return Err(Error::ReleaseGone);
         };
@@ -1316,4 +1755,27 @@ fn shown_row(scored: &Scored) -> ShownRow {
 /// The note a refine leaves when nothing matched `text` and the list was kept.
 pub fn nothing_matched_note(text: &str) -> String {
     format!("nothing matched \"{text}\"; kept the list")
+}
+
+pub(crate) fn redact_release_names(
+    posters: &std::collections::HashSet<String>,
+    names: &[String],
+) -> Vec<String> {
+    let Ok(matchers) = sisters::poster_matchers(posters.iter().map(String::as_str)) else {
+        return Vec::new();
+    };
+    names
+        .iter()
+        .filter_map(|name| {
+            let mut safe = String::new();
+            let mut previous = 0;
+            for hit in sisters::poster_ranges(&matchers, name) {
+                safe.push_str(&name[previous..hit.start]);
+                safe.push_str("[uploader]");
+                previous = hit.end;
+            }
+            safe.push_str(&name[previous..]);
+            (!safe.contains('@')).then(|| safe.chars().take(200).collect())
+        })
+        .collect()
 }

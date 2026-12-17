@@ -1,0 +1,881 @@
+//! Throwaway layout sketches for the episode inspector. Sketch data, not live.
+use std::{env, thread, time::Duration};
+
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
+};
+
+const RES: Color = Color::Green;
+const SRC: Color = Color::Cyan;
+const FILL: Color = Color::Yellow;
+const MISS: Color = Color::Red;
+const HAVE: Color = Color::Blue;
+const DIM: Color = Color::DarkGray;
+
+#[derive(Clone, Copy, PartialEq)]
+enum St {
+    Match,
+    Fill,
+    Miss,
+    Have,
+}
+
+struct Ep {
+    n: u8,
+    title: &'static str,
+    aired: &'static str,
+    st: St,
+    file: &'static str,
+    video: &'static str,
+    size: &'static str,
+}
+
+const EPS: &[Ep] = &[
+    Ep { n: 1, title: "There's Something About Morty", aired: "2026-05-24", st: St::Have, file: "Rick And Morty S09E01 720p HDTV H 264-JFF.mkv", video: "1280×720 · h264 · hdtv · jff", size: "0.5 GiB" },
+    Ep { n: 2, title: "Ricks Days, Seven Nights", aired: "2026-05-31", st: St::Miss, file: "", video: "", size: "" },
+    Ep { n: 3, title: "Rick Fu Hustle", aired: "2026-06-07", st: St::Match, file: "Rick and Morty S09E03 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.9 GiB" },
+    Ep { n: 4, title: "A Ricker Runs Through It", aired: "2026-06-14", st: St::Match, file: "Rick and Morty S09E04 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.8 GiB" },
+    Ep { n: 5, title: "Jer Bud", aired: "2026-06-21", st: St::Match, file: "Rick and Morty S09E05 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.9 GiB" },
+    Ep { n: 6, title: "Erickerhead", aired: "2026-06-28", st: St::Match, file: "Rick and Morty S09E06 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.8 GiB" },
+    Ep { n: 7, title: "Mortgully: The Last Rickforest", aired: "2026-07-05", st: St::Match, file: "Rick and Morty S09E07 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.9 GiB" },
+    Ep { n: 8, title: "Rickuiem Mort a Dream", aired: "2026-07-12", st: St::Match, file: "Rick and Morty S09E08 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.8 GiB" },
+    Ep { n: 9, title: "Salute Your Morts", aired: "2026-07-19", st: St::Fill, file: "Rick And Morty S09E09 720p WEB H 264-JFF.mkv", video: "1280×720 · h264 · web · jff", size: "0.4 GiB" },
+    Ep { n: 10, title: "Field of Dreams", aired: "2026-07-26", st: St::Match, file: "Rick and Morty S09E10 Field of Dreams 1080p DSNP WEB-DL DDP5 1 H 264-FLUX.mkv", video: "1920×1080 · h264 · web-dl · flux", size: "0.8 GiB" },
+];
+
+fn col(s: St) -> Color {
+    match s {
+        St::Match => RES,
+        St::Fill => FILL,
+        St::Miss => MISS,
+        St::Have => HAVE,
+    }
+}
+
+fn word(s: St) -> &'static str {
+    match s {
+        St::Match => "flux 1080p",
+        St::Fill => "filled 720p",
+        St::Miss => "missing",
+        St::Have => "have",
+    }
+}
+
+fn panel(title: &str, c: Color) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(c))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(c).add_modifier(Modifier::BOLD)))
+}
+
+fn header(f: &mut Frame, a: Rect, cmd: &str, right: &str) {
+    let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(60)]).areas(a);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ◢ USENAUT ", Style::new().fg(RES).add_modifier(Modifier::BOLD)),
+            Span::styled(cmd.to_string(), Style::new().fg(DIM)),
+        ])),
+        l,
+    );
+    f.render_widget(Paragraph::new(Line::styled(format!("{right} "), Style::new().fg(DIM))).right_aligned(), r);
+}
+
+fn keys(f: &mut Frame, a: Rect, ks: &[(&str, &str)]) {
+    let mut v = vec![Span::raw(" ")];
+    for (k, d) in ks {
+        v.push(Span::styled(k.to_string(), Style::new().fg(RES).add_modifier(Modifier::BOLD)));
+        v.push(Span::styled(format!(" {d}   "), Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(v)), a);
+}
+
+fn plans(f: &mut Frame, a: Rect, focused: bool, pl: &[(&str, &str)]) {
+    let rows = Layout::vertical([Constraint::Length(4); 4]).split(a);
+    for (i, (name, cnt)) in pl.iter().enumerate() {
+        let sel = i == 0;
+        let c = if sel && focused { RES } else if sel { SRC } else { DIM };
+        let b = Block::bordered().border_type(if sel { BorderType::Thick } else { BorderType::Rounded }).border_style(Style::new().fg(c));
+        let inner = b.inner(rows[i]);
+        f.render_widget(b, rows[i]);
+        let w = inner.width as usize;
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(DIM)), Span::raw(format!("{name:<w$}", w = w - 8)), Span::styled(cnt.to_string(), Style::new().fg(c))]),
+                Line::styled("━".repeat(w), Style::new().fg(c)),
+            ]),
+            inner,
+        );
+    }
+}
+
+/// The episode grid; `sel` is the highlighted episode (index), drawn thick and bold.
+fn grid(f: &mut Frame, a: Rect, per_row: usize, sel: Option<usize>) {
+    let n_rows = EPS.len().div_ceil(per_row);
+    let rws = Layout::vertical(vec![Constraint::Length(4); n_rows]).split(a);
+    for r in 0..n_rows {
+        let cols = Layout::horizontal(vec![Constraint::Fill(1); per_row]).split(rws[r]);
+        for c in 0..per_row {
+            let i = r * per_row + c;
+            let Some(e) = EPS.get(i) else { continue };
+            let hi = sel == Some(i);
+            let cc = col(e.st);
+            let b = Block::bordered()
+                .border_type(if hi { BorderType::Thick } else { BorderType::Rounded })
+                .border_style(if hi { Style::new().fg(cc).add_modifier(Modifier::BOLD) } else { Style::new().fg(cc) });
+            let inner = b.inner(cols[c]);
+            f.render_widget(b, cols[c]);
+            let head = if hi { Style::new().fg(Color::Black).bg(cc).bold() } else { Style::new().fg(cc).bold() };
+            f.render_widget(Paragraph::new(vec![Line::from(vec![Span::styled(format!("E{:02}", e.n), head), Span::styled(format!("  {}", e.size), Style::new().fg(DIM))]), Line::styled(word(e.st), Style::new().fg(DIM))]), inner);
+        }
+    }
+}
+
+fn legend(f: &mut Frame, a: Rect) {
+    let mut v = vec![Span::raw(" ")];
+    for (c, t) in [(RES, "one release (flux)"), (FILL, "filled from ranking"), (MISS, "missing"), (HAVE, "already have")] {
+        v.push(Span::styled("■ ", Style::new().fg(c)));
+        v.push(Span::styled(format!("{t}   "), Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(v)), a);
+}
+
+fn kv(k: &str, v: Vec<Span<'static>>) -> Line<'static> {
+    let mut s = vec![Span::styled(format!("{k:<7}"), Style::new().fg(DIM))];
+    s.extend(v);
+    Line::from(s)
+}
+
+/// The inspector: everything about one episode, no keypress needed.
+fn inspector(f: &mut Frame, a: Rect, e: &Ep) {
+    let cc = col(e.st);
+    let b = panel(&format!("E{:02} · {}", e.n, e.title), cc);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    let status = match e.st {
+        St::Match => vec![Span::styled("■ from the plan's release", Style::new().fg(cc).bold()), Span::styled("  same group, resolution, codec, source", Style::new().fg(DIM))],
+        St::Fill => vec![Span::styled("■ filled from ranking", Style::new().fg(cc).bold()), Span::styled("  flux has no E09; best other file below", Style::new().fg(DIM))],
+        St::Miss => vec![Span::styled("■ missing", Style::new().fg(cc).bold()), Span::styled("  nothing on Easynews but samples", Style::new().fg(DIM))],
+        St::Have => vec![Span::styled("■ already have", Style::new().fg(cc).bold()), Span::styled("  downloaded 2026-12-14; skipped (--redownload fetches it)", Style::new().fg(DIM))],
+    };
+    let mut lines = vec![
+        kv("aired", vec![Span::raw(format!("{} · 30 min", e.aired))]),
+        kv("status", status),
+    ];
+    if e.st != St::Miss {
+        lines.push(kv("file", vec![Span::raw(e.file)]));
+        lines.push(kv("video", vec![Span::styled(e.video.to_string(), Style::new().fg(SRC))]));
+        lines.push(kv("size", vec![Span::styled(e.size.to_string(), Style::new().fg(Color::Magenta)), Span::styled(if e.st == St::Fill { "  0.8 GiB/h · below the web band 3–10" } else { "  1.7 GiB/h · in the web-dl band 3–10" }, Style::new().fg(DIM))]));
+        lines.push(kv("audio", vec![Span::raw("eng")]));
+        lines.push(kv("bar", if e.st == St::Fill { vec![Span::styled("below 1080p", Style::new().fg(FILL))] } else { vec![Span::styled("meets 1080p", Style::new().fg(RES))] }));
+        lines.push(kv("saves", vec![Span::styled("tv/Rick and Morty (2013)/Season 09/", Style::new().fg(DIM)), Span::raw(format!("Rick and Morty (2013) - s09e{:02}.mkv", e.n))]));
+    }
+    f.render_widget(Paragraph::new(lines), i);
+}
+
+fn summary(f: &mut Frame, a: Rect) {
+    let b = panel("SUMMARY", DIM);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("7", Style::new().fg(RES).bold()), Span::raw(" matched   "), Span::styled("1", Style::new().fg(FILL).bold()), Span::raw(" filled   "), Span::styled("1", Style::new().fg(MISS).bold()), Span::raw(" missing   "), Span::styled("1", Style::new().fg(HAVE).bold()), Span::raw(" have      "), Span::styled("8 to get · 6.4 GiB", Style::new().fg(RES))])), i);
+}
+
+const PLANS: &[(&str, &str)] = &[("flux WEB-DL 1080p h264 + 1 filled", " 8/9"), ("jff WEB 720p h264 + 1 filled", " 3/9"), ("psa WEBRip 720p hevc", " 1/9"), ("jff HDTV 720p h264", " 1/9")];
+
+/// A: inspector under the grid, grid focused, E09 highlighted.
+fn below(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "\"rick and morty s09\" · season plan", "Rick and Morty (2013) · s09 · 10 episodes via TVmaze");
+    let [pl, map] = Layout::horizontal([Constraint::Length(44), Constraint::Fill(1)]).areas(body);
+    plans(f, pl, false, PLANS);
+    let [title, g, leg, insp, sum] = Layout::vertical([Constraint::Length(1), Constraint::Length(8), Constraint::Length(1), Constraint::Length(10), Constraint::Length(3)]).areas(map);
+    f.render_widget(Paragraph::new(Line::styled(" PLAN 1 · EPISODE MAP  (tab: plans ⇄ episodes)", Style::new().fg(DIM).bold())), title);
+    grid(f, g, 5, Some(8));
+    legend(f, leg);
+    inspector(f, insp, &EPS[8]);
+    summary(f, sum);
+    keys(f, k, &[("tab", "plans/episodes"), ("←→↑↓ hjkl", "move"), ("click", "select"), ("enter", "get plan 1"), ("w", "why"), ("q", "quit")]);
+}
+
+/// B: inspector as a right-hand column, grid narrower.
+fn side(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "\"rick and morty s09\" · season plan", "Rick and Morty (2013) · s09 · 10 episodes via TVmaze");
+    let [pl, map, insp] = Layout::horizontal([Constraint::Length(40), Constraint::Fill(1), Constraint::Length(54)]).areas(body);
+    plans(f, pl, false, PLANS);
+    let [title, g, leg, _, sum] = Layout::vertical([Constraint::Length(1), Constraint::Length(12), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(3)]).areas(map);
+    f.render_widget(Paragraph::new(Line::styled(" PLAN 1 · EPISODE MAP", Style::new().fg(DIM).bold())), title);
+    grid(f, g, 4, Some(8));
+    legend(f, leg);
+    let [ins, _] = Layout::vertical([Constraint::Length(16), Constraint::Fill(1)]).areas(insp);
+    inspector_tall(f, ins, &EPS[8]);
+    summary(f, sum);
+    keys(f, k, &[("tab", "plans/episodes"), ("←→↑↓ hjkl", "move"), ("click", "select"), ("enter", "get plan 1"), ("w", "why"), ("q", "quit")]);
+}
+
+/// The inspector stacked for a narrow column: the long file name wraps onto its own lines.
+fn inspector_tall(f: &mut Frame, a: Rect, e: &Ep) {
+    let cc = col(e.st);
+    let b = panel(&format!("E{:02} · {}", e.n, e.title), cc);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    let lines = vec![
+        kv("aired", vec![Span::raw(format!("{} · 30 min", e.aired))]),
+        kv("status", vec![Span::styled("■ filled from ranking", Style::new().fg(cc).bold())]),
+        Line::styled("       flux has no E09", Style::new().fg(DIM)),
+        Line::raw(""),
+        kv("file", vec![Span::raw("Rick And Morty S09E09 720p WEB")]),
+        Line::raw("       H 264-JFF.mkv"),
+        kv("video", vec![Span::styled(e.video.to_string(), Style::new().fg(SRC))]),
+        kv("size", vec![Span::styled(e.size.to_string(), Style::new().fg(Color::Magenta)), Span::styled("  0.8 GiB/h, below web 3–10", Style::new().fg(DIM))]),
+        kv("audio", vec![Span::raw("eng")]),
+        kv("bar", vec![Span::styled("below 1080p", Style::new().fg(FILL))]),
+        kv("saves", vec![Span::styled("tv/Rick and Morty (2013)/Season 09/", Style::new().fg(DIM))]),
+        Line::raw("       Rick and Morty (2013) - s09e09.mkv"),
+    ];
+    f.render_widget(Paragraph::new(lines), i);
+}
+
+/// C: every episode found is one you already have.
+fn nothing_new(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "\"rick and morty s09\" · season plan", "Rick and Morty (2013) · s09 · 10 episodes via TVmaze");
+    let [msg, rest] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(body);
+    let b = panel("NOTHING NEW TO GET", FILL);
+    let i = b.inner(msg);
+    f.render_widget(b, msg);
+    f.render_widget(Paragraph::new(vec![
+        Line::from(vec![Span::styled("3", Style::new().fg(HAVE).bold()), Span::raw(" you already have (E01, E04, E10).  "), Span::styled("7", Style::new().fg(MISS).bold()), Span::raw(" not on Easynews: only samples or nothing (E02, E03, E05–E09).")]),
+        Line::styled("Move through the episodes to see what was found for each. --redownload fetches what you have again.", Style::new().fg(DIM)),
+    ]), i);
+    let [g, leg, insp] = Layout::vertical([Constraint::Length(8), Constraint::Length(1), Constraint::Length(10)]).areas(rest);
+    let saved: Vec<St> = EPS.iter().map(|e| e.st).collect();
+    let _ = saved;
+    // Reuse the grid with an all-have/missing data view: draw by hand.
+    let rws = Layout::vertical([Constraint::Length(4); 2]).split(g);
+    for r in 0..2 {
+        let cols = Layout::horizontal([Constraint::Fill(1); 5]).split(rws[r]);
+        for c in 0..5 {
+            let n = r * 5 + c + 1;
+            let st = if [1, 4, 10].contains(&n) { St::Have } else { St::Miss };
+            let hi = n == 4;
+            let cc = col(st);
+            let b = Block::bordered().border_type(if hi { BorderType::Thick } else { BorderType::Rounded }).border_style(Style::new().fg(cc));
+            let inner = b.inner(cols[c]);
+            f.render_widget(b, cols[c]);
+            let head = if hi { Style::new().fg(Color::Black).bg(cc).bold() } else { Style::new().fg(cc).bold() };
+            f.render_widget(Paragraph::new(vec![Line::styled(format!("E{n:02}"), head), Line::styled(if st == St::Have { "have" } else { "missing" }, Style::new().fg(DIM))]), inner);
+        }
+    }
+    legend(f, leg);
+    inspector(f, insp, &EPS[3].clone_have());
+    keys(f, k, &[("←→↑↓ hjkl", "move"), ("click", "select"), ("q", "quit")]);
+}
+
+impl Ep {
+    fn clone_have(&self) -> Ep {
+        Ep { n: self.n, title: self.title, aired: self.aired, st: St::Have, file: "Rick And Morty S09E04 720p WEB H 264-JFF.mkv", video: "1280×720 · h264 · web · jff", size: "0.4 GiB" }
+    }
+}
+
+/// D (epic 2): a bare show name opens the series screen.
+fn series(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "\"rick and morty\" · read as TV: TVmaze has the show, TMDB's film is unreleased", "Rick and Morty (2013) · 9 seasons · 91 episodes");
+    let b = panel("SEASONS", DIM);
+    let i = b.inner(body);
+    f.render_widget(b, body);
+    let rows: &[(&str, &str, &str, &str, &str, Color)] = &[
+        ("s01", "11", " 0/11", "—", "samples only", MISS),
+        ("s02", "10", " 0/10", "—", "samples only", MISS),
+        ("s03", "10", " 0/10", "—", "samples only", MISS),
+        ("s04", "10", " 0/10", "—", "samples only", MISS),
+        ("s05", "10", " 0/10", "—", "samples only", MISS),
+        ("s06", "10", " 0/10", "—", "samples only", MISS),
+        ("s07", "10", " 0/10", "—", "samples only", MISS),
+        ("s08", "10", " 1/10", "720p", "0.7 GiB · German + English", FILL),
+        ("s09", "10", " 3/10", "1080p", "you have all 3", HAVE),
+    ];
+    let mut lines = vec![Line::styled("    season  eps  found   best    notes", Style::new().fg(DIM).bold()), Line::raw("")];
+    for (idx, (s, eps, found, best, note, c)) in rows.iter().enumerate() {
+        let hi = idx == 8;
+        let base = if hi { Style::new().bg(Color::DarkGray) } else { Style::new() };
+        let bar_n: usize = found.trim().split('/').next().unwrap().parse().unwrap();
+        lines.push(Line::from(vec![
+            Span::styled(if hi { " ▌  " } else { "    " }, base.fg(RES)),
+            Span::styled(format!("{s:<8}"), base.bold()),
+            Span::styled(format!("{eps:<5}"), base),
+            Span::styled(format!("{found:<6}  "), base.fg(*c)),
+            Span::styled(format!("{best:<8}"), base.fg(SRC)),
+            Span::styled(format!("{:<12}", "■".repeat(bar_n) + &"·".repeat(10 - bar_n.min(10))), base.fg(*c)),
+            Span::styled(format!("{note:<60}"), base.fg(DIM)),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("    searched each season once: \"rick and morty s01\" … \"s09\"; s01–s07 then tried TVmaze's other names and 2 LLM phrasings: nothing new", Style::new().fg(DIM)));
+    f.render_widget(Paragraph::new(lines), i);
+    keys(f, k, &[("↑↓", "season"), ("enter", "open its plan"), ("q", "quit")]);
+}
+
+/// Live: the labelled spinner, cycling labels as a real run would.
+fn spin() {
+    let mut t = ratatui::init();
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let labels = [(0, "checking show vs movie"), (40, "picking the next search"), (80, "deciding: is season 1 gone, or worth one more search?")];
+    for tick in 0..120u32 {
+        let label = labels.iter().rev().find(|(at, _)| tick >= *at).unwrap().1;
+        let since = labels.iter().rev().find(|(at, _)| tick >= *at).unwrap().0;
+        let secs = (tick - since) / 10;
+        let fill = (((tick - since) as usize) * 10 / 110).min(10);
+        t.draw(|f| {
+            let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            header(f, h, "\"rick and morty s01\" · inkling is digging", "sketch: live spinner ");
+            let b = panel("INKLING", SRC);
+            let i = b.inner(body);
+            f.render_widget(b, body);
+            f.render_widget(Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(vec![Span::styled(format!("  {} ", frames[(tick % 10) as usize]), Style::new().fg(SRC).bold()), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))]),
+                Line::styled(format!("     {}{}  usually ~11 s", "▰".repeat(fill), "▱".repeat(10 - fill)), Style::new().fg(SRC)),
+            ]), i);
+            keys(f, k, &[("q", "stop digging")]);
+        }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    ratatui::restore();
+}
+
+fn main() {
+    let which = env::args().nth(1).unwrap_or_default();
+    if which == "spins4" {
+        spins4();
+        return;
+    }
+    if which == "spins3" {
+        spins3();
+        return;
+    }
+    if which == "spins2" {
+        spins2();
+        return;
+    }
+    if which == "spins" {
+        spins();
+        return;
+    }
+    if which == "spin" {
+        spin();
+        return;
+    }
+    let mut t = ratatui::init();
+    t.draw(|f| match which.as_str() {
+        "side" => side(f),
+        "none" => nothing_new(f),
+        "series" => series(f),
+        "agent" => agent(f),
+        "ask" => ask(f),
+        "desperate" => desperate(f),
+        "confirm" => confirm(f),
+        _ => below(f),
+    })
+    .unwrap();
+    thread::sleep(Duration::from_secs(4));
+    ratatui::restore();
+}
+
+fn centred(a: Rect, w: u16, h: u16) -> Rect {
+    let x = a.x + a.width.saturating_sub(w) / 2;
+    let y = a.y + a.height.saturating_sub(h) / 2;
+    Rect { x, y, width: w.min(a.width), height: h.min(a.height) }
+}
+
+fn step(n: &str, act: &str, arg: &str, res: &str, rc: Color) -> Vec<Line<'static>> {
+    vec![
+        Line::from(vec![Span::styled(format!(" {n:>2} "), Style::new().fg(DIM)), Span::styled(format!("{act:<10}"), Style::new().fg(SRC).bold()), Span::raw(format!("{arg:<52}")), Span::styled(res.to_string(), Style::new().fg(rc))]),
+    ]
+}
+
+/// E: inkling takes over when the rules come up thin; each step is one line, its reason under it.
+fn agent(f: &mut Frame) {
+    let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    header(f, h, "\"rick and morty s01\" · inkling is digging", "step 5 of at most 8 · 0 meet 1080p ");
+    let [rules, ink] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(body);
+    let b = panel("RULES · first pass", DIM);
+    let i = b.inner(rules);
+    f.render_widget(b, rules);
+    f.render_widget(Paragraph::new(vec![
+        Line::from(vec![Span::styled("TVmaze ", Style::new().fg(DIM)), Span::raw("Rick and Morty (2013) · s01 · 11 episodes")]),
+        Line::from(vec![Span::styled("search ", Style::new().fg(DIM)), Span::raw("\"rick and morty s01\"  133 rows · 0 kept "), Span::styled("(129 samples, 3 wrong season, 1 other show)", Style::new().fg(DIM))]),
+        Line::styled("nothing meets your bar: handing over to inkling", Style::new().fg(FILL)),
+    ]), i);
+    let b = panel("INKLING", SRC);
+    let i = b.inner(ink);
+    f.render_widget(b, ink);
+    let mut l = vec![];
+    l.extend(step("1", "search", "\"rick and morty season 1\"", "0 kept · 41 samples", MISS));
+    l.push(Line::styled("      why: spelled-out seasons are common for older posts", Style::new().fg(DIM)));
+    l.extend(step("2", "search", "\"rick.and.morty.s01e01\"", "0 kept · 12 samples", MISS));
+    l.push(Line::styled("      why: one episode by its scene name, in case season packs were removed", Style::new().fg(DIM)));
+    l.extend(step("3", "tvmaze", "other names of Rick and Morty", "Rick & Morty, Рик и Морти", RES));
+    l.extend(step("4", "search", "\"rick & morty s01\"", "0 kept", MISS));
+    l.extend(step("5", "search", "\"rick and morty\" (whole show)", "s08 1 · s09 3 · s01–s07 none", FILL));
+    l.push(Line::styled("      why: is the whole show gone, or only season 1?", Style::new().fg(DIM)));
+    l.push(Line::raw(""));
+    l.push(Line::from(vec![Span::styled("  ⠹ ", Style::new().fg(SRC).bold()), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw("deciding: is season 1 gone, or worth one more search?"), Span::styled(" · 7 s", Style::new().fg(DIM))]));
+    l.push(Line::styled("     ▰▰▰▰▰▰▱▱▱▱  usually ~11 s", Style::new().fg(SRC)));
+    f.render_widget(Paragraph::new(l), i);
+    keys(f, k, &[("q", "stop digging"), ("esc", "stop and show what was found")]);
+}
+
+/// F: inkling asks a pick-list question; every option points at something a lookup returned.
+fn ask(f: &mut Frame) {
+    agent(f);
+    let a = centred(f.area(), 96, 16);
+    f.render_widget(Clear, a);
+    let b = panel("INKLING ASKS", FILL);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    let opt = |n: &str, t: &str, src: &str| Line::from(vec![Span::styled(format!(" {n}  "), Style::new().fg(RES).bold()), Span::raw(t.to_string()), Span::styled(format!("  {src}"), Style::new().fg(DIM))]);
+    f.render_widget(Paragraph::new(vec![
+        Line::raw(" Season 1 is gone from Easynews: every hit is a sample. Only s08 and s09 have real files."),
+        Line::raw(" What now?"),
+        Line::raw(""),
+        opt("1", "Go desperate: get everything available, all seasons (1 new; you have the other 3)", "from step 5"),
+        opt("2", "Open season 9 (3 found, you have all 3)", "from step 5"),
+        opt("3", "Open the series screen", "TVmaze · 9 seasons"),
+        opt("4", "Keep digging: RAR sets for season 1", "not tried yet"),
+        opt("5", "Stop", ""),
+        Line::raw(""),
+        Line::styled(" inkling wrote this question; each option is backed by a search or a lookup above.", Style::new().fg(DIM)),
+    ]).wrap(Wrap { trim: false }), i);
+    let [_, k] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    f.render_widget(Clear, k);
+    keys(f, k, &[("1-5", "answer"), ("↑↓ enter", "answer"), ("esc", "stop")]);
+}
+
+/// G: going desperate asks for a floor first.
+fn desperate(f: &mut Frame) {
+    series(f);
+    let a = centred(f.area(), 80, 13);
+    f.render_widget(Clear, a);
+    let b = panel("GO DESPERATE · Rick and Morty (2013)", FILL);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    let o = |sel: bool, t: &str, n: &str| Line::from(vec![Span::styled(if sel { " ▌ " } else { "   " }, Style::new().fg(RES)), Span::styled(format!("{t:<10}"), if sel { Style::new().bold() } else { Style::new() }), Span::styled(n.to_string(), Style::new().fg(DIM))]);
+    f.render_widget(Paragraph::new(vec![
+        Line::raw(" Take every episode available, even below your 1080p bar. Lowest resolution?"),
+        Line::raw(""),
+        o(false, "1080p", "0 new  (your bar)"),
+        o(true, "720p", "1 new  (default)"),
+        o(false, "480p", "1 new  + 0 more"),
+        o(false, "anything", "1 new  + 0 more"),
+        Line::raw(""),
+        Line::styled(" no samples · English audio · blocked sources stay blocked · history skips what you have", Style::new().fg(DIM)),
+    ]), i);
+    let [_, k] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    f.render_widget(Clear, k);
+    keys(f, k, &[("↑↓", "floor"), ("enter", "next"), ("esc", "back")]);
+}
+
+/// H: the confirm that starts it; nothing downloads before it.
+fn confirm(f: &mut Frame) {
+    series(f);
+    let a = centred(f.area(), 80, 12);
+    f.render_widget(Clear, a);
+    let b = panel("GET EVERYTHING AVAILABLE?", FILL);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    f.render_widget(Paragraph::new(vec![
+        Line::from(vec![Span::raw(" "), Span::styled("1", Style::new().fg(RES).bold()), Span::raw(" episode across "), Span::styled("1", Style::new().bold()), Span::raw(" season · "), Span::styled("0.7 GiB", Style::new().fg(Color::Magenta)), Span::raw(" · "), Span::styled("1 below your bar", Style::new().fg(FILL))]),
+        Line::raw(""),
+        Line::from(vec![Span::styled("   s08 ", Style::new().fg(DIM)), Span::raw("E05 720p web fwb (German + English)  0.7 GiB")]),
+        Line::from(vec![Span::styled("   s09 ", Style::new().fg(DIM)), Span::styled("E01 E04 E10 skipped: already have", Style::new().fg(HAVE))]),
+        Line::from(vec![Span::styled("   s01–s07 ", Style::new().fg(DIM)), Span::styled("nothing available", Style::new().fg(MISS))]),
+        Line::raw(""),
+        Line::styled(" Run the same request again later: it gets only what is new.", Style::new().fg(DIM)),
+    ]), i);
+    let [_, k] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    f.render_widget(Clear, k);
+    keys(f, k, &[("enter", "get 1 episode"), ("esc", "back")]);
+}
+
+/// Live: six spinner styles side by side, same label, for picking one.
+fn spins() {
+    let mut t = ratatui::init();
+    let label = "checking show vs movie";
+    let words = ["rick and morty", "TVmaze: show 2013", "TMDB: film, unreleased", "9 seasons", "s01 · samples", "s09 · 3 found"];
+    for tick in 0..200u32 {
+        let secs = tick / 10;
+        t.draw(|f| {
+            let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            header(f, h, "sketch: six thinking animations, same job", &format!("{secs} s "));
+            let rows = Layout::vertical([Constraint::Length(5); 6]).split(body);
+            let tk = tick as usize;
+
+            // A: orbit — a satellite circling the planet
+            let orbit = ["   ·  ◯ ", "    ·◯  ", "     ◯· ", "     ◯ ·", "     ◯  ", "   · ◯  ", "  ·  ◯  ", " ·   ◯  "];
+            let sat = ["  🛰", "", ""];
+            let _ = sat;
+            let pos = tk % 12;
+            let ring: String = (0..12).map(|i| if i == pos { '✦' } else { '·' }).collect();
+            let _ = orbit;
+            draw_variant(f, rows[0], "A · ORBIT", vec![
+                Line::from(vec![Span::styled(format!("  {} ", &ring[..ring.char_indices().nth(6).unwrap().0]), Style::new().fg(SRC)), Span::styled("◉", Style::new().fg(RES).bold()), Span::styled(format!(" {}", &ring[ring.char_indices().nth(6).unwrap().0..]), Style::new().fg(SRC)), Span::raw("   inkling · "), Span::raw(label)]),
+                Line::styled("  a probe circling the planet while inkling thinks", Style::new().fg(DIM)),
+            ]);
+
+            // B: sonar — a ping going out and echoes coming back
+            let w = 40usize;
+            let p = tk % w;
+            let mut sonar = String::new();
+            for i in 0..w { sonar.push(if i == p { ')' } else if i + 1 == p { ')' } else if i == 0 { '◖' } else { ' ' }); }
+            let blips = [12usize, 27];
+            let line: Vec<Span> = sonar.chars().enumerate().map(|(i, c)| {
+                if blips.contains(&i) && p > i && p < i + 8 { Span::styled("•", Style::new().fg(FILL).bold()) }
+                else { Span::styled(c.to_string(), Style::new().fg(SRC)) }
+            }).collect();
+            let mut l1 = vec![Span::raw("  ")];
+            l1.extend(line);
+            l1.push(Span::raw("  inkling · "));
+            l1.push(Span::raw(label));
+            draw_variant(f, rows[1], "B · SONAR", vec![Line::from(l1), Line::styled("  pings go out, facts it found blip back in yellow", Style::new().fg(DIM))]);
+
+            // C: thought stream — the facts it is weighing drift past
+            let off = tk / 2;
+            let stream: String = words.iter().cycle().skip(off / 8).take(4).map(|w| format!("{w}  ·  ")).collect();
+            let shift = off % 8;
+            let shown: String = stream.chars().skip(shift).take(70).collect();
+            draw_variant(f, rows[2], "C · THOUGHT STREAM", vec![
+                Line::from(vec![Span::styled(format!("  {} ", ["◐", "◓", "◑", "◒"][tk / 2 % 4]), Style::new().fg(SRC).bold()), Span::raw("inkling · "), Span::raw(label)]),
+                Line::styled(format!("    ‹ {shown} ›"), Style::new().fg(DIM).add_modifier(Modifier::ITALIC)),
+            ]);
+
+            // D: brainwave — a scrolling wave that gets taller as it nears the usual ~11 s
+            let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+            let amp = (1 + (tk.min(110)) * 7 / 110).min(7);
+            let wave: String = (0..40).map(|i| { let ph = ((i + tk) as f32 * 0.45).sin(); let v = ((ph + 1.0) / 2.0 * amp as f32).round() as usize; bars[v.min(7)] }).collect();
+            draw_variant(f, rows[3], "D · BRAINWAVE", vec![
+                Line::from(vec![Span::styled(format!("  {wave}  "), Style::new().fg(Color::Magenta)), Span::raw("inkling · "), Span::raw(label), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))]),
+                Line::styled("  the wave grows toward the usual ~11 s", Style::new().fg(DIM)),
+            ]);
+
+            // E: typewriter — the label types itself out, then a blinking cursor and growing dots
+            let full = format!("inkling · {label}");
+            let n = (tk % 60).min(full.chars().count());
+            let typed: String = full.chars().take(n).collect();
+            let cursor = if tk / 4 % 2 == 0 { "▋" } else { " " };
+            let dots = if n == full.chars().count() { ".".repeat((tk / 5) % 4) } else { String::new() };
+            draw_variant(f, rows[4], "E · TYPEWRITER", vec![
+                Line::from(vec![Span::raw("  "), Span::styled(typed, Style::new().fg(RES)), Span::raw(dots), Span::styled(cursor, Style::new().fg(RES))]),
+                Line::styled("  like a terminal on the ship's console", Style::new().fg(DIM)),
+            ]);
+
+            // F: descent — a probe sinking past depth marks, as on the dig screen
+            let depth = tk % 40;
+            let mut l = vec![];
+            let marks: Vec<Span> = (0..40).map(|i| {
+                if i == depth { Span::styled("▼", Style::new().fg(FILL).bold()) }
+                else if i % 10 == 0 { Span::styled("┃", Style::new().fg(DIM)) }
+                else if i < depth { Span::styled("━", Style::new().fg(SRC)) }
+                else { Span::styled("─", Style::new().fg(DIM)) }
+            }).collect();
+            let mut l1 = vec![Span::raw("  0 m ")];
+            l1.extend(marks);
+            l1.push(Span::raw(format!(" −{:.1} km   inkling · {label}", depth as f32 / 8.0)));
+            l.push(Line::from(l1));
+            l.push(Line::styled("  matches the dig screen: thinking is going deeper", Style::new().fg(DIM)));
+            draw_variant(f, rows[5], "F · DESCENT", l);
+            keys(f, k, &[("", "runs 20 s, then exits")]);
+        }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    ratatui::restore();
+}
+
+fn draw_variant(f: &mut Frame, a: Rect, title: &str, lines: Vec<Line<'static>>) {
+    let b = panel(title, DIM);
+    let i = b.inner(a);
+    f.render_widget(b, a);
+    let mut v = vec![Line::raw("")];
+    v.extend(lines);
+    f.render_widget(Paragraph::new(v), i);
+}
+
+/// A point on a 3-line ellipse around a planet in the middle: (row 0..3, col).
+fn orbit_cell(t: f32, rx: f32) -> (usize, usize, bool) {
+    let x = (t.cos() * rx + rx).round() as usize;
+    let y = (t.sin() * 1.0 + 1.0).round() as usize;
+    (y, x, t.sin() > 0.0) // in front of the planet when on the lower half
+}
+
+fn orbit_lines(tk: usize, rx: f32, trail: usize, planet: &'static str) -> Vec<Vec<Span<'static>>> {
+    let w = (rx * 2.0) as usize + 1;
+    let mut grid = vec![vec![Span::raw(" "); w]; 3];
+    // the faint path
+    for i in 0..48 {
+        let (y, x, _) = orbit_cell(i as f32 / 48.0 * std::f32::consts::TAU, rx);
+        grid[y][x] = Span::styled("·", Style::new().fg(DIM));
+    }
+    // the planet in the middle
+    grid[1][w / 2] = Span::styled(planet, Style::new().fg(RES).bold());
+    // the trail then the probe
+    for k in (0..=trail).rev() {
+        let t = (tk as f32 - k as f32 * 0.6) * 0.18;
+        let (y, x, front) = orbit_cell(t, rx);
+        if x == w / 2 && y == 1 && !front { continue; } // behind the planet
+        let (ch, c) = if k == 0 { ("✦", FILL) } else if k < 3 { ("•", SRC) } else { ("∙", DIM) };
+        grid[y][x] = Span::styled(ch, Style::new().fg(c).bold());
+    }
+    grid
+}
+
+fn wave_spans(tk: usize, width: usize, grow: bool) -> Vec<Span<'static>> {
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    let ramp = [Color::Blue, Color::Cyan, Color::Green, Color::Yellow, Color::Magenta];
+    let amp = if grow { (1 + tk.min(110) * 7 / 110).min(7) } else { 6 };
+    (0..width).map(|i| {
+        let ph = ((i + tk) as f32 * 0.45).sin() * 0.7 + ((i as f32 * 0.17 + tk as f32 * 0.3).sin()) * 0.3;
+        let v = (((ph + 1.0) / 2.0) * amp as f32).round() as usize;
+        Span::styled(bars[v.min(7)], Style::new().fg(ramp[(v * ramp.len() / 8).min(ramp.len() - 1)]))
+    }).collect()
+}
+
+/// Live, round 2: a bigger orbit, a richer wave, and the two together.
+fn spins2() {
+    let mut t = ratatui::init();
+    let labels = [(0u32, "checking show vs movie"), (70, "picking the next search"), (140, "ranking 6 close releases")];
+    for tick in 0..210u32 {
+        let (since, label) = *labels.iter().rev().find(|(at, _)| tick >= *at).unwrap();
+        let secs = (tick - since) / 10;
+        let tk = (tick - since) as usize;
+        t.draw(|f| {
+            let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            header(f, h, "sketch: round 2 · A orbit, D wave, A+D", &format!("{secs} s "));
+            let rows = Layout::vertical([Constraint::Length(7), Constraint::Length(6), Constraint::Length(7), Constraint::Length(7)]).split(body);
+            let tag = |secs: u32| vec![Span::raw("   "), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label.to_string()), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))];
+
+            // A2: a wide elliptical orbit with a trail; the probe passes behind the planet
+            let g = orbit_lines(tick as usize, 9.0, 5, "◉");
+            let mut ls = vec![];
+            for (r, row) in g.into_iter().enumerate() {
+                let mut l = vec![Span::raw("  ")];
+                l.extend(row);
+                if r == 1 { l.extend(tag(secs)); }
+                ls.push(Line::from(l));
+            }
+            draw_variant(f, rows[0], "A2 · ORBIT", ls);
+
+            // D2: two-tone wave in a colour ramp, growing toward ~11 s
+            let mut l = vec![Span::raw("  ")];
+            l.extend(wave_spans(tk, 48, true));
+            l.extend(tag(secs));
+            draw_variant(f, rows[1], "D2 · BRAINWAVE", vec![Line::from(l), Line::styled("  calmer at first, taller as it nears the usual ~11 s", Style::new().fg(DIM))]);
+
+            // AD: the orbiting probe pulls the wave behind it like a comms beam
+            let g = orbit_lines(tick as usize, 5.0, 3, "◉");
+            let mut ls = vec![];
+            for (r, row) in g.into_iter().enumerate() {
+                let mut l = vec![Span::raw("  ")];
+                l.extend(row);
+                l.push(Span::raw("  "));
+                if r == 1 { l.extend(wave_spans(tk, 30, true)); l.extend(tag(secs)); }
+                ls.push(Line::from(l));
+            }
+            draw_variant(f, rows[2], "A+D · ORBIT WITH SIGNAL", ls);
+
+            // compact A for inline use (one line), e.g. the plain prompt and the header
+            let moons = ["◜", "◝", "◞", "◟"];
+            let l = Line::from(vec![Span::styled(format!("  {}◉ ", moons[tick as usize / 2 % 4]), Style::new().fg(FILL).bold()), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))]);
+            draw_variant(f, rows[3], "ONE-LINE FORM (for --plain and the header)", vec![l, Line::styled("  where there is no room for the big one", Style::new().fg(DIM))]);
+            keys(f, k, &[("", "runs 21 s through three labels, then exits")]);
+        }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    ratatui::restore();
+}
+
+/// Sonar: rings leave the emitter every `gap` ticks and fade as they travel; facts at fixed
+/// distances light up as a ring passes, and their name pops above them for a moment.
+/// Returns (label line, ring line).
+fn sonar(tk: usize, width: usize, facts: &[(usize, &'static str)]) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let gap = 9;
+    let mut ring = vec![Span::raw(" "); width];
+    let mut top = vec![Span::raw(" "); width];
+    ring[0] = Span::styled("◖", Style::new().fg(SRC).bold());
+    // rings in flight
+    let mut k = 0;
+    while k * gap <= tk {
+        let d = tk - k * gap;
+        if d >= 1 && d < width {
+            let c = if d < width / 3 { SRC } else if d < 2 * width / 3 { Color::Blue } else { DIM };
+            ring[d] = Span::styled(")", Style::new().fg(c).bold());
+            if d >= 2 { ring[d - 1] = Span::styled(")", Style::new().fg(c)); }
+        }
+        k += 1;
+    }
+    // faint range marks
+    for i in (8..width).step_by(8) {
+        if matches!(ring[i].content.as_ref(), " ") { ring[i] = Span::styled("·", Style::new().fg(DIM)); }
+    }
+    // echoes: a fact glows for a few ticks after any ring passes it
+    for &(at, name) in facts {
+        if at >= width { continue; }
+        let since = (0..=tk / gap).filter_map(|k| (tk - k * gap).checked_sub(at)).min();
+        match since {
+            Some(s) if s < 7 => {
+                ring[at] = Span::styled("◆", Style::new().fg(FILL).bold());
+                let start = at.saturating_sub(name.len() / 2).min(width.saturating_sub(name.len()));
+                for (j, ch) in name.chars().enumerate() {
+                    if start + j < width { top[start + j] = Span::styled(ch.to_string(), Style::new().fg(FILL)); }
+                }
+            }
+            Some(s) if s < 14 => ring[at] = Span::styled("◇", Style::new().fg(FILL)),
+            _ => ring[at] = Span::styled("◇", Style::new().fg(DIM)),
+        }
+    }
+    (top, ring)
+}
+
+const FACTS: &[(usize, &str)] = &[(10, "TVmaze: show"), (24, "TMDB: unreleased film"), (40, "9 seasons"), (52, "s09: 3 found")];
+
+/// Live, round 3: a busier sonar, and sonar mixed into the orbit and the wave.
+fn spins3() {
+    let mut t = ratatui::init();
+    let labels = [(0u32, "checking show vs movie"), (70, "picking the next search"), (140, "ranking 6 close releases")];
+    for tick in 0..210u32 {
+        let (since, label) = *labels.iter().rev().find(|(at, _)| tick >= *at).unwrap();
+        let secs = (tick - since) / 10;
+        let tk = (tick - since) as usize;
+        t.draw(|f| {
+            let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            header(f, h, "sketch: round 3 · B busier, and B mixed into A and D", &format!("{secs} s "));
+            let rows = Layout::vertical([Constraint::Length(6), Constraint::Length(7), Constraint::Length(6), Constraint::Length(7)]).split(body);
+            let tag = || vec![Span::raw("   "), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label.to_string()), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))];
+
+            // B2: rings every second, fading with range; facts echo back and name themselves
+            let (top, ring) = sonar(tk, 64, FACTS);
+            let mut l0 = vec![Span::raw("  ")]; l0.extend(top);
+            let mut l1 = vec![Span::raw("  ")]; l1.extend(ring); l1.extend(tag());
+            draw_variant(f, rows[0], "B2 · SONAR", vec![Line::from(l0), Line::from(l1), Line::styled("  a ping each second; what it has found so far echoes back and names itself", Style::new().fg(DIM))]);
+
+            // A+B: the planet pings; the orbiting probe rides around it
+            let g = orbit_lines(tick as usize, 7.0, 4, "◉");
+            let (top, ring) = sonar(tk, 44, &[(9, "TVmaze"), (22, "TMDB"), (36, "9 seasons")]);
+            let mut ls = vec![];
+            for (r, row) in g.into_iter().enumerate() {
+                let mut l = vec![Span::raw("  ")];
+                l.extend(row);
+                l.push(Span::raw(" "));
+                match r { 0 => l.extend(top.clone()), 1 => { l.extend(ring.clone()); l.extend(tag()); }, _ => {} }
+                ls.push(Line::from(l));
+            }
+            draw_variant(f, rows[1], "A+B · PLANET PINGS, PROBE ORBITS", ls);
+
+            // B+D: the wave is the carrier; echoes ride it as bright peaks with names above
+            let wave = wave_spans(tk, 64, true);
+            let (top, ring) = sonar(tk, 64, FACTS);
+            let mixed: Vec<Span> = wave.into_iter().zip(ring.into_iter()).map(|(w, r)| {
+                let c = r.content.as_ref().to_string();
+                if c == "◆" { Span::styled("█", Style::new().fg(FILL).bold()) }
+                else if c == ")" { Span::styled(w.content.to_string(), Style::new().fg(Color::White).bold()) }
+                else { w }
+            }).collect();
+            let mut l0 = vec![Span::raw("  ")]; l0.extend(top);
+            let mut l1 = vec![Span::raw("  ")]; l1.extend(mixed); l1.extend(tag());
+            draw_variant(f, rows[2], "B+D · WAVE CARRIES THE PINGS", vec![Line::from(l0), Line::from(l1), Line::styled("  the ping is a bright crest running down the wave; facts flash as yellow peaks", Style::new().fg(DIM))]);
+
+            // A+B+D: everything
+            let g = orbit_lines(tick as usize, 5.0, 3, "◉");
+            let wave = wave_spans(tk, 40, true);
+            let (top, ring) = sonar(tk, 40, &[(8, "TVmaze"), (20, "TMDB"), (32, "s09")]);
+            let mixed: Vec<Span> = wave.into_iter().zip(ring.into_iter()).map(|(w, r)| {
+                let c = r.content.as_ref().to_string();
+                if c == "◆" { Span::styled("█", Style::new().fg(FILL).bold()) }
+                else if c == ")" { Span::styled(w.content.to_string(), Style::new().fg(Color::White).bold()) }
+                else { w }
+            }).collect();
+            let mut ls = vec![];
+            for (r, row) in g.into_iter().enumerate() {
+                let mut l = vec![Span::raw("  ")];
+                l.extend(row);
+                l.push(Span::raw("  "));
+                match r { 0 => l.extend(top.clone()), 1 => { l.extend(mixed.clone()); l.extend(tag()); }, _ => {} }
+                ls.push(Line::from(l));
+            }
+            draw_variant(f, rows[3], "A+B+D · ALL THREE", ls);
+            keys(f, k, &[("", "runs 21 s through three labels, then exits")]);
+        }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    ratatui::restore();
+}
+
+/// A tighter orbit: narrower, a lighter path (or none), a short trail.
+fn orbit_tight(tk: usize, rx: f32, path: Option<&'static str>, trail: usize) -> Vec<Vec<Span<'static>>> {
+    let w = (rx * 2.0) as usize + 1;
+    let mut grid = vec![vec![Span::raw(" "); w]; 3];
+    if let Some(p) = path {
+        for i in 0..32 {
+            let (y, x, _) = orbit_cell(i as f32 / 32.0 * std::f32::consts::TAU, rx);
+            grid[y][x] = Span::styled(p, Style::new().fg(DIM));
+        }
+    }
+    grid[1][w / 2] = Span::styled("◉", Style::new().fg(RES).bold());
+    for k in (0..=trail).rev() {
+        let t = (tk as f32 - k as f32 * 0.8) * 0.22;
+        let (y, x, front) = orbit_cell(t, rx);
+        if x == w / 2 && y == 1 && !front { continue; }
+        let (ch, c) = if k == 0 { ("✦", FILL) } else { ("·", SRC) };
+        grid[y][x] = Span::styled(ch, Style::new().fg(c).bold());
+    }
+    grid
+}
+
+/// Live, round 4: A+B with the orbit tightened three ways.
+fn spins4() {
+    let mut t = ratatui::init();
+    let labels = [(0u32, "checking show vs movie"), (70, "picking the next search"), (140, "ranking 6 close releases")];
+    for tick in 0..210u32 {
+        let (since, label) = *labels.iter().rev().find(|(at, _)| tick >= *at).unwrap();
+        let secs = (tick - since) / 10;
+        let tk = (tick - since) as usize;
+        t.draw(|f| {
+            let [h, body, k] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            header(f, h, "sketch: round 4 · A+B, orbit tightened", &format!("{secs} s "));
+            let rows = Layout::vertical([Constraint::Length(7), Constraint::Length(7), Constraint::Length(6), Constraint::Length(6)]).split(body);
+            let tag = || vec![Span::raw("   "), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label.to_string()), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))];
+            let facts: &[(usize, &str)] = &[(9, "TVmaze"), (22, "TMDB"), (36, "9 seasons")];
+
+            let mut three = |area: Rect, title: &str, g: Vec<Vec<Span<'static>>>| {
+                let (top, ring) = sonar(tk, 44, facts);
+                let mut ls = vec![];
+                for (r, row) in g.into_iter().enumerate() {
+                    let mut l = vec![Span::raw("  ")];
+                    l.extend(row);
+                    l.push(Span::raw(" "));
+                    match r { 0 => l.extend(top.clone()), 1 => { l.extend(ring.clone()); l.extend(tag()); }, _ => {} }
+                    ls.push(Line::from(l));
+                }
+                draw_variant(f, area, title, ls);
+            };
+            three(rows[0], "TIGHT · smaller orbit, faint path, short trail", orbit_tight(tick as usize, 4.0, Some("·"), 2));
+            three(rows[1], "TIGHTER · no path, just the probe and its trail", orbit_tight(tick as usize, 3.0, None, 2));
+
+            // TIGHTEST: the one-line moon form drives the pings, two lines tall
+            let moons = ["◜", "◝", "◞", "◟"];
+            let (top, ring) = sonar(tk, 44, facts);
+            let mut l0 = vec![Span::raw("     ")]; l0.extend(top);
+            let mut l1 = vec![Span::styled(format!("  {}◉ ", moons[tick as usize / 2 % 4]), Style::new().fg(FILL).bold())]; l1.extend(ring); l1.extend(tag());
+            draw_variant(f, rows[2], "TIGHTEST · the one-line moon drives the pings", vec![Line::from(l0), Line::from(l1)]);
+
+            let l = Line::from(vec![Span::styled(format!("  {}◉ ", moons[tick as usize / 2 % 4]), Style::new().fg(FILL).bold()), Span::styled("inkling", Style::new().fg(SRC).bold()), Span::styled(" · ", Style::new().fg(DIM)), Span::raw(label), Span::styled(format!(" · {secs} s"), Style::new().fg(DIM))]);
+            draw_variant(f, rows[3], "ONE-LINE FORM (kept: --plain and the header)", vec![l]);
+            keys(f, k, &[("", "runs 21 s through three labels, then exits")]);
+        }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    ratatui::restore();
+}

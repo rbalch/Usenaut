@@ -1,0 +1,74 @@
+[
+  {
+    "score": 0.88382196,
+    "show": {
+      "id": 32,
+      "name": "Fargo",
+      "premiered": "2014-04-15",
+      "status": "To Be Determined"
+    }
+  },
+  {
+    "score": 0.5057273,
+    "show": {
+      "id": 28162,
+      "name": "Tales of Wells Fargo",
+      "premiered": "1957-03-18",
+      "status": "Ended"
+    }
+  },
+  {
+    "score": 0.31360072,
+    "show": {
+      "id": 28248,
+      "name": "Clutch Cargo",
+      "premiered": "1959-03-14",
+      "status": "Ended"
+    }
+  },
+  {
+    "score": 0.30622178,
+    "show": {
+      "id": 1904,
+      "name": "Largo Winch",
+      "premiered": "2001-09-07",
+      "status": "Ended"
+    }
+  },
+  {
+    "score": 0.27107513,
+    "show": {
+      "id": 85422,
+      "name": "Faro",
+      "premiered": "2025-06-16",
+      "status": "Ended"
+    }
+  },
+  {
+    "score": 0.25824398,
+    "show": {
+      "id": 65881,
+      "name": "Buddy Faro",
+      "premiered": "1998-09-25",
+      "status": "Ended"
+    }
+  },
+  {
+    "score": 0.24454996,
+    "show": {
+      "id": 47338,
+      "name": "Belfast Harbour: Cruises, Cranes & Cargo",
+      "premiered": "2020-04-14",
+      "status": "To Be Determined"
+    }
+  },
+  {
+    "score": 0.19280039,
+    "show": {
+      "id": 87370,
+      "name": "Premium Rush: Inside Air Cargo Singapore",
+      "premiered": "2023-06-24",
+      "status": "Ended"
+    }
+  }
+]

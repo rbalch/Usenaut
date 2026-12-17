@@ -63,10 +63,14 @@ pub fn header(frame: &mut Frame, area: Rect, command: &str, stats: Vec<Span<'sta
 
 /// The bottom line: each key in bold green, then its action dim, joined by dim dots.
 pub fn key_bar(frame: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
+    frame.render_widget(Paragraph::new(key_line(keys, " · ")), area);
+}
+
+fn key_line(keys: &[(&str, &str)], separator: &'static str) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (i, (key, action)) in keys.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ", Style::new().fg(DIM)));
+            spans.push(Span::styled(separator, Style::new().fg(DIM)));
         }
         spans.push(Span::styled(
             (*key).to_owned(),
@@ -74,5 +78,10 @@ pub fn key_bar(frame: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
         ));
         spans.push(Span::styled(format!(" {action}"), Style::new().fg(DIM)));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    Line::from(spans)
+}
+
+/// The season chooser's spaced key bar.
+pub fn key_bar_spaced(keys: &[(&str, &str)]) -> Line<'static> {
+    key_line(keys, "   ")
 }

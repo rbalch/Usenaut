@@ -4,6 +4,7 @@
 //! (through planned tasks) search, ranking, the LLM advisor and downloads. Adapters
 //! translate; they never hold logic of their own.
 
+pub mod agent;
 pub mod config;
 pub mod error;
 pub mod paths;
@@ -25,6 +26,7 @@ pub mod prefs_edit;
 pub mod rank;
 pub mod release;
 pub mod request;
+pub mod resolve;
 pub mod unrar;
 
 pub use error::{Error, Result};

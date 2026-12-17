@@ -570,3 +570,28 @@ async fn an_empty_or_blank_body_is_a_parse_error_that_says_empty() -> TestResult
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn scene_episode_move_keeps_dots_without_changing_the_plain_search() -> TestResult {
+    let server = MockServer::start().await;
+    let text = "rick.and.morty.s01e01";
+    for wire in [text, "rick and morty s01e01"] {
+        Mock::given(method("GET"))
+            .and(path(SEARCH_PATH))
+            .and(query_param("gps", wire))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(fixture("search-empty.json")?, "text/html"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let client = client(&server, Arc::default())?;
+    client
+        .search(&SearchQuery::scene_episode(text, FileType::Video))
+        .await?;
+    client
+        .search(&SearchQuery::new(text, FileType::Video))
+        .await?;
+    Ok(())
+}

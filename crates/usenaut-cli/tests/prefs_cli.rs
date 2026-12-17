@@ -378,7 +378,11 @@ fn a_sentence_with_y_shows_the_diff_and_writes_the_file() -> TestResult {
     let tmp = llm_home(&format!("{}/v1", server.uri()))?;
     let o = prefs(tmp.path(), &["I've", "gone", "off", "2160p"], "y\n", true)?;
     assert_eq!(o.code, 0, "{}", o.err);
-    assert!(o.err.contains("asking the LLM…"), "{}", o.err);
+    assert!(
+        o.err.contains("inkling · reading your preference…"),
+        "{}",
+        o.err
+    );
     let summary = o.out.find("stop preferring 2160p").ok_or("no summary")?;
     let diff = o.out.find("-resolutions = [\"2160p\"").ok_or("no diff")?;
     let ask = o.out.find("[y/N] ").ok_or("no prompt")?;

@@ -141,3 +141,78 @@ file = "docs/specs/hard-to-find/fixtures/on-easynews/page.json"
 [[route]]
 query = "transformers revenge of the fallen 2009 bluray 1080p dts x264 prodji"
 file = "docs/specs/easynews-api/fixtures/movie-dune-part-two.json"
+
+[llm.plan_order]
+order = [
+  { id = "p2", reason = "canned: Ivy includes episode titles" },
+  { id = "p1", reason = "canned: Kontrast covers the whole season" },
+]
+
+[[route]]
+query = "rick and morty s09"
+page = 1
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-s09-p1.json"
+
+[[route]]
+query = "fargo"
+file = "docs/specs/easynews-api/fixtures/search-empty.json"
+
+[[route]]
+query = "rick and morty s01"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s01-p1.json"
+
+[[route]]
+query = "rick and morty s02"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s02-p1.json"
+
+[[route]]
+query = "rick and morty s03"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s03-p1.json"
+
+[[route]]
+query = "rick and morty s04"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s04-p1.json"
+
+[[route]]
+query = "rick and morty s05"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s05-p1.json"
+
+[[route]]
+query = "rick and morty s06"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s06-p1.json"
+
+[[route]]
+query = "rick and morty s07"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s07-p1.json"
+
+[[route]]
+query = "rick and morty s08"
+page = 1
+file = "docs/specs/easynews-api/fixtures/season-rick-and-morty-s08-p1.json"
+
+[[route]]
+query = "rick and morty season 1"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-season-1-p1.json"
+
+[[route]]
+query = "rick.and.morty.s01e01"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-s01e01-dotted-p1.json"
+
+[[route]]
+query = "rick and morty"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-p1.json"
+
+[[route]]
+query = "rick and morty 2013"
+file = "docs/specs/one-front-door/fixtures/search-rick-and-morty-2013-p1.json"
+
+[llm.next_move]
+ids = ["m1", "m1", "m1"]
+delay_ms = 1500

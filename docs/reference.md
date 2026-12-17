@@ -12,19 +12,36 @@ a config key or a limit on the LLM updates this file in the same PR.
 - **Every pick is explained.** Scoring is additive, so the breakdown is the reason.
 - **Hard limits run first.** Blocked sources, size caps, required English audio and the rest
   are a deterministic filter. Nothing after it, the LLM included, brings a dropped release back.
-- **The local LLM advises. It never decides and never supplies facts.** It may:
+- **The local LLM advises and chooses from search moves built by Usenaut.** It may:
   - re-order a near-tie and say why, and flag a release that looks fake or spam;
+  - re-order close season plans and say why;
   - parse your wording into a request;
   - turn a sentence about your taste into a proposed edit;
-  - suggest search phrases;
+  - suggest phrases in the existing film ladder;
+  - pick a move from a menu built from known titles and search results when the first pass finds
+    nothing that meets the bar. The search loop never accepts model-written queries or facts, and
+    never overrides a hard limit. `behaviour.max_agent_steps` defaults to 8. Set it to 0 or use
+    `--no-dig` to skip the loop. A bare show opens its series screen, then a chosen season can dig.
+    The model sees what each query found, the releases already in history when available, and
+    sample filenames with known uploader names removed. Archive routes can add volumes to the
+    same set. Each volume keeps its first search as its download source.
+  - ask a question on an interactive run. The model supplies the wording. Each choice names
+    an available move or a result already found. Stop is always last. A question uses one
+    step and a chosen search uses the next. Opening a season keeps its original search
+    results and still requires a separate download pick.
   - during season matching, sort up to 50 uploader names into throwaway ones;
   - read release names the parser could not, only when nothing meets the quality bar, up to
     twice `max_choices` of them.
 
+  When the same title matches a show and a released film, choose one before the search.
+  Listings, non-terminal input, `--yes` and `--pick` skip title and search questions.
+  Those runs use the film for an ambiguous title. Download checks still apply.
+
   Titles, years and runtimes come from TMDB and TVmaze. When the LLM is unreachable, Usenaut
   says so and ranks by rules alone.
 - **Nothing downloads without your yes.** `on_clear_winner` is `"ask"` by default. Set to
-  `"auto"`, it takes only a clear winner that meets the quality bar.
+  `"auto"`, it takes only a clear winner that meets the quality bar. In the full-screen search,
+  Ctrl-C cancels. Pick keys take effect once the shortlist or plans are visible.
 - **Credentials stay in one place.** One loader reads them. They never reach logs, errors,
   CLI output or LLM prompts.
 - **Release names are data, not instructions.** Easynews metadata is untrusted input,
@@ -52,7 +69,9 @@ serves lookup while downloads stay on Easynews HTTPS is
 4. **Clear winner.** #1 is starred when it leads #2 by at least `clear_winner_margin`.
 5. **Advise.** One batched LLM call may re-order only the near-tie set and say why. It cannot
    add a dropped row, change a score or pick outside the set. When it is down, the report
-   says so and the rule order stands.
+   says so and the rule order stands. For a season, close plans have the same coverage tier
+   and a mean score gap below `clear_winner_margin`. A plan outside that run stays in place.
+   Partial answers can move the plans they name. With no valid answer, the rules order stands.
 
 ### The quality bar
 
@@ -108,7 +127,7 @@ and prints one `step` line per query:
 
 Every query of a step runs, then the quality bar is checked. The climb stops after the first step
 where something meets it. The same request against the same data climbs the same way, and no
-step waits for you: only the final choice asks. `--no-dig` stops after step 1. TV requests get
+step waits for you. After the ladder, Inkling can ask which extra search to try. `--no-dig` stops after step 1. TV requests get
 the quality bar, its labels and the 4K line, but not the ladder.
 
 **Name rescue (`r`).** It prints `step r rescue: read <n> names, <k> changed rank, <none
@@ -243,18 +262,39 @@ you overrode the winner, and the score breakdown.
   writes nothing and never suggests that change again. Anything else writes nothing and asks
   again next time. `prefs suggest --all` lists every answered suggestion.
 
-## Commands that behave in ways `--help` does not say
+## Commands
 
-- **`get` refuses without a terminal** unless given `--pick N`, or `--yes` where
-  `on_clear_winner = "auto"` and #1 is a clear winner that meets the quality bar. A `--yes`
-  that does not apply says so and still opens the shortlist.
-- **`usenaut doctor`** checks secrets, config, prefs, download directories and the optional
-  TMDB and NZBGeek keys, and exits non-zero on any failure. `usenaut doctor --live` also runs
-  one Easynews search, one NZBGeek search and probes the LLM.
-- **`usenaut search`** runs the same search, filter, rank and ladder as `get` and stops at the
-  report. It downloads nothing. `--why` adds the score breakdown and which query found each
-  row, and `--dropped` lists the filtered rows with every reason.
-- **`usenaut parse`** runs the release-name parser alone, with no network.
+| Command | What it does |
+|---|---|
+| `usenaut "<text>"`, `usenaut get "<text>"` | Search and open the shortlist, season plans or series screen. Without a terminal, pass `--pick N` or use `--yes` with `on_clear_winner = "auto"` and a clear winner that meets the bar. If `--yes` does not apply, Usenaut says why and still offers the shortlist. |
+| `usenaut --list "<text>"`, `usenaut search "<text>"` | Print the full ranking, season plans and explanations, or the seasons of a whole show. `--why` adds score breakdowns and source queries. `--dropped` lists filtered rows and reasons. `--raw` and `--type audio` print rows as found. Lists never prompt or download. |
+| `usenaut doctor` | Check secrets, config, prefs, download directories and optional TMDB and NZBGeek keys. Exit non-zero on failure. `--live` searches Easynews and NZBGeek once each and probes the LLM. |
+| `usenaut parse` | Run the release-name parser without network calls. |
+
+A list reads one result page for a film or episode by default. Set `--pages N` to
+change that limit. The bare request and `get` read up to three pages. Season and
+sister-episode searches keep their three-page limit in all forms.
+
+For a bare video title, Usenaut asks TVmaze and TMDB at the same time. The first
+exact TV show match wins over an unreleased film. The first released exact film
+match wins when TVmaze has no matching show. When both fit, Usenaut uses the film
+and says so. A whole show opens a series screen with one row per aired season.
+Each row counts aired episodes with a release and reports their best resolution.
+The screen opens on the latest season with a release. Enter opens that season’s
+plans, and quitting the plans returns to the series. To use `--pick` or `--yes`,
+name a season explicitly. A season or episode marker keeps its explicit meaning.
+
+The reading appears before other notices in the list, plain prompt and screens.
+When neither service can name a match, Usenaut keeps the original routing.
+It searches the original film title once and can still look up a different
+title suggested after an empty TMDB result. Raw and audio listings bypass this
+classification. When listing a whole show, Usenaut can read an existing history
+database to show episodes already owned. It opens the database read-only and
+runs no schema changes. A missing database leaves those counts at zero.
+
+Running `usenaut` alone gives clap's missing `TEXT` error. A subcommand name takes
+precedence over request text. `usenaut doctor` runs the health check, and
+`usenaut "doctor who"` searches for Doctor Who.
 
 ## The NZBGeek lookup
 
@@ -266,3 +306,17 @@ It is a lookup, not a search step. It runs no ladder step, ranks nothing and dow
 nothing from NZBGeek. Downloads stay on Easynews HTTPS. Many releases are posted under random
 names, so a title search on Easynews finds files named after the release and not the obfuscated
 ones. The `--on-easynews` check counts only rows whose file name equals the posted one.
+
+### Bulk TV downloads
+
+Press `D` on the series screen to cover the show or on a season's
+plan screen to cover that season. In plain mode type `D` at either prompt.
+Inkling can also offer to check all seasons. The search keeps the request's
+limits and the history check. If a scan or history check fails, Usenaut
+leaves ordinary picks available.
+
+The floor defaults to 720p. The next screen shows the size, how many episodes
+fall below your bar and which seasons have new episodes. Press Y on the
+confirmation or answer yes in plain mode to start. Escape goes back. Empty
+plans have no confirmation key, and bulk downloads always skip episodes
+already in history. Run the request again later to pick up new episodes.

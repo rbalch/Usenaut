@@ -1,0 +1,38 @@
+ ◢ USENAUT "rick and morty s01" · inkling is digging                                                    step 5 of at most 8 · 0 meet 1080p
+╭ RULES · first pass ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│TVmaze Rick and Morty (2013) · s01 · 11 episodes                                                                                          │
+│search "rick and morty s01"  133 rows · 0 kept (129 samples, 3 wrong season, 1 other show)                                                │
+│nothing meets your bar: handing over to inkling                                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ INKLING ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  1 search    "rick and morty season 1"                           0 kept · 41 samples                                                     │
+│      why: spelled-out seasons are common for older posts                                                                                 │
+│  2 search    "rick.and.morty.s01e01"                             0 kept · 12 samples                                                     │
+│      why: one episode by its scene name, in case season packs were removed                                                               │
+│  3 tvmaze    other n╭ INKLING ASKS ────────────────────────────────────────────────────────────────────────────────╮                     │
+│  4 search    "rick &│ Season 1 is gone from Easynews: every hit is a sample. Only s08 and s09 have real files.     │                     │
+│  5 search    "rick a│ What now?                                                                                    │                     │
+│      why: is the who│                                                                                              │                     │
+│                     │ 1  Go desperate: get everything available, all seasons (1 new; you have the other 3)  from   │                     │
+│  ⠋ inkling is thinki│step 5                                                                                        │                     │
+│                     │ 2  Open season 9 (3 found, you have all 3)  from step 5                                      │                     │
+│                     │ 3  Open the series screen  TVmaze · 9 seasons                                                │                     │
+│                     │ 4  Keep digging: RAR sets for season 1  not tried yet                                        │                     │
+│                     │ 5  Stop                                                                                      │                     │
+│                     │                                                                                              │                     │
+│                     │ inkling wrote this question; each option is backed by a search or a lookup above.            │                     │
+│                     │                                                                                              │                     │
+│                     │                                                                                              │                     │
+│                     │                                                                                              │                     │
+│                     ╰──────────────────────────────────────────────────────────────────────────────────────────────╯                     │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ 1-5 answer   ↑↓ enter answer   esc stop

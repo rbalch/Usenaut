@@ -14,16 +14,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
-use super::sisters::{SisterKey, sister_key_with, uncertain_posters};
+use super::sisters::{
+    PlanRelease, SisterKey, poster_matchers, poster_ranges, sister_key_with, uncertain_posters,
+};
 use super::{Authorisation, SEARCH_PAGES, Usenaut, choice, naming, tv};
 use crate::download::{CancelHandle, FetchedFile, FileProgress, ProgressEvent, ProgressSink};
-use crate::easynews::{FileType, SearchPage, SearchQuery, search_all};
+use crate::easynews::{FileType, SearchPage, SearchQuery};
 use crate::error::{Error, Result};
 use crate::history::{self, ChoiceRecord, DownloadRecord, MediaKind, PickedBy, ShownRow};
-use crate::llm::{LlmClient, jobs::throwaway_posters};
+use crate::llm::{
+    AdviceSource, LlmClient,
+    jobs::{order_plans, throwaway_posters},
+};
 use crate::metadata::METADATA_UNAVAILABLE_BANNER;
 use crate::prefs::TvPrefs;
-use crate::rank::{Candidate, Scored, rank_for_episode};
+use crate::rank::{Candidate, Dropped, Scored, rank_for_episode};
 use crate::request::{ParsedRequest, Request};
 
 /// One episode of a plan and the file that fills it.
@@ -38,6 +43,9 @@ pub struct PlannedEpisode {
 /// One way to assemble the season.
 #[derive(Debug, Clone)]
 pub struct SeasonPlan {
+    pub tier: u8,
+    pub score_sum: i64,
+    pub scored_rows: usize,
     pub primary_key: SisterKey,
     /// `22/22 from mmi DVD h264`, or `18/22 from novafilm_tv + 4 filled`.
     pub summary: String,
@@ -51,6 +59,46 @@ pub struct SeasonPlan {
 }
 
 impl SeasonPlan {
+    pub fn mean_score(&self) -> f64 {
+        if self.scored_rows == 0 {
+            0.0
+        } else {
+            self.score_sum as f64 / self.scored_rows as f64
+        }
+    }
+    /// The model receives a sample and release traits with uploader identifiers removed.
+    pub(crate) fn release_for_advice(&self) -> (PlanRelease<'_>, Option<String>) {
+        let posters = self
+            .episodes
+            .iter()
+            .map(|episode| episode.candidate.row.poster.as_str());
+        let Ok(matchers) = poster_matchers(posters) else {
+            return (self.primary_key.for_advice(|_| false), None);
+        };
+        let release = self
+            .primary_key
+            .for_advice(|group| !group.contains('@') && poster_ranges(&matchers, group).is_empty());
+        let sample = self
+            .episodes
+            .iter()
+            .find(|episode| episode.from_primary)
+            .and_then(|episode| {
+                let row = &episode.candidate.row;
+                let name = format!("{}{}", row.name, row.extension);
+                let mut safe = String::new();
+                let mut previous = 0;
+                for hit in poster_ranges(&matchers, &name) {
+                    safe.push_str(&name[previous..hit.start]);
+                    safe.push_str("[uploader]");
+                    previous = hit.end;
+                }
+                safe.push_str(&name[previous..]);
+                // An address that does not match known metadata still stays out of the prompt.
+                (!safe.contains('@')).then_some(safe)
+            });
+        (release, sample)
+    }
+
     /// The planned episodes a pick fetches: all of them, less those history has unless
     /// `redownload`. The one rule for the queue and for any count of it.
     fn fetching(&self, redownload: bool) -> impl Iterator<Item = &PlannedEpisode> {
@@ -169,7 +217,7 @@ pub fn plan_season_with(
     let mut plans: Vec<SeasonPlan> = keys
         .iter()
         .take(max_plans)
-        .map(|k| plan_for(k, &aired, rows_by_episode, false))
+        .map(|k| plan_for(k, &aired, rows_by_episode, tier(k), false))
         .collect();
     // Two plans must never read the same: where they would, say more about their releases.
     // Compare the release's own text, not the counts after it.
@@ -184,7 +232,7 @@ pub fn plan_season_with(
         .collect();
     for (at, key) in keys.iter().take(max_plans).enumerate() {
         if same[at] {
-            plans[at] = plan_for(key, &aired, rows_by_episode, true);
+            plans[at] = plan_for(key, &aired, rows_by_episode, tier(key), true);
         }
     }
     plans
@@ -194,6 +242,7 @@ fn plan_for(
     primary: &Candidacy<'_>,
     aired: &BTreeSet<u32>,
     rows_by_episode: &BTreeMap<u32, Vec<Scored>>,
+    tier: u8,
     in_full: bool,
 ) -> SeasonPlan {
     let mut episodes = Vec::new();
@@ -228,6 +277,9 @@ fn plan_for(
     }
     SeasonPlan {
         primary_key: primary.key.clone(),
+        tier,
+        score_sum: primary.score_sum,
+        scored_rows: primary.rows.len(),
         summary,
         episodes,
         missing,
@@ -311,13 +363,27 @@ impl fmt::Display for SeasonReport {
 
 /// A page of results and the query that found it, kept to sign downloads from and to search
 /// again when a signature has gone stale.
+#[derive(Clone)]
 struct FoundPage {
+    scene_episode: bool,
     query: String,
     page: SearchPage,
+    only: Option<u32>,
 }
 
 /// A season request that found plans and is waiting for a pick.
+#[derive(Clone)]
 pub struct SeasonSession {
+    pub agent_steps: Vec<crate::agent::StepRecord>,
+    pub agent_rules: Vec<crate::agent::StepRecord>,
+    pub agent_banner: Option<String>,
+    pub agent_provenance: HashMap<String, crate::ladder::Provenance>,
+    pub agent_other_seasons: BTreeMap<u32, Vec<Scored>>,
+    pub agent_other_sources: HashMap<String, crate::ladder::RowSource>,
+    pub(super) reading_reason: Option<String>,
+    pub plan_advice: Option<PlanAdvice>,
+    rules_margin: Option<i32>,
+    pub bar: super::Bar,
     pub plans: Vec<SeasonPlan>,
     /// Easynews queries made: the season query, then one per aired episode it did not cover.
     pub searches: usize,
@@ -332,9 +398,13 @@ pub struct SeasonSession {
     /// What the user typed; history keeps it.
     text: String,
     /// What the files are saved and recorded under.
-    title: String,
-    year: Option<u16>,
-    season: u32,
+    pub(super) title: String,
+    pub(super) year: Option<u16>,
+    pub(super) season: u32,
+    aired: Vec<u32>,
+    show: Option<crate::metadata::ShowMatch>,
+    rows_by_episode: BTreeMap<u32, Vec<Scored>>,
+    pub(super) incomplete: bool,
     auth: Authorisation,
     pages: Vec<FoundPage>,
     /// Which of `pages` each row came from, by hash.
@@ -357,6 +427,46 @@ fn source_name(c: &Candidate, also_throwaway: &BTreeSet<String>) -> String {
 }
 
 impl SeasonSession {
+    pub fn aired(&self) -> &[u32] {
+        &self.aired
+    }
+    pub fn rows_by_episode(&self) -> &BTreeMap<u32, Vec<Scored>> {
+        &self.rows_by_episode
+    }
+    pub fn show(&self) -> Option<&crate::metadata::ShowMatch> {
+        self.show.as_ref()
+    }
+
+    pub(super) fn bulk_key(&self, candidate: &Candidate) -> SisterKey {
+        sister_key_with(candidate, &self.also_throwaway)
+    }
+
+    pub(super) fn bulk_have(&self, history: &history::History) -> Result<Vec<u32>> {
+        already_have(history, &self.title, self.year, self.season, &self.aired).map_err(|warning| {
+            Error::Unsupported {
+                what: format!("history unavailable: {warning}"),
+            }
+        })
+    }
+
+    pub(super) fn verify_bulk_history(&self, history: &history::History) -> Result<()> {
+        let have = self.bulk_have(history)?;
+        if self
+            .plans
+            .first()
+            .is_some_and(|plan| plan.episodes.iter().any(|ep| have.contains(&ep.episode)))
+        {
+            return Err(Error::Unsupported {
+                what: "bulk download history changed; review the plan again".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reading_reason(&self) -> Option<&str> {
+        self.reading_reason.as_deref()
+    }
+
     /// How many episodes picking plan `plan` (0-based) fetches; 0 when there is no such plan.
     pub fn fetch_count(&self, plan: usize, redownload: bool) -> usize {
         self.plans
@@ -627,8 +737,15 @@ impl Run<'_> {
         );
         let sink: ProgressSink =
             Arc::new(move |e| progress.set(episode, e.bytes_done, e.bytes_per_sec));
+        let mut query = if found.scene_episode {
+            SearchQuery::scene_episode(found.query.clone(), FileType::Video)
+        } else {
+            SearchQuery::new(found.query.clone(), FileType::Video)
+        };
+
+        query.page = found.page.page.max(1);
         let fetched = app
-            .fetch_row(&target, &found.query, &found.page, row, app.timed(sink))
+            .fetch_row(&target, &query, &found.page, row, app.timed(sink))
             .await;
         match fetched {
             Ok(file) => {
@@ -712,13 +829,9 @@ impl Run<'_> {
             .iter()
             .map(|p| ShownRow {
                 name: p.summary.clone(),
-                score: session.mean_score(p),
+                score: p.mean_score() as i32,
             })
             .collect();
-        let margin = match shown.as_slice() {
-            [first, second, ..] => Some(first.score - second.score),
-            _ => None,
-        };
         ChoiceRecord {
             at: at.to_owned(),
             request: session.text.clone(),
@@ -729,7 +842,7 @@ impl Run<'_> {
             shown,
             picked_rank: self.i,
             overrode: self.i != 0,
-            margin,
+            margin: session.rules_margin,
             // A season is never fetched on a clear winner: there is always a pick.
             clear_winner: false,
             on_clear_winner: self.app.config.behaviour.on_clear_winner,
@@ -739,19 +852,16 @@ impl Run<'_> {
     }
 }
 
-impl SeasonSession {
-    /// The mean score of the rows `plan`'s own release supplies.
-    fn mean_score(&self, plan: &SeasonPlan) -> i32 {
-        let scores: Vec<i64> = plan
-            .episodes
-            .iter()
-            .filter(|e| e.from_primary)
-            .filter_map(|e| self.details.get(&e.candidate.row.hash))
-            .map(|(score, _)| i64::from(*score))
-            .collect();
-        let n = scores.len() as i64;
-        i32::try_from(scores.iter().sum::<i64>().checked_div(n).unwrap_or(0)).unwrap_or(0)
-    }
+struct SeasonPlanInput<'a> {
+    text: &'a str,
+    auth: Authorisation,
+    parsed: ParsedRequest,
+    search: Searching<'a>,
+    resolved: tv::Resolved,
+    aired: Vec<u32>,
+    reading_reason: String,
+    from_series: bool,
+    dug: Option<crate::agent::Dug>,
 }
 
 impl Usenaut {
@@ -785,12 +895,16 @@ impl Usenaut {
         auth: Authorisation,
         parsed: ParsedRequest,
         llm: Option<Arc<dyn LlmClient>>,
-    ) -> Result<SeasonSession> {
+        selected_show: Option<(crate::metadata::ShowMatch, Vec<u32>)>,
+        reading: crate::resolve::Resolved,
+    ) -> Result<super::Started> {
         let request = parsed.request.clone();
         let season = request.season.ok_or_else(|| Error::Unsupported {
             what: "a season request needs a season".to_owned(),
         })?;
-        let resolved = tv::resolve_season(&*self.deps.metadata, &request, season).await?;
+        let from_series = selected_show.is_some();
+        let resolved =
+            tv::resolve_season(&*self.deps.metadata, &request, season, selected_show).await?;
         let name = resolved
             .episode
             .canonical
@@ -804,17 +918,7 @@ impl Usenaut {
         ranking_request.episodes.clear();
         let runtime = resolved.episode.runtime_mins;
 
-        let mut search = Searching {
-            app: self,
-            request: ranking_request,
-            runtime,
-            season,
-            pages: Vec::new(),
-            page_of: HashMap::new(),
-            rows: 0,
-            by_episode: BTreeMap::new(),
-            failed: Vec::new(),
-        };
+        let mut search = Searching::new(self, ranking_request, runtime, season);
         search.run(&format!("{name} s{season:02}"), None).await?;
         let degraded = resolved.degraded;
         let aired: Vec<u32> = if degraded {
@@ -835,19 +939,267 @@ impl Usenaut {
                 }
             }
         }
+        let bar = crate::rank::effective_bar(self.bar, &parsed.request, &self.prefs);
+        let has_met = search
+            .by_episode
+            .iter()
+            .filter(|(n, _)| aired.contains(n))
+            .flat_map(|(_, rows)| rows)
+            .any(|row| crate::rank::grade(&row.candidate, &self.prefs, runtime).meets(bar));
+        let mut facts = crate::agent::Facts::new(text, reading.clone(), bar, self.prefs.clone());
+        facts.show = resolved.show.clone();
+        if let Some(show) = &facts.show {
+            facts.tv_pages = search
+                .pages
+                .iter()
+                .map(|found| crate::agent::TvSearchPage {
+                    season,
+                    only: found.only,
+                    source: crate::ladder::RowSource {
+                        query: found.query.clone(),
+                        scene_episode: found.scene_episode,
+                        file_type: FileType::Video,
+                        page: Arc::new(found.page.clone()),
+                    },
+                })
+                .collect();
+            if !degraded && !search.incomplete && search.failed.is_empty() {
+                facts.rule_season = Some((
+                    season,
+                    crate::agent::SeasonEvidence {
+                        episodes: show
+                            .episodes
+                            .iter()
+                            .filter(|ep| ep.season == season)
+                            .cloned()
+                            .collect(),
+                        whole_show_step: None,
+                    },
+                ));
+            }
+        }
+        facts.seen_hashes = search
+            .pages
+            .iter()
+            .flat_map(|page| page.page.rows.iter().map(|row| row.hash.clone()))
+            .collect();
+        facts.request = Some(search.request.clone());
+        facts.attempted = search.attempted.clone();
+        facts.runtime_mins = runtime;
+        facts.had = self
+            .history
+            .as_ref()
+            .and_then(|h| already_have(h, &resolved.title, resolved.year, season, &aired).ok())
+            .unwrap_or_default();
+        let ranked = search
+            .by_episode
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        facts.remember_names(&ranked);
+        facts.remember_posters(search.pages.iter().flat_map(|page| &page.page.rows));
+        let rules = crate::agent::RulesOutcome {
+            rows: ranked,
+            steps: search.rules.clone(),
+            has_met: Some(has_met),
+        };
+        let mut dug = self.dig_searches(llm.as_deref(), facts, rules, auth).await;
+        if let Some(result) = dug.as_ref()
+            && let crate::agent::DigEnd::Opened(outcome) = &result.end
+            && let Some(show) = resolved.show.clone()
+            && outcome != &crate::agent::Outcome::Season(season)
+        {
+            let outcome = outcome.clone();
+            if let Some(dug) = dug.take() {
+                return self
+                    .open_agent_outcome(outcome, dug, show, parsed, (text, reading.reason), llm)
+                    .await;
+            }
+        }
+        self.plan_search(
+            SeasonPlanInput {
+                text,
+                auth,
+                parsed,
+                search,
+                resolved,
+                aired,
+                reading_reason: reading.reason,
+                from_series,
+                dug,
+            },
+            llm.as_deref(),
+        )
+        .await
+    }
+
+    pub(super) async fn open_agent_outcome(
+        &self,
+        outcome: crate::agent::Outcome,
+        mut dug: crate::agent::Dug,
+        show: crate::agent::ShowFacts,
+        mut parsed: ParsedRequest,
+        reading: (&str, String),
+        llm: Option<Arc<dyn LlmClient>>,
+    ) -> Result<super::Started> {
+        use crate::agent::Outcome;
+        let (text, reading_reason) = reading;
+        match outcome {
+            Outcome::GoDesperate => self
+                .bulk_series_from_agent(show, reading_reason, text.into(), parsed, llm, dug)
+                .await
+                .map(|session| super::Started::Series(Box::new(session))),
+            Outcome::Series => {
+                // Keep the original request's limits when scanning or opening a season.
+                self.series_with_request(show.show, reading_reason, text.into(), parsed, llm)
+                    .await
+                    .map(|session| super::Started::Series(Box::new(session)))
+            }
+            Outcome::Season(season) => {
+                parsed.request.title = show.show.name.clone();
+                parsed.request.kind = crate::request::RequestKind::Season;
+                parsed.request.season = Some(season);
+                parsed.request.episodes.clear();
+                let show_season = show.season;
+                let resolved = tv::resolve_season(
+                    &*self.deps.metadata,
+                    &parsed.request,
+                    season,
+                    Some((show.show, show.seasons)),
+                )
+                .await?;
+                let mut aired = resolved.aired.clone();
+                let mut search = Searching::new(
+                    self,
+                    parsed.request.clone(),
+                    resolved.episode.runtime_mins,
+                    season,
+                );
+                search.incomplete = !dug.season_pages.contains_key(&season);
+                let retained = if show_season == Some(season) {
+                    std::mem::take(&mut dug.own_season_rows)
+                } else {
+                    dug.other_seasons.remove(&season).unwrap_or_default()
+                };
+                for row in retained {
+                    let hash = &row.candidate.row.hash;
+                    let Some(source) = dug.sources.get(hash) else {
+                        continue;
+                    };
+                    let [episode] = row.candidate.parsed.episodes.as_slice() else {
+                        continue;
+                    };
+                    if !resolved.degraded && !aired.contains(episode) {
+                        continue;
+                    }
+                    if resolved.degraded {
+                        aired.push(*episode);
+                    }
+                    search.add_agent_row(row, source);
+                }
+                aired.sort_unstable();
+                aired.dedup();
+                dug.rows.clear();
+                self.plan_search(
+                    SeasonPlanInput {
+                        text,
+                        auth: Authorisation::Asked,
+                        parsed,
+                        search,
+                        resolved,
+                        aired,
+                        reading_reason,
+                        from_series: false,
+                        dug: Some(dug),
+                    },
+                    llm.as_deref(),
+                )
+                .await
+            }
+            Outcome::Film(_) | Outcome::Show(_) => Err(Error::Unsupported {
+                what: "title choice must happen before searching".into(),
+            }),
+        }
+    }
+
+    async fn plan_search(
+        &self,
+        input: SeasonPlanInput<'_>,
+        llm: Option<&dyn LlmClient>,
+    ) -> Result<super::Started> {
+        let SeasonPlanInput {
+            text,
+            auth,
+            parsed,
+            mut search,
+            resolved,
+            aired,
+            reading_reason,
+            from_series,
+            dug,
+        } = input;
+        let season = search.season;
+        let degraded = resolved.degraded;
+        let mut agent_provenance = HashMap::new();
+        let mut agent_steps = Vec::new();
+        let mut agent_other_seasons = BTreeMap::new();
+        let mut agent_other_sources = HashMap::new();
+        let mut agent_banner = None;
+        let mut agent_rules = Vec::new();
+        if let Some(dug) = dug {
+            agent_provenance = dug.provenance;
+            agent_other_seasons = dug.other_seasons;
+            for row in agent_other_seasons.values().flatten() {
+                let hash = &row.candidate.row.hash;
+                if let Some(source) = dug.sources.get(hash) {
+                    agent_other_sources.insert(hash.clone(), source.clone());
+                }
+            }
+            agent_banner = dug.end.banner(dug.steps.len());
+            agent_steps = dug.steps;
+            agent_rules = search.rules.clone();
+            for row in dug.rows {
+                let hash = &row.candidate.row.hash;
+                let [episode] = row.candidate.parsed.episodes.as_slice() else {
+                    continue;
+                };
+                if search.page_of.contains_key(hash) || !aired.contains(episode) {
+                    continue;
+                }
+                let Some(source) = dug.sources.get(hash) else {
+                    continue;
+                };
+                search.add_agent_row(row, source);
+            }
+            for rows in search.by_episode.values_mut() {
+                rows.sort_by_key(|row| std::cmp::Reverse(row.score));
+            }
+        }
         let Searching {
             pages,
             page_of,
             rows,
             by_episode,
             failed,
+            incomplete,
             ..
         } = search;
 
         let mut session = SeasonSession {
+            reading_reason: Some(reading_reason),
+            agent_rules,
+            agent_steps,
+            agent_banner,
+            agent_provenance,
+            agent_other_seasons,
+            agent_other_sources,
             plans: Vec::new(),
+            plan_advice: None,
+            rules_margin: None,
+            bar: crate::rank::effective_bar(self.bar, &parsed.request, &self.prefs),
             searches: pages.len() + failed.len(),
-            banners: failed,
+            banners: failed.clone(),
             ignored_clause: parsed.ignored_clause.clone(),
             history_warning: None,
             failure: None,
@@ -855,6 +1207,10 @@ impl Usenaut {
             title: resolved.title.clone(),
             year: resolved.year,
             season,
+            aired: aired.clone(),
+            show: resolved.show.as_ref().map(|facts| facts.show.clone()),
+            rows_by_episode: by_episode.clone(),
+            incomplete: degraded || incomplete || !failed.is_empty(),
             auth,
             page_of,
             details: by_episode
@@ -871,11 +1227,16 @@ impl Usenaut {
             also_throwaway: BTreeSet::new(),
         };
         // The request's own LLM failure, if any, is already said; the posters' is not said twice.
-        let mut llm_said = false;
+        let mut llm_said = session.agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE);
         if let Some(reason) = parsed.degraded
             && let Some(line) = reason.banner(parsed.ignored_clause.as_deref())
         {
-            session.banners.push(line);
+            if !from_series {
+                session.banners.push(line);
+            }
+            if session.agent_banner.as_deref() == Some(crate::agent::UNAVAILABLE) {
+                session.agent_banner = None;
+            }
             llm_said = true;
         }
         session.banners.extend(parsed.notes);
@@ -888,7 +1249,7 @@ impl Usenaut {
         // Nothing is asked without uncertain posters or without an LLM: `throwaway_posters`
         // answers those itself, and `Disabled` says nothing.
         let uncertain = uncertain_posters(&by_episode, &aired);
-        match throwaway_posters(llm.as_deref(), &uncertain).await {
+        match throwaway_posters(llm, &uncertain).await {
             Ok(names) => session.also_throwaway = names,
             Err(reason) => {
                 if let Some(line) = reason.banner(None)
@@ -906,6 +1267,33 @@ impl Usenaut {
             self.page_size(),
             &session.also_throwaway,
         );
+        if let [first, second, ..] = session.plans.as_slice() {
+            session.rules_margin = Some(first.mean_score() as i32 - second.mean_score() as i32);
+        }
+        (session.plans, session.plan_advice) = advised_plans(
+            llm,
+            session.plans,
+            &self.config.behaviour,
+            &self.prefs,
+            session.bar,
+        )
+        .await;
+        if let Some(advice) = &session.plan_advice {
+            let banner = match advice.source {
+                AdviceSource::Llm => {
+                    Some(format!("inkling ordered {} close plans", advice.run_len))
+                }
+                AdviceSource::RulesOnly(reason) if parsed.degraded == Some(reason) || llm_said => {
+                    None
+                }
+                AdviceSource::RulesOnly(reason) => reason.banner(None),
+            };
+            if let Some(line) = banner
+                && !session.banners.contains(&line)
+            {
+                session.banners.push(line);
+            }
+        }
         if session.plans.is_empty() {
             session.failure = Some(if rows == 0 {
                 "no results".to_owned()
@@ -917,7 +1305,7 @@ impl Usenaut {
         for plan in &mut session.plans {
             plan.already_have = have.clone();
         }
-        Ok(session)
+        Ok(super::Started::Season(Box::new(session)))
     }
 
     /// The aired episodes history says were already downloaded.
@@ -925,29 +1313,40 @@ impl Usenaut {
         let Some(history) = &self.history else {
             return Vec::new();
         };
-        let mut have = Vec::new();
-        for &episode in aired {
-            match history.previous_download(
-                MediaKind::Tv,
-                &session.title,
-                session.year,
-                Some(session.season),
-                Some(episode),
-            ) {
-                Ok(Some(_)) => have.push(episode),
-                Ok(None) => {}
-                Err(e) => {
-                    session.history_warning = Some(e.to_string());
-                    break;
-                }
+        match already_have(history, &session.title, session.year, session.season, aired) {
+            Ok(have) => have,
+            Err(message) => {
+                session.history_warning = Some(message);
+                Vec::new()
             }
         }
-        have
     }
 }
 
+pub(crate) fn already_have(
+    history: &history::History,
+    title: &str,
+    year: Option<u16>,
+    season: u32,
+    aired: &[u32],
+) -> std::result::Result<Vec<u32>, String> {
+    let mut have = Vec::new();
+    for &episode in aired {
+        if history
+            .previous_download(MediaKind::Tv, title, year, Some(season), Some(episode))
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            have.push(episode);
+        }
+    }
+    Ok(have)
+}
+
 /// The searches of one season so far.
-struct Searching<'a> {
+pub(super) struct Searching<'a> {
+    attempted: Vec<crate::agent::Attempt>,
+    rules: Vec<crate::agent::StepRecord>,
     app: &'a Usenaut,
     /// The season's request, titled with the show's own name.
     request: Request,
@@ -956,47 +1355,300 @@ struct Searching<'a> {
     pages: Vec<FoundPage>,
     page_of: HashMap<String, usize>,
     /// Rows of every page, before any filter.
-    rows: usize,
+    pub(super) rows: usize,
+    pub(super) dropped: Vec<Dropped>,
+    pub(super) unmapped_kept: usize,
     /// What passed the filter, by episode.
-    by_episode: BTreeMap<u32, Vec<Scored>>,
+    pub(super) by_episode: BTreeMap<u32, Vec<Scored>>,
     /// A banner for each gap query that failed.
     failed: Vec<String>,
+    pub(super) incomplete: bool,
 }
 
-impl Searching<'_> {
+impl<'a> Searching<'a> {
+    pub(super) fn new(
+        app: &'a Usenaut,
+        request: Request,
+        runtime: Option<u32>,
+        season: u32,
+    ) -> Self {
+        Self {
+            attempted: vec![],
+            rules: vec![],
+            app,
+            request,
+            runtime,
+            season,
+            pages: Vec::new(),
+            page_of: HashMap::new(),
+            rows: 0,
+            dropped: Vec::new(),
+            unmapped_kept: 0,
+            by_episode: BTreeMap::new(),
+            failed: Vec::new(),
+            incomplete: false,
+        }
+    }
+
+    fn add_agent_row(&mut self, row: Scored, source: &crate::ladder::RowSource) {
+        let [episode] = row.candidate.parsed.episodes.as_slice() else {
+            return;
+        };
+        let hash = row.candidate.row.hash.clone();
+        let at = self
+            .pages
+            .iter()
+            .position(|page| {
+                page.query == source.query
+                    && page.scene_episode == source.scene_episode
+                    && page.page.page == source.page.page
+            })
+            .unwrap_or_else(|| {
+                self.pages.push(FoundPage {
+                    query: source.query.clone(),
+                    scene_episode: source.scene_episode,
+                    page: (*source.page).clone(),
+                    only: None,
+                });
+                self.pages.len() - 1
+            });
+        self.rows += 1;
+        self.page_of.insert(hash, at);
+        self.by_episode.entry(*episode).or_default().push(row);
+    }
+
     /// Run `query`, rank what it found, and add the rows of the season (or of the episode
     /// `only`) to `by_episode`.
-    async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
+    pub(super) async fn run(&mut self, query: &str, only: Option<u32>) -> Result<()> {
+        self.attempted.push(crate::agent::Attempt {
+            query: query.to_owned(),
+            file_type: FileType::Video,
+        });
+        let pages = match self.fetch_pages(query).await {
+            Ok(page) => page,
+            Err(error) => {
+                self.rules.push(crate::agent::StepRecord {
+                    rule: Some("episode search".into()),
+                    query: Some(query.to_owned()),
+                    attempts: self.attempted.last().cloned().into_iter().collect(),
+                    failed: true,
+                    ..Default::default()
+                });
+                return Err(error);
+            }
+        };
+        self.add_pages(query, false, only, pages, false);
+        Ok(())
+    }
+
+    pub(super) fn reuse_page(&mut self, source: &crate::ladder::RowSource, only: Option<u32>) {
+        self.add_pages(
+            &source.query,
+            source.scene_episode,
+            only,
+            vec![(*source.page).clone()],
+            true,
+        );
+    }
+
+    fn add_pages(
+        &mut self,
+        query: &str,
+        scene_episode: bool,
+        only: Option<u32>,
+        pages: Vec<SearchPage>,
+        retained: bool,
+    ) {
         let app = self.app;
-        let page = search_all(
-            &*app.deps.search,
-            &SearchQuery::new(query.to_owned(), FileType::Video),
-            SEARCH_PAGES,
-        )
-        .await?;
-        self.rows += page.rows.len();
+        let raw = pages
+            .iter()
+            .flat_map(|page| page.rows.iter().cloned())
+            .collect::<Vec<_>>();
+        self.rows += raw.len();
         let ranking = rank_for_episode(
-            &page.rows,
+            &raw,
             &self.request,
             &app.prefs,
             &app.config.behaviour,
             self.runtime,
         );
-        let at = self.pages.len();
+        if retained
+            && !ranking.candidates.iter().any(|row| {
+                row.candidate.parsed.season == Some(self.season)
+                    && matches!(row.candidate.parsed.episodes.as_slice(), [_])
+            })
+        {
+            self.dropped.extend(ranking.dropped);
+            return;
+        }
+        let bar = crate::rank::effective_bar(app.bar, &self.request, &app.prefs);
+        let meets_bar = ranking
+            .candidates
+            .iter()
+            .any(|row| crate::rank::grade(&row.candidate, &app.prefs, self.runtime).meets(bar));
+        self.rules.push(crate::agent::initial_step(
+            query,
+            FileType::Video,
+            raw.len(),
+            &ranking,
+            meets_bar,
+        ));
+        let mut origins = HashMap::new();
+        for page in pages {
+            let at = self.pages.len();
+            for row in &page.rows {
+                origins.entry(row.hash.clone()).or_insert(at);
+            }
+            self.pages.push(FoundPage {
+                scene_episode,
+                query: query.to_owned(),
+                page,
+                only,
+            });
+        }
+        self.dropped.extend(ranking.dropped);
         for scored in ranking.candidates {
             let parsed = &scored.candidate.parsed;
             let [episode] = parsed.episodes.as_slice() else {
+                self.unmapped_kept += 1;
                 continue;
             };
             if parsed.season == Some(self.season) && only.is_none_or(|n| n == *episode) {
-                self.page_of.insert(scored.candidate.row.hash.clone(), at);
-                self.by_episode.entry(*episode).or_default().push(scored);
+                let hash = &scored.candidate.row.hash;
+                if let Some(at) = origins.get(hash)
+                    && let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.page_of.entry(hash.clone())
+                {
+                    entry.insert(*at);
+                    self.by_episode.entry(*episode).or_default().push(scored);
+                }
             }
         }
-        self.pages.push(FoundPage {
-            query: query.to_owned(),
-            page,
-        });
-        Ok(())
+    }
+
+    async fn fetch_pages(&mut self, query: &str) -> Result<Vec<SearchPage>> {
+        let request = SearchQuery::new(query, FileType::Video);
+        let (pages, complete) =
+            crate::easynews::search_window(&*self.app.deps.search, &request, SEARCH_PAGES).await?;
+        self.incomplete |= !complete;
+        Ok(pages)
+    }
+
+    pub(super) fn snapshot(self, series: &super::SeriesSession, aired: Vec<u32>) -> SeasonSession {
+        let details = self
+            .by_episode
+            .values()
+            .flatten()
+            .map(|row| {
+                (
+                    row.candidate.row.hash.clone(),
+                    (row.score, choice::breakdown(row)),
+                )
+            })
+            .collect();
+        SeasonSession {
+            agent_steps: Vec::new(),
+            agent_rules: Vec::new(),
+            agent_banner: None,
+            agent_provenance: HashMap::new(),
+            agent_other_seasons: BTreeMap::new(),
+            agent_other_sources: HashMap::new(),
+            plan_advice: None,
+            rules_margin: None,
+            bar: series.bar(),
+            plans: Vec::new(),
+            searches: self.attempted.len(),
+            banners: Vec::new(),
+            ignored_clause: None,
+            history_warning: None,
+            failure: None,
+            reading_reason: Some(series.reason.clone()),
+            text: series.text.clone(),
+            title: series.show.name.clone(),
+            year: series.show.premiered_year,
+            season: self.season,
+            aired,
+            show: Some(series.show.clone()),
+            rows_by_episode: self.by_episode,
+            auth: Authorisation::Asked,
+            pages: self.pages,
+            page_of: self.page_of,
+            details,
+            also_throwaway: BTreeSet::new(),
+            incomplete: self.incomplete,
+        }
     }
 }
+
+/// Advice for the close run, indexed in the resulting display order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanAdvice {
+    pub reasons: Vec<(usize, String)>,
+    pub source: AdviceSource,
+    pub run_len: usize,
+}
+
+impl PlanAdvice {
+    pub fn reason(&self, index: usize) -> Option<&str> {
+        self.reasons
+            .iter()
+            .find_map(|(rank, reason)| (*rank == index).then_some(reason.as_str()))
+    }
+}
+
+/// The initial run in the same tier and strictly within the leading plan's score margin.
+pub fn close_plans(plans: &[SeasonPlan], margin: f64, max: usize) -> std::ops::Range<usize> {
+    let Some(first) = plans.first() else {
+        return 0..0;
+    };
+    let count = plans
+        .iter()
+        .take(max)
+        .take_while(|p| {
+            p.tier == first.tier && (p.mean_score() - first.mean_score()).abs() < margin
+        })
+        .count();
+    0..count
+}
+
+/// Order only the close run. A partial answer leaves unnamed plans in their rules order.
+pub async fn advised_plans(
+    llm: Option<&dyn LlmClient>,
+    mut plans: Vec<SeasonPlan>,
+    behaviour: &crate::config::BehaviourConfig,
+    prefs: &super::VideoPrefs,
+    bar: super::Bar,
+) -> (Vec<SeasonPlan>, Option<PlanAdvice>) {
+    let run = close_plans(&plans, behaviour.clear_winner_margin, behaviour.max_choices);
+    let run_len = run.len();
+    let Some(llm) = llm.filter(|_| run_len >= 2) else {
+        return (plans, None);
+    };
+    let advice = match order_plans(llm, &plans[run.clone()], prefs, bar).await {
+        Ok(answer) => {
+            let mut priority = vec![usize::MAX; run_len];
+            let mut reasons = Vec::with_capacity(answer.len());
+            for (rank, (original, reason)) in answer.into_iter().enumerate() {
+                priority[original] = rank;
+                reasons.push((rank, reason));
+            }
+            let mut ordered: Vec<_> = plans.drain(run).enumerate().collect();
+            ordered.sort_by_key(|(original, _)| priority[*original]);
+            plans.splice(0..0, ordered.into_iter().map(|(_, plan)| plan));
+            PlanAdvice {
+                reasons,
+                source: AdviceSource::Llm,
+                run_len,
+            }
+        }
+        Err(reason) => PlanAdvice {
+            reasons: Vec::new(),
+            source: AdviceSource::RulesOnly(reason),
+            run_len,
+        },
+    };
+    (plans, Some(advice))
+}
+
+#[cfg(test)]
+pub(super) mod fd10;

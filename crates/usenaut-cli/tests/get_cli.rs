@@ -3,6 +3,8 @@
 //! `rawSize` is divided by 1000 so a body can be served, which moves rows across the size
 //! bands: these tests check what `get` does, not which row the ranking puts first.
 
+mod support;
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::Cursor;
@@ -231,6 +233,7 @@ fn run_setup(
                         Some("did_you_mean") => Some(serde_json::json!({"titles": ["dune part two"]})),
                         // A bare name in the results (the avi) makes the ladder ask to read it.
                         Some("name_rescue") => Some(serde_json::json!({"names": []})),
+                        Some("next_move") => Some(serde_json::json!({"move":"stop","reason":"fixture ends here","question":"","options":[]})),
                         _ => None,
                     };
                     match canned {
@@ -303,6 +306,13 @@ fn run_setup(
             .await;
     });
 
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/search/shows"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+    });
     let llm_url = match &setup.llm {
         Llm::Serves { .. } => format!("{uri}/v1"),
         Llm::Off | Llm::Closed => {
@@ -331,9 +341,9 @@ fn run_setup(
                 format!("movies = \"{}\"\n", movies.display())
             }
         ) + &if setup.tmdb {
-            format!("\n[metadata]\ntmdb_base_url = \"{uri}/3\"\n")
+            format!("\n[metadata]\ntvmaze_base_url = \"{uri}\"\ntmdb_base_url = \"{uri}/3\"\n")
         } else {
-            String::new()
+            format!("\n[metadata]\ntvmaze_base_url = \"{uri}\"\n")
         },
     )?;
     if let Some(prefs) = setup.prefs {
@@ -371,6 +381,8 @@ fn run_setup(
             terminals: usenaut_cli::Terminals {
                 input: tty,
                 output: setup.output_is_tty,
+                error: false,
+                error_columns: || None,
                 screen,
             },
             out: &mut out,
@@ -535,7 +547,10 @@ fn run_delegates_with_empty_non_terminal_input() -> TestResult {
     std::fs::create_dir_all(cfg.path().join("usenaut"))?;
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
-        format!("[easynews]\nbase_url = \"{}\"\n", server.uri()),
+        format!(
+            "[easynews]\nbase_url = \"{0}\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n",
+            server.uri()
+        ),
     )?;
     let xdg = cfg.path().to_string_lossy().into_owned();
     let env = move |k: &str| match k {
@@ -1155,7 +1170,7 @@ mod interrupt {
         std::fs::write(
             cfg.path().join("usenaut/config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{uri}\"\n[downloads]\nmovies = \"{}\"\n",
+                "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n[downloads]\nmovies = \"{}\"\n",
                 movies.display()
             ),
         )?;
@@ -1186,6 +1201,8 @@ mod interrupt {
                 terminals: Terminals {
                     input: false,
                     output: false,
+                    error: false,
+                    error_columns: || None,
                     screen: false,
                 },
                 out: &mut out,
@@ -1761,7 +1778,7 @@ fn llm_run(llm: Llm, args: &[&str], input: &str, tty: bool) -> Result<Outcome, B
     run_setup(&setup, args, input, tty)
 }
 
-const ASKING: &str = "asking the LLM…";
+const READING: &str = "inkling · reading the request…";
 
 /// Under `--scale 1000` ildragonero2 (37) is `c1` and Kebab (31) is `c2`: the one near-tie.
 fn kebab_first() -> serde_json::Value {
@@ -1778,6 +1795,33 @@ fn saved_bytes(o: &Outcome) -> Result<u64, Box<dyn Error>> {
 }
 
 #[test]
+fn get_names_the_request_job_on_stderr_when_the_model_answers() -> TestResult {
+    let llm = Llm::Serves {
+        request: Some(serde_json::json!({
+            "kind": "Movie", "title": "dune part two", "latest_season": false,
+            "overrides": {"exclude_resolutions": ["2160p"], "max_resolution": null, "max_size_gb": null}
+        })),
+        advice: None,
+    };
+    let o = llm_run(
+        llm,
+        &["get", "dune part two but not 4k", "--pick", "1"],
+        "",
+        false,
+    )?;
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.llm_requests >= 1);
+    assert_eq!(
+        o.err.lines().filter(|line| *line == READING).count(),
+        1,
+        "{}",
+        o.err
+    );
+    assert!(!o.err.contains("asking the LLM"));
+    Ok(())
+}
+
+#[test]
 fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() -> TestResult {
     let o = llm_run(
         Llm::Closed,
@@ -1787,18 +1831,23 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
     )?;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(
-        o.out.lines().next(),
+        o.out.lines().nth(1),
         Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")"),
         "{}",
         o.out
     );
     assert_eq!(
-        o.err.lines().filter(|l| *l == ASKING).count(),
+        o.err
+            .lines()
+            .filter(|l| l.starts_with("inkling · "))
+            .count(),
         1,
         "a down LLM costs one call: {}",
         o.err
     );
-    assert!(!o.out.contains(ASKING));
+    assert!(o.err.contains(READING), "{}", o.err);
+    assert!(!o.err.contains("asking the LLM"));
+    assert!(!o.out.contains("inkling · "));
     assert!(
         !o.out.contains("LLM:"),
         "no reason without advice: {}",
@@ -1821,8 +1870,12 @@ fn with_the_llm_unreachable_the_banner_leads_stdout_and_asking_goes_to_stderr() 
 /// The first line of `out` that is not a banner. With no TMDB key, a movie's banners open with
 /// `metadata unavailable`.
 fn first_row_line(out: &str) -> Option<&str> {
-    out.lines()
-        .find(|l| !l.starts_with("metadata unavailable") && !l.starts_with("step "))
+    out.lines().find(|l| {
+        !l.starts_with("read as")
+            && !l.starts_with("metadata unavailable")
+            && !l.starts_with("inkling ")
+            && !l.starts_with("step ")
+    })
 }
 
 #[test]
@@ -1834,8 +1887,12 @@ fn a_valid_reorder_prints_each_reason_under_its_row_and_downloads_the_advised_fi
     };
     let o = llm_run(llm, &["get", "dune part two", "--pick", "1"], "", false)?;
     assert_eq!(o.code, 0, "{}", o.err);
-    assert_eq!(o.llm_requests, 2, "the name rescue, then the advice");
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert_eq!(o.llm_requests, 3, "the name rescue, next move and advice");
+    assert!(
+        o.err.contains("inkling · ranking 2 close releases…"),
+        "{}",
+        o.err
+    );
     let lines: Vec<&str> = o.out.lines().collect();
     let at = |needle: &str| lines.iter().position(|l| l.contains(needle));
     let kebab = at("MAX.WEB-DL").ok_or("no Kebab row")?;
@@ -1881,7 +1938,7 @@ fn the_plain_prompt_prints_a_flagged_rows_suspicion_under_that_row_only() -> Tes
 }
 
 #[test]
-fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResult {
+fn no_llm_reports_the_fallback_without_making_a_request() -> TestResult {
     let llm = Llm::Serves {
         request: None,
         advice: Some(kebab_first()),
@@ -1894,9 +1951,17 @@ fn no_llm_makes_no_request_and_prints_no_banner_and_no_asking_line() -> TestResu
     )?;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(o.llm_requests, 0);
+    assert_eq!(
+        o.out
+            .matches("inkling unavailable: showing what the rules found")
+            .count(),
+        1,
+        "{}",
+        o.out
+    );
     assert!(!o.out.contains("LLM"), "{}", o.out);
     assert!(
-        !o.err.contains("LLM") && !o.err.contains(ASKING),
+        !o.err.contains("LLM") && !o.err.contains("inkling · "),
         "{}",
         o.err
     );
@@ -1921,7 +1986,7 @@ fn no_llm_still_reports_a_clause_the_rules_left_out_on_stderr() -> TestResult {
         o.err
     );
     assert!(!o.out.contains("LLM offline"), "{}", o.out);
-    assert!(!o.err.contains(ASKING));
+    assert!(!o.err.contains("inkling · "));
     Ok(())
 }
 
@@ -1969,6 +2034,11 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
     };
     let o = llm_run(llm, &["get", "dune part two"], "r nothing huge\ns\n", true)?;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.err.contains("inkling · reading your change…"),
+        "{}",
+        o.err
+    );
     // At a real terminal the user's Enter ends the prompt line; the scripted input does not.
     let out = o.out.replace("s to skip: ", "s to skip: \n");
     assert!(
@@ -1978,8 +2048,8 @@ fn a_refine_the_regex_cannot_read_goes_to_the_llm_and_its_notes_are_printed() ->
         o.out
     );
     assert_eq!(
-        o.llm_requests, 4,
-        "the name rescue, advice, the Refine parse, advice again"
+        o.llm_requests, 5,
+        "the name rescue, next move, advice, the Refine parse, advice again"
     );
     assert_eq!(o.out.matches("      LLM: B reason").count(), 2, "{}", o.out);
     assert!(o.out.ends_with("skipped\n"), "{}", o.out);
@@ -1998,6 +2068,7 @@ mod season {
         err: String,
         tv: PathBuf,
         dl_requests: usize,
+        llm_schemas: Vec<String>,
         _tmp: tempfile::TempDir,
     }
 
@@ -2043,14 +2114,16 @@ mod season {
         Ok(json.to_string())
     }
 
-    fn tvmaze_file(name: String) -> ResponseTemplate {
-        match std::fs::read(docs(&format!("get/fixtures/tvmaze/{name}"))) {
-            Ok(bytes) => ResponseTemplate::new(200).set_body_raw(bytes, "application/json"),
-            Err(_) => ResponseTemplate::new(404),
-        }
+    fn run(args: &[&str], input: &str, tty: bool) -> Result<Run, Box<dyn Error>> {
+        run_with_model(args, input, tty, false)
     }
 
-    fn run(args: &[&str], input: &str, tty: bool) -> Result<Run, Box<dyn Error>> {
+    fn run_with_model(
+        args: &[&str],
+        input: &str,
+        tty: bool,
+        model: bool,
+    ) -> Result<Run, Box<dyn Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let server = rt.block_on(MockServer::start());
         let uri = server.uri();
@@ -2087,28 +2160,28 @@ mod season {
                 })
                 .mount(&server)
                 .await;
-            // TVmaze, by slug, from the recorded captures.
-            Mock::given(method("GET"))
-                .and(path("/search/shows"))
-                .respond_with(|r: &Request| {
-                    let q = r
-                        .url
-                        .query_pairs()
-                        .find(|(k, _)| k == "q")
-                        .map(|(_, v)| v.trim().to_lowercase().replace(' ', "-"))
-                        .unwrap_or_default();
-                    tvmaze_file(format!("search-{q}.json"))
-                })
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .and(path_regex(r"^/shows/\d+/episodes$"))
-                .respond_with(|r: &Request| {
-                    let id = r.url.path().split('/').nth(2).unwrap_or("");
-                    tvmaze_file(format!("show-{id}-episodes.json"))
-                })
-                .mount(&server)
-                .await;
+            crate::support::mount_tvmaze(&server).await;
+            if model {
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(|request: &Request| {
+                        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+                        let answer = match body["response_format"]["json_schema"]["name"].as_str() {
+                            Some("request") => serde_json::json!({"kind":"season","title":"the bear","season":2}),
+                            Some("poster_names") => serde_json::json!({"throwaway":[]}),
+                            Some("next_move") => serde_json::json!({"move":"stop","reason":"fixture ends here","question":"","options":[]}),
+                            Some("plan_order") => serde_json::json!({"order":[
+                                {"id":"p2","reason":"canned: ivy\r\n\u{1b}\u{202e}"},
+                                {"id":"p1","reason":"canned: kontrast"}
+                            ]}),
+                            _ => return ResponseTemplate::new(404),
+                        };
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "choices": [{"finish_reason": "stop", "message": {"content": answer.to_string()}}]
+                        }))
+                    })
+                    .mount(&server).await;
+            }
             Mock::given(method("GET"))
                 .and(path_regex("^/dl/"))
                 .respond_with(move |r: &Request| {
@@ -2146,7 +2219,11 @@ mod season {
                 .await;
         });
         let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let llm_url = format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port());
+        let llm_url = if model {
+            format!("{uri}/v1")
+        } else {
+            format!("http://127.0.0.1:{}/v1", closed.local_addr()?.port())
+        };
         let cfg = tempfile::tempdir()?;
         let tv = cfg.path().join("tv");
         std::fs::create_dir_all(cfg.path().join("usenaut"))?;
@@ -2171,7 +2248,9 @@ mod season {
             _ => None,
         };
         let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        args.push("--no-llm".to_owned());
+        if !model {
+            args.push("--no-llm".to_owned());
+        }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut stdin = Cursor::new(input.as_bytes().to_vec());
         let code = usenaut_cli::run_with_terminals(
@@ -2182,6 +2261,16 @@ mod season {
             .iter()
             .filter(|r| r.url.path().starts_with("/dl/"))
             .count();
+        let llm_schemas = received
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|v| {
+                v["response_format"]["json_schema"]["name"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
         drop(server);
         drop(rt);
         Ok(Run {
@@ -2190,8 +2279,45 @@ mod season {
             err: String::from_utf8(err)?,
             tv,
             dl_requests,
+            llm_schemas,
             _tmp: cfg,
         })
+    }
+
+    #[test]
+    fn close_season_plans_and_reasons_follow_the_model_in_all_plain_paths() -> TestResult {
+        for args in [
+            &["get", "--plain", "the bear s02"][..],
+            &["--list", "the bear s02"][..],
+            &["search", "the bear s02"][..],
+        ] {
+            let r = run_with_model(args, "s\n", true, true)?;
+            assert_eq!(r.code, 0, "{args:?}\n{}\n{}", r.out, r.err);
+            assert!(r.out.contains("inkling ordered 2 close plans"), "{}", r.out);
+            let rows: Vec<_> = r.out.lines().collect();
+            for (row, reason) in [
+                ("1  10/10 from ivy", "canned: ivy"),
+                ("2  10/10 from kontrast", "canned: kontrast"),
+            ] {
+                let at = rows
+                    .iter()
+                    .position(|l| l.trim_start().starts_with(row))
+                    .ok_or_else(|| r.out.clone())?;
+                assert!(
+                    rows[at + 1].starts_with(&format!("  inkling: {reason}")),
+                    "{}",
+                    r.out
+                );
+            }
+            assert!(!r.out.contains(['\u{1b}', '\u{202e}', '\r']), "{}", r.out);
+            assert_eq!(r.dl_requests, 0);
+            assert_eq!(
+                r.llm_schemas.iter().filter(|s| *s == "plan_order").count(),
+                1
+            );
+            assert!(!r.llm_schemas.iter().any(|s| s == "request"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2548,7 +2674,7 @@ fn run_archive_with(
         cfg.path().join("usenaut/config.toml"),
         format!(
             "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
-             [downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n{extra}",
+             [metadata]\ntvmaze_base_url = \"{uri}\"\n[downloads]\ntv = \"{}/tv\"\nmovies = \"{}\"\n{extra}",
             closed.local_addr()?.port(),
             cfg.path().display(),
             movies.display()
@@ -2888,7 +3014,7 @@ mod ladder {
             cfg.path().join("usenaut/config.toml"),
             format!(
                 "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
-                 [metadata]\ntmdb_base_url = \"{uri}/3\"\n[downloads]\nmovies = \"{d}/movies\"\n\
+                 [metadata]\ntmdb_base_url = \"{uri}/3\"\ntvmaze_base_url = \"{uri}\"\n[downloads]\nmovies = \"{d}/movies\"\n\
                  tv = \"{d}/tv\"\n{extra}",
                 d = cfg.path().display()
             ),
@@ -3278,7 +3404,7 @@ mod shortlist_view {
         std::fs::write(
             dir.join("config.toml"),
             format!(
-                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
+                "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{0}/v1\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n[downloads]\ntv = \"{1}/tv\"\nmovies = \"{1}/m\"\n{margin}",
                 server.uri(),
                 cfg.path().display()
             ),

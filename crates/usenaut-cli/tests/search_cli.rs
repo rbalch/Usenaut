@@ -1,5 +1,7 @@
 //! Acceptance tests for G-01: `usenaut search`, driving `run` in-process against wiremock.
 
+mod support;
+
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -50,6 +52,7 @@ fn run_search_with(
     let rt = tokio::runtime::Runtime::new()?;
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        support::mount_tvmaze(&server).await;
         Mock::given(method("GET"))
             .and(path("/2.0/search/solr-search/advanced"))
             .respond_with(ResponseTemplate::new(status).set_body_raw(body, "text/html"))
@@ -62,8 +65,8 @@ fn run_search_with(
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n{extra_config}",
-            server.uri()
+            "[easynews]\nbase_url = \"{uri}\"\n[metadata]\ntvmaze_base_url = \"{uri}\"\n{extra_config}",
+            uri = server.uri()
         ),
     )?;
     if let Some(prefs) = video_prefs {
@@ -129,12 +132,29 @@ fn search_with_no_results_says_so() -> TestResult {
         &["search", "nothing", "like", "this"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     // A movie search says what it tried: the step line comes first, then the verdict.
     assert_eq!(o.out.lines().last(), Some("no results"), "{}", o.out);
     assert!(
-        o.out.lines().filter(|l| !l.starts_with("step ")).count() == 1,
+        o.out
+            .lines()
+            .skip(1)
+            .filter(|l| !l.starts_with("step "))
+            .count()
+            == 2,
         "{}",
         o.out
+    );
+    assert!(
+        o.out
+            .ends_with("inkling unavailable: showing what the rules found\nno results\n")
     );
     Ok(())
 }
@@ -441,19 +461,18 @@ fn the_users_prefs_file_drives_the_ranking() -> TestResult {
 }
 
 #[test]
-fn a_season_request_ranks_the_season_and_a_bad_prefs_file_is_one_error_line() -> TestResult {
+fn a_season_request_lists_plans_and_a_bad_prefs_file_is_one_error_line() -> TestResult {
     let o = run_search(
         200,
         fixture("season-babylon5-s05-p1.json")?,
         &["search", "babylon 5 s05"],
     )?;
     assert_eq!(o.code, 0, "stderr: {}", o.err);
-    let rows = ranked_rows(&o.out);
-    assert!(!rows.is_empty(), "{}", o.out);
-    assert!(rows.iter().all(|r| r.contains("S05")), "{}", o.out);
     assert!(
-        rows.iter().any(|r| r.contains("RARBG")),
-        "the S05 pack: {}",
+        o.out
+            .lines()
+            .any(|line| line.starts_with("  1  22/22 from ")),
+        "{}",
         o.out
     );
     let bad = run_search_with(
@@ -484,7 +503,7 @@ fn ranked_rows_show_the_merged_resolution_like_why_does() -> TestResult {
 
 // ---- G-07: the LLM as an adviser ----
 
-const ASKING: &str = "asking the LLM…";
+const READING: &str = "inkling · reading the request…";
 
 /// What the `[llm]` of a run is.
 enum Llm {
@@ -557,7 +576,7 @@ fn run_search_llm(
     std::fs::write(
         cfg.path().join("usenaut/config.toml"),
         format!(
-            "[easynews]\nbase_url = \"{}\"\n[llm]\nbase_url = \"{llm_url}\"\n{extra_config}",
+            "[easynews]\nbase_url = \"{0}\"\n[llm]\nbase_url = \"{llm_url}\"\n[metadata]\ntvmaze_base_url = \"{0}\"\n{extra_config}",
             server.uri()
         ),
     )?;
@@ -618,7 +637,7 @@ fn an_llm_that_read_the_clause_drops_the_rows_it_excludes_and_the_clause_is_neve
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
     assert_eq!(got.queries, ["dune part two"]);
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(o.err.contains(READING), "{}", o.err);
     assert!(!o.out.contains("LLM offline"));
     let (ranked, dropped) = o.out.split_once("dropped:").ok_or("no dropped section")?;
     assert!(!ranked.contains("Kebab"), "{}", o.out);
@@ -644,10 +663,27 @@ fn near_ties_show_the_llms_reason_under_each_advised_row_in_its_order() -> TestR
     let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     assert_eq!(got.llm_requests, 1);
-    assert!(o.err.contains(ASKING), "{}", o.err);
+    assert!(
+        o.err.contains("inkling · ranking 2 close releases…"),
+        "{}",
+        o.err
+    );
     // Step 1's line comes before the rows; the rows and their reasons follow it.
-    let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("step "))
+        .collect();
     assert!(lines[0].contains("ildragonero2"), "{}", o.out);
     assert_eq!(lines[1], "      LLM: B reason");
     assert!(lines[2].contains("Kebab"), "{}", o.out);
@@ -676,7 +712,20 @@ fn a_flagged_near_tie_shows_its_suspicion_under_that_row_only_and_sinks_below_th
     let got = run_search_llm(llm, &["search", "dune part two"], cfg)?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
-    let lines: Vec<&str> = o.out.lines().filter(|l| !l.starts_with("step ")).collect();
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("step "))
+        .collect();
     assert!(lines[0].contains("ildragonero2"), "{}", o.out);
     assert_eq!(lines[1], "      LLM: B reason");
     assert!(lines[2].contains("Kebab"), "{}", o.out);
@@ -693,10 +742,11 @@ fn a_flagged_near_tie_shows_its_suspicion_under_that_row_only_and_sinks_below_th
     Ok(())
 }
 
+// governance: enforces DEC-1
 #[test]
-fn why_prints_a_flag_reason_with_its_control_characters_replaced() -> TestResult {
+fn control_why_cleans_the_model_flag_in_the_score_detail() -> TestResult {
     let advice = serde_json::json!({"picks": [
-        {"id": "c1", "reason": "A reason", "suspicious": "fake \u{1b}[31m inside"},
+        {"id": "c1", "reason": "A reason", "suspicious": "fake \u{1b}[31m inside\u{202e} here"},
         {"id": "c2", "reason": "B reason", "suspicious": null}
     ]});
     let llm = Llm::Serves {
@@ -708,11 +758,11 @@ fn why_prints_a_flag_reason_with_its_control_characters_replaced() -> TestResult
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
     assert!(
-        o.out.contains("-15 suspicious fake ?[31m inside"),
-        "{}",
+        o.out.contains("-15 suspicious fake ?[31m inside? here"),
+        "DEC-1: clean model text with printable in cmd/search.rs write_breakdown: {:?}",
         o.out
     );
-    assert!(!o.out.contains('\u{1b}'), "{:?}", o.out);
+    assert!(!o.out.contains(['\u{1b}', '\u{202e}']), "{:?}", o.out);
     Ok(())
 }
 
@@ -721,8 +771,16 @@ fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult 
     let got = run_search_llm(Llm::Closed, &["search", "dune part two but not 4k"], "")?;
     let o = &got.out;
     assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("read as typed")),
+        "{}",
+        o.out
+    );
     assert_eq!(
-        o.out.lines().next(),
+        o.out.lines().nth(1),
         Some("LLM offline: rule-based ranking (ignored: \"but not 4k\")")
     );
     assert_eq!(got.queries, ["dune part two"]);
@@ -736,7 +794,10 @@ fn with_the_llm_down_the_banner_leads_and_the_rule_order_stands() -> TestResult 
         o.out
     );
     assert_eq!(
-        o.err.lines().filter(|l| *l == ASKING).count(),
+        o.err
+            .lines()
+            .filter(|l| l.starts_with("inkling · "))
+            .count(),
         1,
         "{}",
         o.err
@@ -764,7 +825,7 @@ fn no_llm_asks_nothing_and_reports_the_ignored_clause_on_stderr() -> TestResult 
         "{}",
         o.err
     );
-    assert!(!o.out.contains("LLM") && !o.err.contains(ASKING));
+    assert!(!o.out.contains("LLM") && !o.err.contains("inkling · "));
     assert_eq!(got.queries, ["dune part two"]);
     Ok(())
 }
@@ -1199,6 +1260,7 @@ fn run_ladder(
     let hostile = HOSTILE.get();
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        support::mount_tvmaze(&server).await;
         for (query, body) in routes {
             Mock::given(method("GET"))
                 .and(path("/2.0/search/solr-search/advanced"))
@@ -1274,6 +1336,9 @@ fn run_ladder(
                                     "content": "{\"titles\": [\"transformers revenge of the fallen\"]}"}}]}),
                         ),
                         // The bare names of the results are read, and nothing is found in them.
+                        Some("next_move") => ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"move\":\"stop\",\"reason\":\"fixture ends here\",\"question\":\"\",\"options\":[]}"}}]}),
+                        ),
                         Some("name_rescue") => ResponseTemplate::new(200).set_body_json(
                             serde_json::json!({"choices": [{"finish_reason": "stop",
                                 "message": {"role": "assistant", "content": "{\"names\": []}"}}]}),
@@ -1306,7 +1371,7 @@ fn run_ladder(
         cfg.path().join("usenaut/config.toml"),
         format!(
             "[easynews]\nbase_url = \"{uri}\"\n[llm]\nbase_url = \"{llm_url}\"\n\
-             [metadata]\ntmdb_base_url = \"{uri}/3\"\n",
+             [metadata]\ntmdb_base_url = \"{uri}/3\"\ntvmaze_base_url = \"{uri}\"\n",
             uri = server.uri()
         ),
     )?;
@@ -1381,6 +1446,7 @@ fn step_lines(out: &str) -> Vec<&str> {
 fn title_step_lines(out: &str) -> Vec<&str> {
     step_lines(out)
         .into_iter()
+        .filter(|line| !line.contains(" · "))
         .filter(|l| !l.starts_with("step 3 "))
         .collect()
 }
@@ -1553,7 +1619,8 @@ fn with_no_tmdb_key_an_unmet_bar_skips_2b_for_want_of_facts_and_asks_no_llm_for_
             "step 1 \"transformers revenge of the fallen\": 2 candidates, none meets 1080p",
             "step r rescue: read 2 names, 0 changed rank, none meets 1080p",
             "step 2b skipped: no film facts",
-            "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p"
+            "step 3 \"transformers revenge of the fallen\": 0 new, none meets 1080p",
+            "step 1 · stop: fixture ends here"
         ],
         "{}",
         o.out
@@ -1621,6 +1688,13 @@ fn the_llms_phrases_are_searched_and_reported_when_the_bar_is_still_unmet() -> T
             .filter(|s| *s == "title_phrases")
             .count(),
         1
+    );
+    assert_eq!(
+        o.out
+            .lines()
+            .filter(|line| line.starts_with("step 1 ·"))
+            .collect::<Vec<_>>(),
+        ["step 1 · stop: fixture ends here"]
     );
     Ok(())
 }
@@ -1823,6 +1897,13 @@ fn an_unusable_phrase_answer_is_discarded_not_called_offline() -> TestResult {
         o.out
     );
     assert!(!o.out.contains("LLM offline"), "{}", o.out);
+    assert_eq!(
+        o.out
+            .lines()
+            .filter(|line| line.starts_with("step 1 ·"))
+            .collect::<Vec<_>>(),
+        ["step 1 · stop: fixture ends here"]
+    );
     Ok(())
 }
 
@@ -1940,5 +2021,20 @@ fn hostile_titles_and_phrases_reach_search_output_neutralised() -> TestResult {
         "the hostile phrase reached the step line: {}",
         o.out
     );
+    Ok(())
+}
+
+#[test]
+fn both_listing_forms_send_the_confirmed_title_first() -> TestResult {
+    for command in ["search", "--list"] {
+        let got = run_ladder(
+            &rotf_routes()?,
+            Tmdb::Typo,
+            Ladder::Phrases,
+            &[command, "transformers revenge of the falen"],
+        )?;
+        assert_eq!(got.out.code, 0, "{}", got.out.err);
+        assert_eq!(got.queries.first().map(String::as_str), Some(ROTF));
+    }
     Ok(())
 }
