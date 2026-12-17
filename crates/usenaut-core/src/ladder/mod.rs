@@ -53,9 +53,15 @@ pub enum Provenance {
     Rule(String),
     /// A phrase the LLM suggested.
     LlmPhrase(String),
+    Inkling {
+        step: usize,
+        query: String,
+    },
     /// A RAR set: every archive query that found it, in step order, each with whether it came
     /// from an LLM phrase.
-    Archive { queries: Vec<(String, bool)> },
+    Archive {
+        queries: Vec<(String, bool)>,
+    },
 }
 
 impl Provenance {
@@ -66,6 +72,7 @@ impl Provenance {
             | Provenance::TmdbAlternative(q)
             | Provenance::Rule(q)
             | Provenance::LlmPhrase(q) => q,
+            Provenance::Inkling { query, .. } => query,
             Provenance::Archive { queries } => queries.first().map_or("", |(q, _)| q),
         }
     }
@@ -77,6 +84,7 @@ impl Provenance {
             Provenance::TmdbAlternative(_) => "TMDB alternative title",
             Provenance::Rule(_) => "rule",
             Provenance::LlmPhrase(_) => "LLM phrase",
+            Provenance::Inkling { .. } => "inkling",
             Provenance::Archive { .. } => "archive",
         }
     }
@@ -156,6 +164,7 @@ pub enum Step {
 /// signature.
 #[derive(Debug, Clone)] // no PartialEq: SearchPage has none
 pub struct RowSource {
+    pub(crate) scene_episode: bool,
     pub query: String,
     pub file_type: FileType,
     pub page: Arc<SearchPage>,
@@ -166,6 +175,7 @@ pub struct Climb {
     /// Every row found by every step that ran, ranked.
     pub ranking: Ranking,
     pub steps: Vec<StepReport>,
+    pub(crate) rule_steps: Vec<crate::agent::StepRecord>,
     /// What found each row, by the row's hash.
     pub provenance: HashMap<String, Provenance>,
     /// Hashes of ranked rows an LLM phrase found that have no runtime of their own, so the
@@ -214,6 +224,7 @@ pub(crate) struct Pool {
     /// filters, so it never changes which rows are kept.
     rescued: HashMap<String, Rescued>,
     archive_rows: Vec<Row>,
+    archive_hashes: HashSet<String>,
     /// Every archive query run, in order, with whether an LLM phrase made it.
     archive_queries: Vec<(String, bool)>,
     /// The archive queries (indexes into `archive_queries`) that returned a volume, by the
@@ -232,6 +243,32 @@ struct Ranked {
 }
 
 impl Pool {
+    fn add_archive_page(
+        &mut self,
+        source: &RowSource,
+        from_phrase: bool,
+        sources: &mut HashMap<String, RowSource>,
+    ) {
+        let at = self.archive_queries.len();
+        self.archive_queries
+            .push((source.query.clone(), from_phrase));
+        for row in &source.page.rows {
+            let found = self
+                .found_by
+                .entry((row.name.clone(), row.extension.clone(), row.poster.clone()))
+                .or_default();
+            if found.last() != Some(&at) {
+                found.push(at);
+            }
+            if self.archive_hashes.insert(row.hash.clone()) {
+                sources
+                    .entry(row.hash.clone())
+                    .or_insert_with(|| source.clone());
+                self.archive_rows.push(row.clone());
+            }
+        }
+    }
+
     fn rank(
         &self,
         request: &Request,
@@ -421,13 +458,13 @@ pub async fn climb_with(
         pages: pages.max(1),
         pool: Pool::default(),
         seen: HashSet::new(),
-        seen_archive: HashSet::new(),
         groups: HashMap::new(),
         sources: HashMap::new(),
         archive_sources: HashMap::new(),
         ran: Vec::new(),
         ranked_sets: HashSet::new(),
         steps: Vec::new(),
+        rule_steps: Vec::new(),
         page: (1, 1),
         first: None,
         progress,
@@ -480,7 +517,6 @@ struct Climber<'a> {
     /// The hashes of the video rows found.
     seen: HashSet<String>,
     /// The hashes of the archive rows found.
-    seen_archive: HashSet<String>,
     /// The first row of each set of reposts, which keeps the set's provenance.
     groups: HashMap<(String, u64), String>,
     sources: HashMap<String, RowSource>,
@@ -490,6 +526,7 @@ struct Climber<'a> {
     /// The (name, poster) of every set ranked so far.
     ranked_sets: HashSet<(String, String)>,
     steps: Vec<StepReport>,
+    rule_steps: Vec<crate::agent::StepRecord>,
     page: (u32, u32),
     first: Option<RowSource>,
     progress: &'a mut dyn FnMut(&StepReport),
@@ -502,6 +539,11 @@ impl Climber<'_> {
     }
 
     fn skip(&mut self, step: &str, reason: &str) {
+        self.rule_steps.push(crate::agent::StepRecord {
+            rule: Some(format!("title ladder {step}")),
+            skipped: Some(reason.to_owned()),
+            ..Default::default()
+        });
         self.report(StepReport {
             step: step.to_owned(),
             query: None,
@@ -546,6 +588,7 @@ impl Climber<'_> {
             .await?,
         );
         let source = RowSource {
+            scene_episode: false,
             query: text.to_owned(),
             file_type: FileType::Video,
             page: page.clone(),
@@ -602,6 +645,7 @@ impl Climber<'_> {
             })
             .count();
         let new_rows = added.len();
+        self.record_query(step, &source, &ranked);
         self.report(StepReport {
             step: step.to_owned(),
             query: Some(text.to_owned()),
@@ -611,6 +655,47 @@ impl Climber<'_> {
             rescue: None,
         });
         Ok(met)
+    }
+
+    fn record_query(&mut self, step: &str, source: &RowSource, ranked: &Ranked) {
+        let hashes: HashSet<_> = source.page.rows.iter().map(|row| &row.hash).collect();
+        let in_page = |candidate: &Candidate| match &candidate.archive {
+            Some(set) => {
+                source.file_type == FileType::Archive
+                    && set.volumes.iter().any(|row| hashes.contains(&row.hash))
+            }
+            None => source.file_type == FileType::Video && hashes.contains(&candidate.row.hash),
+        };
+        let ranking = Ranking {
+            candidates: ranked
+                .ranking
+                .candidates
+                .iter()
+                .filter(|row| in_page(&row.candidate))
+                .cloned()
+                .collect(),
+            dropped: ranked
+                .ranking
+                .dropped
+                .iter()
+                .filter(|row| in_page(&row.candidate))
+                .cloned()
+                .collect(),
+            clear_winner: false,
+        };
+        let meets_bar = ranking.candidates.iter().any(|row| {
+            !ranked.unchecked.contains(&row.candidate.row.hash)
+                && grade(&row.candidate, self.case.prefs, self.runtime()).meets(self.case.bar)
+        });
+        let mut record = crate::agent::initial_step(
+            &source.query,
+            source.file_type,
+            source.page.rows.len(),
+            &ranking,
+            meets_bar,
+        );
+        record.rule = Some(format!("title ladder {step}"));
+        self.rule_steps.push(record);
     }
 
     /// Step `r`, run when nothing found so far meets the bar: ask the LLM to read the names of
@@ -671,6 +756,15 @@ impl Climber<'_> {
                     && grade(&s.candidate, self.case.prefs, runtime).meets(self.case.bar)
             })
             .count();
+        self.rule_steps.push(crate::agent::StepRecord {
+            rule: Some("read bare release names".into()),
+            found: read,
+            kept: read,
+            best: after.ranking.candidates.first().map(crate::agent::brief),
+            meets_bar: met > 0,
+            reason: format!("{changed} ranking positions changed"),
+            ..Default::default()
+        });
         self.report(StepReport {
             step: "r".to_owned(),
             query: None,
@@ -709,29 +803,13 @@ impl Climber<'_> {
             .await?,
         );
         let source = RowSource {
+            scene_episode: false,
             query: text.to_owned(),
             file_type: FileType::Archive,
             page: page.clone(),
         };
-        let at = self.pool.archive_queries.len();
         self.pool
-            .archive_queries
-            .push((text.to_owned(), from_phrase));
-        for row in &page.rows {
-            let found = self
-                .pool
-                .found_by
-                .entry((row.name.clone(), row.extension.clone(), row.poster.clone()))
-                .or_default();
-            if !found.contains(&at) {
-                found.push(at);
-            }
-            if self.seen_archive.insert(row.hash.clone()) {
-                self.archive_sources
-                    .insert(row.hash.clone(), source.clone());
-                self.pool.archive_rows.push(row.clone());
-            }
-        }
+            .add_archive_page(&source, from_phrase, &mut self.archive_sources);
         let ranked = self.rank();
         let runtime = self.runtime();
         let now: HashSet<(String, String)> = ranked
@@ -760,6 +838,7 @@ impl Climber<'_> {
             .count();
         let new_rows = added.len();
         self.ranked_sets = now;
+        self.record_query("3", &source, &ranked);
         self.report(StepReport {
             step: "3".to_owned(),
             query: Some(text.to_owned()),
@@ -818,6 +897,7 @@ impl Climber<'_> {
         Climb {
             ranking: ranked.ranking,
             steps: self.steps,
+            rule_steps: self.rule_steps,
             provenance,
             unchecked: ranked.unchecked,
             sources,
@@ -836,7 +916,7 @@ fn set_key(set: &ArchiveSet) -> (String, String) {
 
 /// The title words of a query and the year at its end: `transformers 2 2009` is the alias
 /// `transformers 2` of 2009. A query that is nothing but a year keeps it as words.
-fn alias_of(query: &str) -> TitleAlias {
+pub(crate) fn alias_of(query: &str) -> TitleAlias {
     if let Some((words, last)) = query.rsplit_once(' ')
         && is_year(last)
     {
@@ -848,6 +928,133 @@ fn alias_of(query: &str) -> TitleAlias {
     TitleAlias {
         words: query.to_owned(),
         year: None,
+    }
+}
+
+impl Climb {
+    pub(crate) fn absorb_agent(
+        &mut self,
+        dug: &crate::agent::Dug,
+        request: &Request,
+        runtime: Option<u32>,
+        prefs: &VideoPrefs,
+        behaviour: &BehaviourConfig,
+    ) {
+        for source in &dug.archive_pages {
+            self.pool.add_archive_page(source, false, &mut self.sources);
+        }
+        for source in &dug.film_pages {
+            let alias = alias_of(&source.query);
+            for row in &source.page.rows {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.sources.entry(row.hash.clone())
+                {
+                    slot.insert(source.clone());
+                    self.pool.rows.push(row.clone());
+                    self.pool.aliases.insert(row.hash.clone(), alias.clone());
+                }
+            }
+        }
+        let ranked = self.pool.rank(request, runtime, prefs, behaviour);
+        self.ranking = ranked.ranking;
+        self.unchecked = ranked.unchecked;
+        for (hash, origin) in &dug.provenance {
+            self.provenance
+                .entry(hash.clone())
+                .or_insert_with(|| origin.clone());
+            self.pool
+                .provenance
+                .entry(hash.clone())
+                .or_insert_with(|| origin.clone());
+        }
+        for (hash, origin) in ranked.sets {
+            use std::collections::hash_map::Entry;
+            match self.provenance.entry(hash) {
+                Entry::Occupied(mut slot) if matches!(slot.get(), Provenance::Archive { .. }) => {
+                    slot.insert(origin);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(origin);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn remember_posters(&self, facts: &mut crate::agent::Facts) {
+        facts.remember_posters(self.pool.rows.iter().chain(&self.pool.archive_rows));
+    }
+}
+
+pub(crate) fn rank_agent_archives(
+    facts: &mut crate::agent::Facts,
+    dug: &mut crate::agent::Dug,
+    request: &Request,
+    runtime: Option<u32>,
+    behaviour: &BehaviourConfig,
+    step: &mut crate::agent::StepRecord,
+    drops: &mut std::collections::BTreeMap<String, usize>,
+) {
+    let mut pool = facts.archive_pool.take().unwrap_or_default();
+    let mut sources = HashMap::new();
+    // The pool already carries rule volumes. Record the new routes for alias matching and
+    // keep the first source for each new volume.
+    for source in &dug.archive_pages {
+        pool.add_archive_page(source, false, &mut sources);
+    }
+    for (hash, source) in sources {
+        if !facts.seen_hashes.contains(&hash) {
+            dug.remember_source(&hash, &source, step.n);
+        }
+    }
+    pool.rows.extend(
+        dug.film_pages
+            .iter()
+            .flat_map(|source| &source.page.rows)
+            .cloned(),
+    );
+    let offered: HashSet<_> = dug
+        .archive_pages
+        .iter()
+        .flat_map(|source| &source.page.rows)
+        .map(|row| {
+            (
+                row.name.as_str(),
+                row.extension.as_str(),
+                row.poster.as_str(),
+            )
+        })
+        .collect();
+    let ranked = pool.rank(request, runtime, &facts.prefs, behaviour);
+    let touched = |set: &ArchiveSet| {
+        set.volumes.iter().any(|row| {
+            offered.contains(&(
+                row.name.as_str(),
+                row.extension.as_str(),
+                row.poster.as_str(),
+            ))
+        })
+    };
+    for row in ranked.ranking.dropped {
+        if row.candidate.archive.as_ref().is_some_and(touched) {
+            for reason in row.reasons {
+                *drops.entry(reason).or_insert(0) += 1;
+            }
+        }
+    }
+    for row in ranked.ranking.candidates {
+        if !row.candidate.archive.as_ref().is_some_and(touched) {
+            continue;
+        }
+        let hash = &row.candidate.row.hash;
+        if step.best.is_none() {
+            step.best = Some(crate::agent::brief(&row));
+        }
+        step.kept += 1;
+        step.meets_bar |= !ranked.unchecked.contains(hash)
+            && grade(&row.candidate, &facts.prefs, runtime).meets(facts.bar);
+        facts.remember_names(std::slice::from_ref(&row));
+        dug.rows.push(row);
     }
 }
 

@@ -12,7 +12,7 @@ use toml_edit::{Array, Decor, DocumentMut, Item, Table, Value};
 
 use crate::config::{BehaviourConfig, Config, OnClearWinner, describe_toml_error};
 use crate::error::Error;
-use crate::llm::LlmClient;
+use crate::llm::{Job, LlmClient};
 use crate::prefs::{MusicPrefs, VideoPrefs};
 
 /// The shipped example video prefs: where a missing `prefs/video.toml` starts.
@@ -280,6 +280,12 @@ fn editable_values(config_dir: &Path) -> Vec<(String, Value)> {
             .into(),
     ));
     keys.push((
+        "behaviour.max_agent_steps".to_owned(),
+        i64::try_from(behaviour.max_agent_steps)
+            .unwrap_or(i64::MAX)
+            .into(),
+    ));
+    keys.push((
         "behaviour.clear_winner_margin".to_owned(),
         behaviour.clear_winner_margin.into(),
     ));
@@ -341,7 +347,13 @@ pub async fn from_text(
     let keys = editable_values(config_dir);
     let (system, user) = edit_prompts(&keys, text);
     let answer = llm
-        .chat_json(&system, &user, PREFS_EDIT, &prefs_edit_schema())
+        .chat_json(
+            &Job::SuggestPreference,
+            &system,
+            &user,
+            PREFS_EDIT,
+            &prefs_edit_schema(),
+        )
         .await
         .map_err(|_| EditError::LlmUnavailable)?;
     let answer: WireAnswer =

@@ -309,7 +309,7 @@ fn sentence(
             code: 1,
         })?
         .llm;
-    let (llm, ask) = llm::client(&config, false);
+    let (llm, ask) = llm::client(&config, false, terminals.error_width());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

@@ -170,8 +170,17 @@ pub struct MovieMatch {
     pub tmdb_id: u32,
     pub title: String,
     pub year: Option<u16>,
+    pub released: bool,
     pub popularity: f64,
     pub runtime_mins: Option<u32>,
+}
+
+impl MovieMatch {
+    /// The first released exact title in provider rank order.
+    pub(crate) fn released_title_index(hits: &[Self], normalised_title: &str) -> Option<usize> {
+        hits.iter()
+            .position(|hit| hit.released && normalise_title(&hit.title, true) == normalised_title)
+    }
 }
 
 /// A title a film is known by in one country.
@@ -220,6 +229,9 @@ pub trait MetadataProvider: Send + Sync {
     /// Seasons with at least one aired episode, ascending.
     async fn seasons(&self, show_id: u32) -> Result<Vec<u32>>;
     async fn latest_aired_season(&self, show_id: u32) -> Result<Option<u32>>;
+    async fn other_names(&self, _show_id: u32, _name: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// Films matching `title`, best first. `Ok(None)`: this provider does not look up movies.
     /// `Ok(Some(vec![]))`: not found. `Err(_)`: unavailable.
     async fn find_movie(
@@ -280,6 +292,10 @@ impl MetadataProvider for Providers {
         self.tvmaze.latest_aired_season(show_id).await
     }
 
+    async fn other_names(&self, show_id: u32, name: &str) -> Result<Vec<String>> {
+        self.tvmaze.other_names(show_id, name).await
+    }
+
     async fn find_movie(&self, title: &str, year: Option<u16>) -> Result<Option<Vec<MovieMatch>>> {
         match &self.tmdb {
             Some(tmdb) => tmdb.find_movie(title, year).await,
@@ -303,3 +319,55 @@ fn no_tmdb_key() -> Error {
 
 /// Shown when TVmaze could not be asked or knew no such show.
 pub const METADATA_UNAVAILABLE_BANNER: &str = "metadata unavailable: names from the request";
+
+#[cfg(test)]
+mod fd10 {
+    use super::{Episode, MetadataProvider, Providers, ShowMatch, SystemCalendar, Tvmaze};
+    use crate::error::Result;
+    use std::sync::Arc;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct WithoutAliases;
+
+    #[async_trait::async_trait]
+    impl MetadataProvider for WithoutAliases {
+        async fn find_show(&self, _: &str, _: Option<u16>) -> Result<Vec<ShowMatch>> {
+            Ok(Vec::new())
+        }
+        async fn episodes(&self, _: u32, _: u32) -> Result<Vec<Episode>> {
+            Ok(Vec::new())
+        }
+        async fn seasons(&self, _: u32) -> Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+        async fn latest_aired_season(&self, _: u32) -> Result<Option<u32>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_without_alias_support_returns_no_names() -> Result<()> {
+        assert!(WithoutAliases.other_names(475, "Sample").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn providers_forward_alias_requests_to_tvmaze() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(path("/shows/475/akas"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "First Alias"},
+                {"name": "Second Alias"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let providers = Providers::new(Tvmaze::new(&server.uri(), Arc::new(SystemCalendar))?, None);
+        assert_eq!(
+            providers.other_names(475, "Sample").await?,
+            ["First Alias", "Second Alias"]
+        );
+        Ok(())
+    }
+}

@@ -9,6 +9,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use usenaut_core::llm::Job;
 
 use async_trait::async_trait;
 use fake_llm::FakeLlm;
@@ -20,8 +21,8 @@ use usenaut_core::error::{Error as CoreError, Result as CoreResult};
 use usenaut_core::get::{Action, Authorisation, Deps, Session, Usenaut};
 use usenaut_core::llm::jobs::{Rescued, rescue_names};
 use usenaut_core::llm::{
-    Advice, AdviceSource, LlmClient, OnCall, OpenAiCompatible, RulesOnlyReason, Tripping,
-    Unreachable, advise, banners,
+    Activity, Advice, AdviceSource, Announcing, LlmClient, OpenAiCompatible, RulesOnlyReason,
+    Tripping, Unreachable, advise, banners,
 };
 use usenaut_core::metadata::{Episode, MetadataProvider, ShowMatch};
 use usenaut_core::prefs::VideoPrefs;
@@ -31,7 +32,7 @@ use usenaut_core::request::{
     Overrides, RequestKind, parse_overrides, parse_request, parse_request_llm, search_text,
 };
 use usenaut_core::secrets::{EasynewsCredentials, Secret, Secrets};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -133,7 +134,7 @@ async fn the_request_asks_for_strict_json_schema_and_sends_no_authorization() ->
     let server = serving(completion(Some(r#"{"picks": []}"#), "stop")).await;
     let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
     let got = client
-        .chat_json("be brief", "hello", "advice", &schema())
+        .chat_json(&Job::ReadRequest, "be brief", "hello", "advice", &schema())
         .await?;
     assert_eq!(got, json!({"picks": []}));
 
@@ -168,12 +169,40 @@ async fn the_request_asks_for_strict_json_schema_and_sends_no_authorization() ->
 }
 
 #[tokio::test]
+async fn the_job_does_not_change_the_http_body() -> TestResult {
+    const DEVELOP_BODY: &str = r#"{"max_tokens":4000,"messages":[{"content":"be brief","role":"system"},{"content":"hello","role":"user"}],"model":"inkling-2-mini","response_format":{"json_schema":{"name":"advice","schema":{"additionalProperties":false,"properties":{"picks":{"type":"array"}},"required":["picks"],"type":"object"},"strict":true},"type":"json_schema"}}"#;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string(DEVELOP_BODY))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(completion(Some(r#"{"picks": []}"#), "stop")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
+    client
+        .chat_json(
+            &Job::ReadRefinement,
+            "be brief",
+            "hello",
+            "advice",
+            &schema(),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn max_tokens_comes_from_the_config_and_is_never_below_a_reasoning_budget() -> TestResult {
     for (configured, sent) in [(5000, 5000), (20, 2000)] {
         let server = serving(completion(Some("{}"), "stop")).await;
         let cfg = llm_config(&server.uri(), &format!("max_tokens = {configured}\n"))?;
         let client = OpenAiCompatible::new(&cfg)?;
-        client.chat_json("s", "u", "advice", &json!({})).await?;
+        client
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &json!({}))
+            .await?;
         let seen = server.received_requests().await.ok_or("no requests")?;
         let body: Value = serde_json::from_slice(&seen[0].body)?;
         assert_eq!(body["max_tokens"], sent, "configured {configured}");
@@ -190,7 +219,9 @@ async fn null_content_or_a_length_finish_is_truncated() -> TestResult {
     ] {
         let server = serving(body.clone()).await;
         let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-        let got = client.chat_json("s", "u", "advice", &schema()).await;
+        let got = client
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+            .await;
         assert!(
             matches!(got, Err(CoreError::LlmTruncated)),
             "{body}: {got:?}"
@@ -204,7 +235,9 @@ async fn content_that_is_not_json_of_the_schemas_shape_is_invalid() -> TestResul
     for content in ["not json at all", r#"["a list"]"#, r#"{"other": 1}"#] {
         let server = serving(completion(Some(content), "stop")).await;
         let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-        let got = client.chat_json("s", "u", "advice", &schema()).await;
+        let got = client
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+            .await;
         assert!(
             matches!(got, Err(CoreError::LlmInvalid { .. })),
             "{content}: {got:?}"
@@ -221,7 +254,9 @@ async fn an_error_status_is_unreachable_and_no_message_carries_the_url() -> Test
         .mount(&server)
         .await;
     let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-    let got = client.chat_json("s", "u", "advice", &schema()).await;
+    let got = client
+        .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+        .await;
     let Err(CoreError::LlmUnreachable { message }) = got else {
         return Err(format!("expected LlmUnreachable, got {got:?}").into());
     };
@@ -240,7 +275,9 @@ async fn a_body_past_the_cap_is_refused_while_it_streams() -> TestResult {
         .mount(&server)
         .await;
     let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-    let got = client.chat_json("s", "u", "advice", &schema()).await;
+    let got = client
+        .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+        .await;
     assert!(matches!(got, Err(CoreError::LlmInvalid { .. })), "{got:?}");
     Ok(())
 }
@@ -253,7 +290,9 @@ async fn a_refused_connection_is_unreachable_without_the_url() -> TestResult {
     };
     let cfg = llm_config(&format!("http://127.0.0.1:{port}"), "")?;
     let client = OpenAiCompatible::new(&cfg)?;
-    let got = client.chat_json("s", "u", "advice", &schema()).await;
+    let got = client
+        .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+        .await;
     let Err(CoreError::LlmUnreachable { message }) = got else {
         return Err(format!("expected LlmUnreachable, got {got:?}").into());
     };
@@ -311,10 +350,14 @@ async fn a_tripped_client_skips_the_inner_one_for_the_rest_of_its_life() -> Test
     }] {
         let inner = Arc::new(FakeLlm::new(move |_| Err(failure())));
         let tripping = Tripping::new(inner.clone());
-        let first = tripping.chat_json("s", "u", "advice", &json!({})).await;
+        let first = tripping
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &json!({}))
+            .await;
         assert!(first.is_err());
         for _ in 0..3 {
-            let later = tripping.chat_json("s", "u", "advice", &json!({})).await;
+            let later = tripping
+                .chat_json(&Job::ReadRequest, "s", "u", "advice", &json!({}))
+                .await;
             assert!(
                 matches!(later, Err(CoreError::LlmUnreachable { .. })),
                 "{later:?}"
@@ -338,7 +381,9 @@ async fn an_invalid_answer_or_a_good_one_does_not_trip() -> TestResult {
     }));
     let tripping = Tripping::new(inner.clone());
     for user in ["good", "bad", "good", "bad", "good"] {
-        let _ = tripping.chat_json("s", user, "advice", &json!({})).await;
+        let _ = tripping
+            .chat_json(&Job::ReadRequest, "s", user, "advice", &json!({}))
+            .await;
     }
     assert_eq!(inner.calls().len(), 5);
     Ok(())
@@ -347,7 +392,9 @@ async fn an_invalid_answer_or_a_good_one_does_not_trip() -> TestResult {
 #[tokio::test]
 async fn the_unreachable_client_fails_every_call_unreachable() -> TestResult {
     for _ in 0..2 {
-        let got = Unreachable.chat_json("s", "u", "advice", &json!({})).await;
+        let got = Unreachable
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &json!({}))
+            .await;
         assert!(
             matches!(got, Err(CoreError::LlmUnreachable { .. })),
             "{got:?}"
@@ -1670,36 +1717,80 @@ async fn the_banner_lines_are_the_first_failure_then_the_notes() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn jobs_name_the_work_in_a_few_words() {
+    for (job, label) in [
+        (Job::ReadRequest, "reading the request"),
+        (Job::OrderNearTies(3), "ranking 3 close releases"),
+        (Job::ReadPosterNames(4), "reading 4 uploader names"),
+        (Job::SuggestTitles, "thinking of other titles"),
+        (Job::ReadOddNames(5), "reading 5 odd release names"),
+        (Job::ReadRefinement, "reading your change"),
+        (Job::SuggestPreference, "reading your preference"),
+        (Job::DidYouMean, "checking the spelling"),
+    ] {
+        assert_eq!(job.to_string(), label);
+    }
+}
+
 #[tokio::test]
-async fn a_hooked_client_runs_its_hook_before_each_call_and_passes_the_answer_through() -> TestResult
-{
-    let inner = Arc::new(FakeLlm::new(|call| Ok(json!({"echo": call.user}))));
-    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = seen.clone();
-    let hooked = OnCall::new(inner.clone(), move || {
-        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    });
-    for (i, user) in ["one", "two"].into_iter().enumerate() {
-        let got = hooked.chat_json("s", user, "advice", &json!({})).await?;
-        assert_eq!(got, json!({"echo": user}));
-        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), i + 1);
-    }
-    assert_eq!(inner.calls().len(), 2);
-    // Inside a Tripping, a skipped call runs no hook.
-    let down: Arc<dyn LlmClient> = Arc::new(FakeLlm::down());
-    let counter = seen.clone();
-    let tripping = Tripping::new(Arc::new(OnCall::new(down, move || {
-        counter.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
-    })));
-    for _ in 0..3 {
-        assert!(
-            tripping
-                .chat_json("s", "u", "advice", &json!({}))
-                .await
-                .is_err()
+async fn announcing_starts_before_the_call_and_finishes_after_success() -> TestResult {
+    let events = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::mpsc::UnboundedReceiver<Activity>>,
+    ));
+    let observed = events.clone();
+    let inner = Arc::new(FakeLlm::new(move |call| {
+        let Ok(mut observed) = observed.lock() else {
+            panic!("activity lock");
+        };
+        let Some(receiver) = observed.as_mut() else {
+            panic!("receiver missing");
+        };
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(Activity::Started("reading the request".to_owned()))
         );
+        assert!(receiver.try_recv().is_err());
+        Ok(json!({"echo": call.user}))
+    }));
+    let (client, receiver) = Announcing::new(inner);
+    *events.lock().map_err(|_| "activity lock")? = Some(receiver);
+    for user in ["one", "two"] {
+        let got = client
+            .chat_json(&Job::ReadRequest, "s", user, "advice", &Value::Null)
+            .await?;
+        assert_eq!(got, json!({"echo": user}));
+        let mut events = events.lock().map_err(|_| "activity lock")?;
+        let receiver = events.as_mut().ok_or("receiver")?;
+        assert_eq!(receiver.try_recv()?, Activity::Finished);
+        assert!(receiver.try_recv().is_err());
     }
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 102);
+    Ok(())
+}
+
+#[tokio::test]
+async fn announcing_finishes_after_failure_and_skips_tripped_calls() -> TestResult {
+    let (client, mut events) = Announcing::new(Arc::new(FakeLlm::down()));
+    let client = Tripping::new(Arc::new(client));
+    let job = Job::SuggestPreference;
+    assert!(
+        client
+            .chat_json(&job, "s", "u", "advice", &Value::Null)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        events.try_recv()?,
+        Activity::Started("reading your preference".to_owned())
+    );
+    assert_eq!(events.try_recv()?, Activity::Finished);
+    assert!(
+        client
+            .chat_json(&job, "s", "u", "advice", &Value::Null)
+            .await
+            .is_err()
+    );
+    assert!(events.try_recv().is_err());
     Ok(())
 }
 
@@ -1723,7 +1814,9 @@ async fn a_long_answer_is_read_and_the_cap_is_exactly_one_mebibyte() -> TestResu
     long["choices"][0]["message"]["reasoning"] = json!("x".repeat(300_000));
     let server = serving_bytes(long.to_string().into_bytes()).await;
     let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-    let got = client.chat_json("s", "u", "advice", &schema()).await?;
+    let got = client
+        .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+        .await?;
     assert_eq!(got, json!({"picks": []}));
 
     let small = completion(Some(r#"{"picks": []}"#), "stop").to_string();
@@ -1731,7 +1824,9 @@ async fn a_long_answer_is_read_and_the_cap_is_exactly_one_mebibyte() -> TestResu
         let padded = format!("{small}{}", " ".repeat(total - small.len()));
         let server = serving_bytes(padded.into_bytes()).await;
         let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-        let got = client.chat_json("s", "u", "advice", &schema()).await;
+        let got = client
+            .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+            .await;
         if accepted {
             assert_eq!(got?, json!({"picks": []}), "{total} bytes");
         } else {
@@ -1748,7 +1843,9 @@ async fn a_long_answer_is_read_and_the_cap_is_exactly_one_mebibyte() -> TestResu
 async fn a_body_far_past_the_cap_is_refused_for_its_size_not_for_what_it_holds() -> TestResult {
     let server = serving_bytes(vec![b' '; 8 * 1024 * 1024]).await;
     let client = OpenAiCompatible::new(&llm_config(&server.uri(), "")?)?;
-    let got = client.chat_json("s", "u", "advice", &schema()).await;
+    let got = client
+        .chat_json(&Job::ReadRequest, "s", "u", "advice", &schema())
+        .await;
     let Err(CoreError::LlmInvalid { detail }) = got else {
         return Err(format!("{got:?}").into());
     };

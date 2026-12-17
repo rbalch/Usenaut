@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use super::shortlist::clean;
+use super::shortlist::{clean, truncate};
 use super::theme;
 use super::{KeyCode, KeyEvent};
 
@@ -29,6 +29,7 @@ pub struct EpisodeView {
 pub struct PlanView {
     pub number: usize,
     pub summary: String,
+    pub inkling: Option<String>,
     pub episodes: Vec<EpisodeView>,
     pub missing: Vec<u32>,
 }
@@ -76,13 +77,23 @@ impl SeasonModel {
                 PlanView {
                     number: i + 1,
                     summary: clean(&plan.summary),
+                    inkling: season
+                        .plan_advice
+                        .as_ref()
+                        .and_then(|advice| advice.reason(i))
+                        .map(clean),
                     episodes: by_episode.into_values().collect(),
                     missing: plan.missing.clone(),
                 }
             })
             .collect();
         SeasonModel {
-            banners: season.banners.iter().map(|b| clean(b)).collect(),
+            banners: season
+                .reading_reason()
+                .into_iter()
+                .chain(season.banners.iter().map(String::as_str))
+                .map(clean)
+                .collect(),
             plans,
             explanation: None,
         }
@@ -92,6 +103,7 @@ impl SeasonModel {
 /// What a key did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SeasonOutcome {
+    Desperate,
     /// The cursor moved to this plan.
     Move(usize),
     /// Download this plan.
@@ -108,9 +120,10 @@ pub enum SeasonOutcome {
 /// result in range.
 pub const SEASON_PAGE: u16 = 10;
 
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
     ("↑↓", "plan"),
     ("enter", "get it"),
+    ("D", "desperate"),
     ("1-9", "pick"),
     ("w", "why"),
     ("q", "quit"),
@@ -202,6 +215,7 @@ pub fn on_season_key(
         KeyCode::Char('x' | 'w') if selected < plans => SeasonOutcome::Explain(selected),
         KeyCode::PageDown => SeasonOutcome::Scroll(scroll.saturating_add(SEASON_PAGE)),
         KeyCode::PageUp => SeasonOutcome::Scroll(scroll.saturating_sub(SEASON_PAGE)),
+        KeyCode::Char('D') => SeasonOutcome::Desperate,
         KeyCode::Char('q' | 's') | KeyCode::Esc => SeasonOutcome::Skip,
         _ => SeasonOutcome::Ignored,
     }
@@ -438,10 +452,15 @@ fn render_cards(frame: &mut Frame, area: Rect, model: &SeasonModel, selected: us
                 Style::new().fg(summary_colour(&all)),
             ),
         ]);
-        frame.render_widget(
-            Paragraph::new(vec![first_line, bar(&all, usize::from(inner.width))]),
-            inner,
-        );
+        let width = usize::from(inner.width);
+        let second_line = match &plan.inkling {
+            Some(reason) => Line::styled(
+                truncate(&format!("inkling: {}", clean(reason)), width),
+                Style::new().fg(theme::DIM),
+            ),
+            None => bar(&all, width),
+        };
+        frame.render_widget(Paragraph::new(vec![first_line, second_line]), inner);
     }
 }
 

@@ -96,6 +96,7 @@ impl SearchBackend for FakeSearch {
 /// Serves fixture volumes by the file name asked for.
 struct ArchiveTransport {
     fetched: Mutex<Vec<String>>,
+    urls: Mutex<Vec<Secret>>,
     /// Fails the first fetch of this file with a stale signature.
     stale_once: Mutex<Option<String>>,
     /// Flips the byte at this offset of this file as it is served.
@@ -106,6 +107,7 @@ impl ArchiveTransport {
     fn new() -> Self {
         Self {
             fetched: Mutex::new(Vec::new()),
+            urls: Mutex::new(Vec::new()),
             stale_once: Mutex::new(None),
             corrupt: None,
         }
@@ -130,6 +132,9 @@ impl Transport for ArchiveTransport {
             .and_then(|mut s| s.take_if(|f| *f == req.file_name));
         if let Ok(mut fetched) = self.fetched.lock() {
             fetched.push(req.file_name.clone());
+        }
+        if let Ok(mut urls) = self.urls.lock() {
+            urls.push(req.url.clone());
         }
         if stale.is_some() {
             return Err(CoreError::AuthOrStaleSig);
@@ -505,6 +510,7 @@ impl MetadataProvider for OneFilm {
     }
     async fn find_movie(&self, _: &str, _: Option<u16>) -> CoreResult<Option<Vec<MovieMatch>>> {
         Ok(Some(vec![MovieMatch {
+            released: true,
             tmdb_id: 1,
             title: "Tryit Rar Movie".to_owned(),
             year: Some(2001),
@@ -626,5 +632,153 @@ async fn a_set_that_meets_the_bar_is_fetched_at_once_under_auto() -> TestResult 
         s.banners
     );
     assert!(r.app.would_fetch_at_once(&s));
+    Ok(())
+}
+
+struct SearchByType {
+    empty: SearchPage,
+    volumes: SearchPage,
+    original: SearchPage,
+    queries: Mutex<Vec<(String, FileType)>>,
+}
+#[async_trait]
+impl SearchBackend for SearchByType {
+    async fn search(&self, q: &SearchQuery) -> CoreResult<SearchPage> {
+        if let Ok(mut seen) = self.queries.lock() {
+            seen.push((q.text.clone(), q.file_type));
+        }
+        if q.file_type == FileType::Archive && q.text == "tryit rar movie 2001" {
+            Ok(self.volumes.clone())
+        } else if q.file_type == FileType::Archive && q.text == "tryit rar movie" {
+            Ok(self.original.clone())
+        } else {
+            Ok(self.empty.clone())
+        }
+    }
+}
+
+struct PickArchiveMove;
+#[async_trait]
+impl usenaut_core::llm::LlmClient for PickArchiveMove {
+    async fn chat_json(
+        &self,
+        _: &usenaut_core::llm::Job,
+        _: &str,
+        _: &str,
+        schema_name: &str,
+        schema: &serde_json::Value,
+    ) -> CoreResult<serde_json::Value> {
+        match schema_name {
+            "next_move" => {
+                let id = schema["properties"]["move"]["enum"]
+                    .as_array()
+                    .and_then(|ids| ids.iter().rev().nth(1))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("stop");
+                Ok(
+                    serde_json::json!({"move":id,"reason":"try the remaining archive title","question":"","options":[]}),
+                )
+            }
+            "advice" => Ok(serde_json::json!({"order":[]})),
+            _ => Err(CoreError::LlmInvalid {
+                detail: "unused fixture schema".into(),
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn confirmed_archive_move_keeps_the_signing_source_of_each_volume() -> TestResult {
+    assert_archive_move(&[], &TRYIT, "tryit rar movie 2001").await
+}
+
+#[tokio::test]
+async fn split_and_overlapping_archive_routes_keep_every_volume() -> TestResult {
+    assert_archive_move(&TRYIT[..1], &TRYIT, "tryit rar movie").await?;
+    assert_archive_move(&TRYIT[..1], &TRYIT[1..], "tryit rar movie").await
+}
+
+async fn assert_archive_move(original: &[&str], extra: &[&str], head_query: &str) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let config = Config::from_toml_str(&format!(
+        "[downloads]\nmovies=\"{}/movies\"\n[behaviour]\nmax_agent_steps=1",
+        temp.path().display()
+    ))?;
+    let volumes = page_of(extra)?;
+    let mut original = page_of(original)?;
+    for row in &mut original.rows {
+        row.sig = Secret::new("first-volume-sig");
+    }
+    let mut empty = volumes.clone();
+    empty.rows.clear();
+    let search = Arc::new(SearchByType {
+        empty,
+        volumes,
+        original,
+        queries: Mutex::new(vec![]),
+    });
+    let transport = Arc::new(ArchiveTransport::new());
+    let app = Usenaut::new(
+        config,
+        Secrets {
+            easynews: EasynewsCredentials {
+                username: "tester".into(),
+                password: Secret::new("pw-SENTINEL"),
+            },
+            tmdb_api_key: None,
+            indexer_api_key: None,
+        },
+        VideoPrefs::defaults()?,
+        Deps {
+            search: search.clone(),
+            transport: transport.clone(),
+            clock: Arc::new(Ticks(AtomicUsize::new(0))),
+            home: temp.path().into(),
+            llm: Some(Arc::new(PickArchiveMove)),
+            metadata: Arc::new(OneFilm),
+        },
+    );
+    let mut session = app
+        .start_get("tryit rar movie", Authorisation::Asked, noop())
+        .await?
+        .into_session()?;
+    assert_eq!(session.shortlist.len(), 1);
+    assert_eq!(session.provenance(0).map(|p| p.query()), Some(head_query));
+    assert_eq!(
+        session.shortlist[0]
+            .candidate
+            .archive
+            .as_ref()
+            .map(|a| a.volumes.len()),
+        Some(3)
+    );
+    if head_query.ends_with("2001") {
+        assert!(matches!(
+            session.provenance(0),
+            Some(usenaut_core::ladder::Provenance::Inkling { step: 1, .. })
+        ));
+    }
+    assert!(transport.fetched().is_empty());
+    app.act(&mut session, Action::Pick(0), noop()).await?;
+    assert_eq!(transport.fetched(), TRYIT);
+    if head_query == "tryit rar movie" {
+        let urls = transport.urls.lock().map_err(|_| "missing download log")?;
+        assert!(urls[0].expose().contains("first-volume-sig"));
+        assert!(
+            urls[1..]
+                .iter()
+                .all(|url| !url.expose().contains("first-volume-sig"))
+        );
+    }
+    let queries = search.queries.lock().map_err(|_| "missing search log")?;
+    for name in ["tryit rar movie", "tryit rar movie 2001"] {
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|(q, kind)| q == name && *kind == FileType::Archive)
+                .count(),
+            1
+        );
+    }
     Ok(())
 }

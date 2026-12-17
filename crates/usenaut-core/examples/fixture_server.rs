@@ -1,7 +1,7 @@
 //! An offline stand-in for the Easynews search endpoint, for the Try it steps.
 //!
 //! ```text
-//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off]
+//! cargo run -p usenaut-core --example fixture_server -- --routes tryit/routes.toml [--port 8765] [--scale N] [--rate R] [--llm on|off] [--plan-order-delay-ms N]
 //! ```
 //!
 //! It answers `GET /2.0/search/solr-search/advanced` by looking up the request's `gps`
@@ -121,6 +121,8 @@ struct Chat {
     routes: LlmRoutes,
     /// `--llm off`: every call fails.
     off: bool,
+    plan_order_delay: Duration,
+    cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Respond for Chat {
@@ -129,16 +131,53 @@ impl Respond for Chat {
             return ResponseTemplate::new(503);
         }
         let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-        let canned = sent["response_format"]["json_schema"]["name"]
-            .as_str()
-            .and_then(|name| self.routes.answer(name));
+        let name = sent["response_format"]["json_schema"]["name"].as_str();
+        let canned = name.and_then(|name| self.routes.answer(name));
+        if name == Some("next_move")
+            && let Some(script) = canned
+        {
+            let n = self
+                .cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = script
+                .get("ids")
+                .and_then(toml::Value::as_array)
+                .and_then(|ids| ids.get(n))
+                .and_then(toml::Value::as_str);
+            let question = id
+                .and_then(|id| id.strip_prefix("ask:"))
+                .and_then(|key| self.routes.answer("questions")?.get(key));
+            let reason = id.map_or_else(
+                || "canned: script ended".to_owned(),
+                |_| format!("canned: step {}", n + 1),
+            );
+            let reply = if let Some(question) = question {
+                serde_json::json!({"move":"ask","reason":reason,
+                    "question":question.get("question").and_then(toml::Value::as_str).unwrap_or_default(),
+                    "options":question.get("options").and_then(toml::Value::as_array).map(Vec::as_slice).unwrap_or_default()
+                })
+            } else {
+                serde_json::json!({"move":id.unwrap_or("stop"),"reason":reason,"question":"","options":[]})
+            };
+            let delay = script
+                .get("delay_ms")
+                .and_then(toml::Value::as_integer)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .unwrap_or(0);
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]})).set_delay(Duration::from_millis(delay));
+        }
         let Some(content) = canned.and_then(|c| serde_json::to_string(c).ok()) else {
             return ResponseTemplate::new(404);
         };
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "choices": [{"index": 0, "finish_reason": "stop",
                 "message": {"role": "assistant", "content": content}}]
-        }))
+        }));
+        if name == Some("plan_order") {
+            response.set_delay(self.plan_order_delay)
+        } else {
+            response
+        }
     }
 }
 
@@ -201,16 +240,15 @@ fn tvmaze_dir() -> PathBuf {
     repo_root().join("docs/specs/get/fixtures/tvmaze")
 }
 
-/// A recorded TVmaze response, or a 404 when there is none (or the name could name another
-/// file: only letters, digits and `-` are looked up).
-fn tvmaze_file(name: &str) -> ResponseTemplate {
+/// Read a recorded TVmaze response. The caller decides how to serve missing data.
+fn tvmaze_file(name: &str) -> Option<String> {
     let plain = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    match std::fs::read_to_string(tvmaze_dir().join(name)) {
-        Ok(body) if plain => ResponseTemplate::new(200).set_body_raw(body, "application/json"),
-        _ => ResponseTemplate::new(404),
+    if !plain {
+        return None;
     }
+    std::fs::read_to_string(tvmaze_dir().join(name)).ok()
 }
 
 /// `GET /search/shows?q=<text>`: `search-<slug>.json`, the slug being the text lower-cased,
@@ -226,7 +264,10 @@ impl Respond for TvmazeSearch {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
         let slug = q.trim().to_lowercase().replace(' ', "-");
-        tvmaze_file(&format!("search-{slug}.json"))
+        tvmaze_file(&format!("search-{slug}.json")).map_or_else(
+            || ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        )
     }
 }
 
@@ -236,7 +277,10 @@ struct TvmazeEpisodes;
 impl Respond for TvmazeEpisodes {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let id = request.url.path().split('/').nth(2).unwrap_or_default();
-        tvmaze_file(&format!("show-{id}-episodes.json"))
+        tvmaze_file(&format!("show-{id}-episodes.json")).map_or_else(
+            || ResponseTemplate::new(404),
+            |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+        )
     }
 }
 
@@ -275,6 +319,8 @@ impl Respond for TmdbSearch {
             .map(|(_, v)| v.into_owned())
             .unwrap_or_default();
         match normalised(&q).as_str() {
+            "rick and morty" => tmdb_file("search-rick-and-morty.json"),
+            "fargo" => tmdb_file("search-fargo.json"),
             "dune part two" => tmdb_file("search-dune-part-two.json"),
             "transformers revenge of the fallen" => {
                 tmdb_file("search-transformers-revenge-of-the-fallen.json")
@@ -533,6 +579,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut scale: u64 = 1;
     let mut rate: Option<u64> = None;
     let mut llm_off = false;
+    let mut plan_order_delay = Duration::ZERO;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -551,6 +598,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .ok_or_else(|| format!("--rate {text:?} is not a rate such as 4MB/s"))?,
                 );
             }
+            "--plan-order-delay-ms" => {
+                plan_order_delay = Duration::from_millis(
+                    args.next()
+                        .ok_or("--plan-order-delay-ms needs a value")?
+                        .parse()?,
+                );
+            }
             "--llm" => {
                 llm_off = match args.next().ok_or("--llm needs on or off")?.as_str() {
                     "on" => false,
@@ -563,7 +617,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if routes_files.is_empty() {
         return Err(
-            "usage: fixture_server --routes <file>... [--port N] [--scale N] [--rate R] [--llm on|off]"
+            "usage: fixture_server --routes <file>... [--port N] [--scale N] [--rate R] [--llm on|off] [--plan-order-delay-ms N]"
                 .into(),
         );
     }
@@ -641,11 +695,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .mount(&server)
         .await;
 
+    let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reset = cursor.clone();
+    Mock::given(method("POST"))
+        .and(path("/__reset"))
+        .respond_with(move |_: &Request| {
+            reset.store(0, std::sync::atomic::Ordering::Relaxed);
+            ResponseTemplate::new(204)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/shows/[0-9]+/akas$"))
+        .respond_with(|request: &Request| {
+            let id = request.url.path().split('/').nth(2).unwrap_or_default();
+            tvmaze_file(&format!("show-{id}-akas.json")).map_or_else(
+                || ResponseTemplate::new(404),
+                |body| ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+            )
+        })
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(Chat {
             routes: routes.llm,
             off: llm_off,
+            plan_order_delay,
+            cursor,
         })
         .mount(&server)
         .await;

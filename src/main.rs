@@ -13,6 +13,12 @@ use usenaut_core::download::CancelHandle;
 /// Exit code of a process ended by Ctrl-C: 128 + SIGINT.
 const SIGINT_EXIT: i32 = 130;
 
+fn stderr_columns() -> Option<u16> {
+    rustix::termios::tcgetwinsize(std::io::stderr())
+        .ok()
+        .map(|size| size.ws_col)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cancel = CancelHandle::new();
@@ -28,6 +34,8 @@ fn main() {
             terminals: Terminals {
                 input: input_is_tty,
                 output: output_is_tty,
+                error: std::io::stderr().is_terminal(),
+                error_columns: stderr_columns,
                 // Only here may Usenaut take over the screen.
                 screen: input_is_tty && output_is_tty,
             },
@@ -125,6 +133,39 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fd09 {
+    use super::stderr_columns;
+
+    #[test]
+    fn reports_the_stderr_pane_width() -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "USENAUT_FD09_WIDTH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(stderr_columns(), Some(80));
+            return Ok(());
+        }
+        let output = std::process::Command::new("timeout")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("SHELL", "/bin/sh")
+            .args([
+                "--kill-after=1s", "5s", "script",
+                "-qec",
+                "stty cols 80 && exec \"$USENAUT_FD09_WIDTH_CHILD\" --exact fd09::reports_the_stderr_pane_width",
+                "/dev/null",
+            ])
+            .env(CHILD, std::env::current_exe()?)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
         Ok(())
     }
 }

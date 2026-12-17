@@ -1,5 +1,6 @@
 //! The search trait and its HTTPS implementation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -152,7 +153,14 @@ impl SearchBackend for HttpsSearch {
     async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
         self.throttle().await;
         let mut params: Vec<(&str, String)> = vec![
-            ("gps", search_text(&q.text)),
+            (
+                "gps",
+                if q.scene_episode {
+                    q.text.clone()
+                } else {
+                    search_text(&q.text)
+                },
+            ),
             ("fty[]", q.file_type.as_param().to_owned()),
             ("pno", q.page.to_string()),
             ("pby", q.per_page.to_string()),
@@ -218,20 +226,147 @@ pub async fn search_all(
     q: &SearchQuery,
     max_pages: u32,
 ) -> Result<SearchPage> {
-    let mut merged = backend.search(q).await?;
-    let first_hash = merged.rows.first().map(|r| r.hash.clone());
-    let mut fetched = 1;
+    let (pages, _) = pages_with_coverage(backend, q, max_pages, false).await?;
+    Ok(merge_pages(pages))
+}
+
+/// Keep each page's signing data and whether the provider's reported window was covered.
+pub(crate) async fn search_window(
+    backend: &(impl SearchBackend + ?Sized),
+    q: &SearchQuery,
+    max_pages: u32,
+) -> Result<(Vec<SearchPage>, bool)> {
+    pages_with_coverage(backend, q, max_pages, true).await
+}
+
+async fn pages_with_coverage(
+    backend: &(impl SearchBackend + ?Sized),
+    q: &SearchQuery,
+    max_pages: u32,
+    strict: bool,
+) -> Result<(Vec<SearchPage>, bool)> {
+    let first = backend.search(q).await?;
+    let first_hash = first.rows.first().map(|row| row.hash.clone());
+    let mut last = first.page;
+    let advertised = first.num_pages;
+    let mut ordered = first.page == q.page;
+    let mut pages = vec![first];
     let mut query = q.clone();
-    while fetched < max_pages && !merged.rows.is_empty() && merged.page < merged.num_pages {
+    while (pages.len() as u32) < max_pages && first_hash.is_some() && last < advertised {
         query.page += 1;
-        let next = backend.search(&query).await?;
-        if next.rows.is_empty() || next.rows.first().map(|r| &r.hash) == first_hash.as_ref() {
+        let mut next = backend.search(&query).await?;
+        let repeats = if strict {
+            next.rows.iter().all(|row| {
+                pages
+                    .iter()
+                    .any(|page| page.rows.iter().any(|prior| prior.hash == row.hash))
+            })
+        } else {
+            next.rows.first().map(|row| &row.hash) == first_hash.as_ref()
+        };
+        if next.rows.is_empty() || repeats {
             break;
         }
-        merged.page = query.page;
+        last = query.page;
+        ordered &= next.page == last && next.num_pages == advertised;
+        next.page = last;
+        pages.push(next);
+    }
+    let empty_sentinel =
+        first_hash.is_none() && pages[0].total == 0 && advertised == 0 && last == 0;
+    let complete = (empty_sentinel
+        || (ordered && last >= advertised && (first_hash.is_some() || pages[0].total == 0)))
+        && (!strict || reported_counts_match(&pages));
+    Ok((pages, complete))
+}
+
+fn reported_counts_match(pages: &[SearchPage]) -> bool {
+    // Provider totals cover the whole query. Returned counts cover raw rows on one page.
+    let unique = pages
+        .iter()
+        .flat_map(|page| page.rows.iter().map(|row| &row.hash))
+        .collect::<HashSet<_>>()
+        .len() as u64;
+    pages.iter().all(|page| {
+        (page.total == 0 || page.total == unique)
+            && (page.returned == 0 || page.returned as usize == page.rows.len())
+    })
+}
+
+pub(crate) fn merge_pages(mut pages: Vec<SearchPage>) -> SearchPage {
+    let mut merged = pages.remove(0);
+    for next in pages {
+        merged.page = next.page;
         merged.returned += next.returned;
         merged.rows.extend(next.rows);
-        fetched += 1;
     }
-    Ok(merged)
+    merged
+}
+
+#[cfg(test)]
+mod fd10 {
+    use super::{FileType, SearchBackend, SearchPage, SearchQuery, search_window};
+    use crate::error::{Error, Result};
+    use serde_json::json;
+
+    struct Pages(Vec<SearchPage>);
+
+    #[async_trait::async_trait]
+    impl SearchBackend for Pages {
+        async fn search(&self, query: &SearchQuery) -> Result<SearchPage> {
+            self.0
+                .get(query.page.saturating_sub(1) as usize)
+                .cloned()
+                .ok_or_else(|| Error::Unsupported {
+                    what: "unplanned search page".into(),
+                })
+        }
+    }
+
+    fn response(page: u32, pages: u32, hash: Option<&str>) -> serde_json::Result<SearchPage> {
+        let data = hash.map(|hash| {
+            json!({
+                "hash": hash, "fn": "Sample.s01e01.1080p", "extension": ".mkv",
+                "rawSize": 10000, "sig": "fixture", "type": "VIDEO"
+            })
+        });
+        serde_json::from_value(json!({
+            "page": page, "numPages": pages, "sid": "fixture",
+            "downURL": "https://fixture.invalid/download", "dlFarm": "fixture",
+            "dlPort": 443, "data": data.into_iter().collect::<Vec<_>>()
+        }))
+    }
+
+    #[tokio::test]
+    async fn empty_window_needs_all_three_zero_values_for_the_shortcut()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let query = SearchQuery::new("sample", FileType::Video);
+        let (_, complete) = search_window(&Pages(vec![response(0, 0, None)?]), &query, 3).await?;
+        assert!(complete);
+        let (_, complete) = search_window(&Pages(vec![response(0, 2, None)?]), &query, 3).await?;
+        assert!(!complete);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_and_inconsistent_windows_cannot_count_as_complete()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let query = SearchQuery::new("sample", FileType::Video);
+        let first = response(1, 2, Some("first"))?;
+        let (_, complete) = search_window(&Pages(vec![first.clone()]), &query, 1).await?;
+        assert!(!complete);
+        for (page, advertised, expected) in [(2, 2, true), (1, 2, false), (2, 3, false)] {
+            let (_, complete) = search_window(
+                &Pages(vec![
+                    first.clone(),
+                    response(page, advertised, Some("next"))?,
+                ]),
+                &query,
+                2,
+            )
+            .await?;
+            assert_eq!(complete, expected, "page {page} of {advertised}");
+        }
+        Ok(())
+    }
 }

@@ -549,7 +549,7 @@ async fn episode_ranges_are_not_supported_yet_and_search_nothing() -> TestResult
 }
 
 #[tokio::test]
-async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
+async fn a_movie_get_checks_for_a_show_without_asking_for_episodes() -> TestResult {
     let today = FixedCalendar(usenaut_core::metadata::Date {
         year: 2026,
         month: 12,
@@ -602,7 +602,10 @@ async fn a_movie_get_never_asks_the_metadata_provider() -> TestResult {
             .await?
             .into_session()?;
         assert!(!s.shortlist.is_empty());
-        assert_eq!(fake.calls(), 0);
+        // Classification looks up the show name once. A film asks for no episodes.
+        assert_eq!(fake.calls(), 1);
+        assert!(s.banners.is_empty(), "{:?}", s.banners);
+        assert!(s.reading_reason().is_some());
     }
     Ok(())
 }
@@ -1672,7 +1675,11 @@ async fn with_the_llm_down_the_clause_is_ignored_one_banner_says_so_and_pick_sti
         .await?
         .into_session()?;
     assert_eq!(r.search.queries(), ["dune part two"]);
-    assert_eq!(s.banners, [format!("{OFFLINE} (ignored: \"but not 4k\")")]);
+    assert_eq!(
+        s.listing().lead,
+        [format!("{OFFLINE} (ignored: \"but not 4k\")")]
+    );
+    assert!(!s.banners.iter().any(|line| line.starts_with(OFFLINE)));
     assert_eq!(s.ignored_clause.as_deref(), Some("but not 4k"));
     assert_eq!(
         names(&s).first(),
@@ -1842,7 +1849,11 @@ async fn a_down_llm_costs_one_call_for_the_whole_session() -> TestResult {
         1,
         "the advice and the Refine calls are skipped"
     );
-    assert_eq!(s.banners.len(), 1, "{:?}", s.banners);
+    assert_eq!(
+        s.listing().lead,
+        [format!("{OFFLINE} (ignored: \"but not 4k\")")]
+    );
+    assert!(!s.banners.iter().any(|line| line.starts_with(OFFLINE)));
     assert_eq!(
         s.advice.as_ref().map(|a| a.source),
         Some(AdviceSource::RulesOnly(RulesOnlyReason::Unreachable))
@@ -1997,6 +2008,7 @@ const YES_IGNORED: &str = "--yes ignored: the title was changed, confirm the pic
 
 fn dune_match() -> MovieMatch {
     MovieMatch {
+        released: true,
         tmdb_id: 693_134,
         title: "Dune: Part Two".to_owned(),
         year: Some(2024),
@@ -2193,6 +2205,7 @@ async fn did_you_mean_lets_the_llm_propose_and_tmdb_decide() -> TestResult {
 #[tokio::test]
 async fn did_you_mean_names_the_other_suggestions_and_prefers_the_most_popular() -> TestResult {
     let other = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2295,6 +2308,7 @@ async fn a_tmdb_film_with_no_date_is_named_with_the_year_the_rows_agree_on() -> 
 #[tokio::test]
 async fn suggestions_equally_popular_go_to_the_first() -> TestResult {
     let dune = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2363,6 +2377,7 @@ async fn a_row_labelled_with_another_year_stays_and_ranks_below_with_year_differ
 #[tokio::test]
 async fn a_match_that_is_not_the_typed_title_says_which_it_used() -> TestResult {
     let frozen = MovieMatch {
+        released: true,
         tmdb_id: 7,
         title: "Frozen II".to_owned(),
         year: Some(2019),
@@ -2449,6 +2464,7 @@ async fn after_a_swap_an_undated_film_takes_its_year_from_rows_read_under_its_ow
 #[tokio::test]
 async fn a_film_suggested_twice_is_listed_once() -> TestResult {
     let dune = MovieMatch {
+        released: true,
         tmdb_id: 1,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2474,6 +2490,7 @@ async fn a_film_suggested_twice_is_listed_once() -> TestResult {
 
 fn dune_2021() -> MovieMatch {
     MovieMatch {
+        released: true,
         tmdb_id: 3,
         title: "Dune".to_owned(),
         year: Some(2021),
@@ -2752,6 +2769,7 @@ mod full_ladder {
     ) -> Arc<LadderMeta> {
         Arc::new(LadderMeta {
             movie: MovieMatch {
+                released: true,
                 tmdb_id: 8373,
                 title: title.to_owned(),
                 year: Some(year),
@@ -2969,6 +2987,135 @@ mod full_ladder {
     }
 
     // ---- the tests ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn widening_a_film_cap_keeps_the_move_as_the_source_of_a_dropped_row() -> TestResult {
+        let name = "Test.Movie.2024.1080p.WEB-DL.H264-Alpha";
+        let query = "test movie 2024";
+        let search = LadderSearch::new(
+            vec![(
+                query,
+                vec![
+                    video(name, "above-starting-cap", 9.0, Some(6000), 1920),
+                    video(
+                        "Test.Movie.2024.720p.WEB-DL.H264-Beta",
+                        "within-starting-cap",
+                        5.0,
+                        Some(6000),
+                        1280,
+                    ),
+                ],
+            )],
+            vec![],
+        );
+        let model = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+            "request" => Ok(
+                json!({"kind":"Movie","title":"test movie","latest_season":false,
+                "overrides":{"max_resolution":"720p","max_size_gb":null,"exclude_resolutions":[],"bar":null}}),
+            ),
+            "title_phrases" => Ok(json!({"phrases":["unused alternate"]})),
+            "next_move" => Ok(
+                json!({"move":"m1", "reason":"try the film with its year","question":"","options":[]}),
+            ),
+            _ => Err(fake_llm::unreachable_error()),
+        }));
+        let r = lrig(
+            "[behaviour]\nmax_agent_steps=1",
+            search,
+            film("Test Movie", 2024, Some(100), &[]),
+            Some(model),
+            Some("Test Movie (2024).mkv"),
+        )?;
+        let mut session = begin(&r, "test movie but max 720p", Authorisation::Asked).await?;
+        assert_eq!(session.shortlist.len(), 1, "{:?}", r.search.calls());
+        assert_eq!(
+            session.shortlist[0].candidate.row.hash,
+            "within-starting-cap"
+        );
+        r.app
+            .act(&mut session, Action::Refine("max 1080p".into()), noop())
+            .await?;
+        let index = index_of(&session, "above-starting-cap")?;
+        assert!(
+            matches!(session.provenance(index), Some(Provenance::Inkling { step: 1, query: found }) if found == query)
+        );
+        r.app.act(&mut session, Action::Pick(index), noop()).await?;
+        let urls = r.transport.urls();
+        assert_eq!(urls.len(), 2);
+        assert!(
+            urls.iter()
+                .all(|url| url.starts_with(&farm(query, FileType::Video)))
+        );
+        assert_eq!(
+            r.search
+                .calls()
+                .iter()
+                .filter(|(q, t)| q == query && *t == FileType::Video)
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn widening_a_film_cap_keeps_the_move_that_found_the_archive_volumes() -> TestResult {
+        let set = "Test.Movie.2024.1080p.WEB-DL.H264-Archive";
+        let query = "test movie 2024";
+        let search = LadderSearch::new(
+            vec![(
+                "test movie",
+                vec![video(
+                    "Test.Movie.2024.720p.WEB-DL.H264-Beta",
+                    "within-starting-cap",
+                    5.0,
+                    Some(6000),
+                    1280,
+                )],
+            )],
+            vec![(query, set_rows(set, 3, 9.0))],
+        );
+        let model = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+            "request" => Ok(
+                json!({"kind":"Movie","title":"test movie","latest_season":false,
+                "overrides":{"max_resolution":"720p","max_size_gb":null,"exclude_resolutions":[],"bar":null}}),
+            ),
+            "title_phrases" => Ok(json!({"phrases":["unused alternate"]})),
+            "next_move" => {
+                let ids = call.schema["properties"]["move"]["enum"]
+                    .as_array()
+                    .ok_or_else(fake_llm::unreachable_error)?;
+                Ok(
+                    json!({"move":ids[ids.len()-2], "reason":"check archive sets","question":"","options":[]}),
+                )
+            }
+            _ => Err(fake_llm::unreachable_error()),
+        }));
+        let r = lrig(
+            "[behaviour]\nmax_agent_steps=1",
+            search,
+            film("Test Movie", 2024, Some(100), &[]),
+            Some(model),
+            None,
+        )?;
+        let mut session = begin(&r, "test movie but max 720p", Authorisation::Asked).await?;
+        assert_eq!(session.shortlist.len(), 1);
+        r.app
+            .act(&mut session, Action::Refine("max 1080p".into()), noop())
+            .await?;
+        let index = index_of(&session, &format!("{set}-0"))?;
+        assert!(
+            matches!(session.provenance(index), Some(Provenance::Inkling { step: 1, query: found }) if found == query)
+        );
+        assert_eq!(
+            session.shortlist[index]
+                .candidate
+                .archive
+                .as_ref()
+                .map(|s| s.volumes.len()),
+            Some(3)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn the_shortlist_mixes_video_rows_and_sets_and_nothing_meeting_the_bar_still_shows_it()
@@ -3664,5 +3811,139 @@ async fn a_history_that_cannot_be_read_still_gets_the_file_and_no_note() -> Test
     r.app.act(&mut s, Action::Pick(1), noop()).await?;
     assert!(matches!(s.state, State::Done(_)), "{:?}", s.state);
     assert!(noticed(&seen).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_rescue_does_not_search_the_original_title_again() -> TestResult {
+    let meta = tmdb();
+    let llm = Arc::new(suggesting(&["The Dune: Prat Two", "dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let session = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        session.banners.contains(&SWAPPED.to_owned()),
+        "{:?}",
+        session.banners
+    );
+    assert_eq!(
+        meta.queries(),
+        [
+            ("dune prat two".to_owned(), None),
+            ("dune part two".to_owned(), None)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_rescue_chooses_the_first_released_exact_hit() -> TestResult {
+    let released = dune_match();
+    let future = MovieMatch {
+        tmdb_id: 987_654,
+        year: Some(2099),
+        released: false,
+        popularity: 999.0,
+        runtime_mins: Some(60),
+        ..released.clone()
+    };
+    let meta = Arc::new(FakeTmdb::with_movies(vec![(
+        "dune part two",
+        vec![future, released],
+    )]));
+    let llm = Arc::new(suggesting(&["dune part two"]));
+    let r = tmdb_rig("", dune_page()?, Some(llm), &meta)?;
+    let session = start(&r, "dune prat two", Authorisation::Asked).await?;
+    assert!(
+        session.banners.contains(&SWAPPED.to_owned()),
+        "{:?}",
+        session.banners
+    );
+    assert_eq!(session.listing().film_runtime, Some(167));
+    assert_eq!(
+        meta.queries(),
+        [
+            ("dune prat two".to_owned(), None),
+            ("dune part two".to_owned(), None)
+        ]
+    );
+    Ok(())
+}
+
+// governance: enforces DEC-2
+#[tokio::test]
+async fn control_film_move_prompt_reports_real_reading_history_and_first_search() -> TestResult {
+    let mut page = dune_page()?;
+    let row = page.rows.first_mut().ok_or("missing video fixture")?;
+    row.name = "Dune.Part.Two.2024.1080p.WEB-DL.H264-KnownUploader".into();
+    row.poster = "other@example.test".into();
+    row.alangs = Some(vec!["eng".into()]);
+    row.raw_size = 10 * 1024 * 1024 * 1024;
+    row.xres = Some(1920);
+    row.yres = Some(1080);
+    row.runtime_secs = Some(167 * 60);
+    let mut rejected = row.clone();
+    rejected.hash = "sample".into();
+    rejected.poster = "KnownUploader@example.test".into();
+    rejected.name = "Dune.Part.Two.2024.1080p.sample".into();
+    page.rows.truncate(1);
+    page.rows.push(rejected);
+    let model = Arc::new(FakeLlm::new(|call| match call.schema_name.as_str() {
+        "next_move" => Ok(json!({"move":"stop","reason":"tested","question":"","options":[]})),
+        _ => Ok(json!({"phrases":[]})),
+    }));
+    let mut rig = tmdb_rig(
+        "[behaviour]\nmax_agent_steps=1",
+        page,
+        Some(model.clone()),
+        &tmdb(),
+    )?;
+    let db = rig.tmp.path().join("history.sqlite");
+    seed_dune(&db)?;
+    rig.app = rig
+        .app
+        .with_history(History::open(&db)?)
+        .with_bar(Some(usenaut_core::prefs::Bar::P2160));
+    let session = start(&rig, "dune part two", Authorisation::Asked).await?;
+    let call = model
+        .calls()
+        .into_iter()
+        .find(|call| call.schema_name == "next_move")
+        .ok_or("no search prompt")?;
+    let reason = session.reading_reason().ok_or("no reading")?;
+    assert!(
+        call.user.contains(&format!("Reading: {}", json!(reason))),
+        "{}",
+        call.user
+    );
+    assert!(call.user.contains("Already have: [1]"), "{}", call.user);
+    let step = call
+        .user
+        .lines()
+        .find(|line| line.starts_with("step "))
+        .unwrap_or_else(|| panic!("DEC-2: include the first rule search in next_move"));
+    let attempts = step
+        .split(" | ")
+        .find_map(|part| part.strip_prefix("queries "))
+        .unwrap_or_else(|| panic!("DEC-2: include the initial search queries"));
+    let queries: Value = serde_json::from_str(attempts)?;
+    assert_eq!(
+        queries[0]["query"],
+        rig.search.queries()[0],
+        "DEC-2: record the actual initial query in the rule step"
+    );
+    assert_eq!(queries[0]["type"], "video");
+    assert!(
+        step.split(" | ").any(|field| field == "found 2 kept 1"),
+        "DEC-2: count rows before and after filtering in the rule step: {step}"
+    );
+    for field in ["sample", "\"resolution\":1080"] {
+        assert!(step.to_lowercase().contains(field), "{step}");
+    }
+    assert!(
+        call.user
+            .contains("\"Dune.Part.Two.2024.1080p.WEB-DL.H264-[uploader]")
+    );
+    assert!(!call.user.contains("KnownUploader"));
+    assert!(!call.user.contains("example.test"));
     Ok(())
 }

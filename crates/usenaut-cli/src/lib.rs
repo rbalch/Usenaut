@@ -27,22 +27,26 @@ pub const fn version() -> &'static str {
 #[command(
     name = "usenaut",
     version = version(),
-    about = "A preference-aware Easynews client"
+    about = "A preference-aware Easynews client",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[command(flatten)]
+    front: cmd::front::Args,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Check that everything Usenaut depends on is healthy.
     Doctor(cmd::doctor::Args),
-    /// Search Easynews and print the ranked candidates (`--raw` for the raw rows).
+    /// Alias for --list.
     Search(cmd::search::Args),
     /// Show what the release-name parser finds in one or more names.
     Parse(cmd::parse::Args),
-    /// Search, show a shortlist, ask, and download a movie or a single TV episode.
+    /// Alias for a bare request.
     Get(cmd::get::Args),
     /// Ask NZBGeek what releases exist for a film.
     Indexer(cmd::indexer::Args),
@@ -96,6 +100,8 @@ pub fn run_with_terminals(
         terminals: Terminals {
             input: input_is_tty,
             output: output_is_tty,
+            error: false,
+            error_columns: || None,
             screen: false,
         },
         out,
@@ -132,9 +138,12 @@ pub fn run_with_cancel(
             return code;
         }
     };
-    match cli.command {
+    let Some(command) = cli.command else {
+        return cmd::front::run(cli.front, env, input, terminals, cancel, out, err);
+    };
+    match command {
         Command::Doctor(args) => cmd::doctor::run(&args, env, out, err),
-        Command::Search(args) => cmd::search::run(&args, env, out, err),
+        Command::Search(args) => cmd::search::run(&args, env, terminals, out, err),
         Command::Parse(args) => cmd::parse::run(&args, out, err),
         Command::Get(args) => cmd::get::run(&args, env, input, terminals, cancel, out, err),
         Command::Indexer(args) => cmd::indexer::run(&args, env, out, err),

@@ -45,20 +45,46 @@ responses and in what is served. Scaled sizes fall outside the size bands, so th
 `--scale` can differ from the unscaled one; use scaled runs to check naming and bytes, not which
 row wins. Downloads land under `/tmp/usenaut-tryit/`; `rm -rf` it for a clean start.
 
+For the season advice walkthrough, start the fixture server with `--scale 1000`. The
+first two plans for `the bear s02` are close. The `[llm.plan_order]` reply puts Ivy before
+Kontrast, and the listing shows a separate reason beneath each. Add
+`--plan-order-delay-ms 1600` to see Inkling's progress before the season screen opens.
+Quit the screen with `q` to skip the download.
+
+For the search-loop walkthrough, use `[llm.next_move]` and the shipped
+`max_agent_steps = 3`. The fixture responds in script order. Send
+`POST /__reset` on the fixture port before each run. At 140×38, wait for an
+INKLING panel with a completed move and active sonar before capturing it.
+The sample-only Rick and Morty season 1 stops at the cap. No download is needed.
+
+For the question walkthrough, add `--routes tryit/ask-routes.toml` after
+`--routes tryit/routes.toml`. The extra file selects the question script. The
+third reply uses `ask:q1` to load its question and option IDs from
+`[llm.questions.q1]`. Answer 2 to open season 9 from the results already
+found. Quit or skip the separate plan prompt to leave downloads untouched.
+For the Fargo title choice, export `USENAUT_TMDB_API_KEY=tryit`. The
+`show-32-episodes.json` fixture supplies the Fargo season count.
+
 The server also stands in for TVmaze: `GET /search/shows?q=<text>` answers
-`search-<slug>.json` and `GET /shows/<id>/episodes` answers `show-<id>-episodes.json`, from
+`search-<slug>.json`. Episode lists and alternate names come from
+`show-<id>-episodes.json` and `show-<id>-akas.json`, from
 `docs/specs/get/fixtures/tvmaze/` (the slug is the text lower-cased, spaces turned to `-`). The
-Try-it config points `[metadata] tvmaze_base_url` at it.
+Try-it config points `[metadata] tvmaze_base_url` at it. A missing show search
+returns an empty list. An unknown show ID returns 404. The Rick and Morty episode
+capture contains the episodes aired by 2026-12-15.
 
 The server also stands in for TMDB: `GET /3/search/movie?query=<text>` answers the captured
 `search-dune-part-two.json` when the query, normalised (lower-case, punctuation to single spaces),
 is `dune part two`, `search-transformers-revenge-of-the-fallen.json` when it is `transformers
-revenge of the fallen`, and an empty result list for any other; `GET /3/movie/<id>` answers
+revenge of the fallen`, synthetic film facts for `rick and morty` and `fargo`,
+and an empty result list for any other; `GET /3/movie/<id>` answers
 `movie-<id>.json` (with any `append_to_response`: `movie-8373.json` holds the alternative titles
 and external ids) and `GET /3/collection/<id>` answers `collection-<id>.json`. All read
 `crates/usenaut-core/tests/fixtures/tmdb/` and ignore the `api_key` value. The Try-it config points `[metadata] tmdb_base_url` at it, and has no key: pass
 `USENAUT_TMDB_API_KEY=tryit` to look films up, or leave it unset to see the
-`metadata unavailable` banner.
+`metadata unavailable` banner. Use that fixture key for the movie or TV
+walkthrough. `rick and morty` opens the fixture's season 9 plans and `fargo`
+shows the conflicting show and film matches before its empty file results.
 
 The server also stands in for the LLM: `POST /v1/chat/completions` answers with the `[llm.request]`,
 `[llm.advice]`, `[llm.did_you_mean]`, `[llm.poster_names]` or `[llm.title_phrases]` table of `routes.toml` (each is the
@@ -102,6 +128,15 @@ canned answers in a file of its own. Any `[llm.<name>]` table answers the schema
 2160p"`: one `remove` op for `"2160p"` in `quality.resolutions`, summarised as `stop preferring 2160p`. Start the server with
 `--routes tryit/routes.toml --routes tryit/prefs-llm.toml`. Work on a copy of the config, since `prefs` writes the file.
 
+## The series screen
+
+With `USENAUT_TMDB_API_KEY=tryit` and the server running at `--scale 1000`,
+run `usenaut --pick 1 --no-llm "rick and morty s09"` to seed the isolated
+fixture history. Then run `usenaut --list --no-llm "rick and morty"`.
+The first seven seasons show `samples only`, season 8 has one release, and
+season 9 reports `you have all 3`. Open the bare show in a terminal and
+press Enter on season 9 to see its plans. Press q to return to the series.
+
 ## Driving the full-screen UI (tmux)
 
 `usenaut get` on a terminal opens a full-screen table, so a Try it for it needs a terminal. `tmux` is in the devShell:
@@ -131,3 +166,17 @@ meets the bar, the step is silent; with `--llm off` it prints `step r skipped: L
     # → step r rescue: read 4 names, <k> changed rank, none meets 2160p
     ./target/debug/usenaut get --no-llm "transformers revenge of the fallen in 4k" </dev/null 2>&1 | grep -c '^step r'
     # → 0
+
+### Inkling pick consent
+
+Run `nix develop --command bash tryit/check-inkling-consent.sh` from the repo root.
+The check starts its own fixture server on port 8765. Pass a different port when that port
+is in use. It tests both season and episode picks, including keys sent during search and
+Ctrl-C. It prints the scratch directory with terminal captures and the fixture downloads.
+
+### Bulk TV confirmation
+
+Use a fresh fixture root with the server at scale 1000. Seed the history with
+`usenaut --pick 1 --no-llm "rick and morty s09"`. Open the series and press
+`D`, then Enter for the 720p floor. At the confirmation one episode remains
+in season 8. Escape goes back to the floor. Press Y on the confirmation to save it. A repeat run reports that there is nothing new to get.

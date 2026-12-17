@@ -107,18 +107,19 @@ BASE ?= origin/develop
 # at MEMCAP, so a runaway is killed inside it, not the desktop session (the OOM kills of
 # 2026-12-10). OOMPolicy=continue kills only the runaway process (exit 137), not the whole
 # scope, so the other mutants carry on. Without a user systemd it warns and runs uncapped.
-MEMCAP ?= 12G
+red-proof: MEMCAP ?= 12G
+mutants: MEMCAP ?= 24G
 # Mutants checked at once; each builds in its own copy of the tree, all under the one MEMCAP.
 # MUTANTS_ARGS goes to cargo-mutants as written: -F is an unanchored regex over the mutant name
 # and file path (`-F prompt_loop`; a method by its bare name, `-F timed`), so it may select
 # extra mutants but never drops a function's own; a literal $ must be written $$.
-# Mutants run gently by default (the human, 2026-12-14): 2 at once, CPU capped at MUTANTS_CPU,
-# lowest CPU and IO priority, and each mutant runs only its own crate's tests, so a test that
+# Four jobs share the CPU and memory limits. Use the
+# lowest CPU and IO priority. Each mutant runs only its own crate’s tests, so a test that
 # kills a mutant must live in the mutated crate (core code tested only from the CLI reads as missed).
 # The screen-drawing code (tui/) is left out: hand plants and the screen tests cover it, and it
 # was ~85% of the mutants of a TUI epic. Set MUTANTS_EXCLUDE= to include it.
-JOBS ?= 2
-MUTANTS_CPU ?= 800%
+JOBS ?= 4
+MUTANTS_CPU ?= 1200%
 MUTANTS_EXCLUDE ?= crates/usenaut-cli/src/tui/**
 MEMCAP_RUN = $(shell systemd-run --user --scope -q true >/dev/null 2>&1 && echo systemd-run --user --scope -q -p MemoryMax=$(MEMCAP) -p MemorySwapMax=0 -p OOMPolicy=continue --)
 

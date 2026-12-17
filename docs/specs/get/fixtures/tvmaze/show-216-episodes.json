@@ -1,0 +1,639 @@
+[
+  {
+    "season": 1,
+    "number": 1,
+    "name": "Pilot",
+    "airdate": "2013-12-02",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 2,
+    "name": "Lawnmower Dog",
+    "airdate": "2013-12-09",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 3,
+    "name": "Anatomy Park",
+    "airdate": "2013-12-16",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 4,
+    "name": "M. Night Shaym-Aliens!",
+    "airdate": "2014-01-13",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 5,
+    "name": "Meeseeks and Destroy",
+    "airdate": "2014-01-20",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 6,
+    "name": "Rick Potion #9",
+    "airdate": "2014-01-27",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 7,
+    "name": "Raising Gazorpazorp",
+    "airdate": "2014-03-10",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 8,
+    "name": "Rixty Minutes",
+    "airdate": "2014-03-17",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 9,
+    "name": "Something Ricked This Way Comes",
+    "airdate": "2014-03-24",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 10,
+    "name": "Close Rick-Counters of the Rick Kind",
+    "airdate": "2014-04-07",
+    "runtime": 30
+  },
+  {
+    "season": 1,
+    "number": 11,
+    "name": "Ricksy Business",
+    "airdate": "2014-04-14",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 1,
+    "name": "A Rickle in Time",
+    "airdate": "2015-07-26",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 2,
+    "name": "Mortynight Run",
+    "airdate": "2015-08-02",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 3,
+    "name": "Auto Erotic Assimilation",
+    "airdate": "2015-08-09",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 4,
+    "name": "Total Rickall",
+    "airdate": "2015-08-16",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 5,
+    "name": "Get Schwifty",
+    "airdate": "2015-08-23",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 6,
+    "name": "The Ricks Must Be Crazy",
+    "airdate": "2015-08-30",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 7,
+    "name": "Big Trouble in Little Sanchez",
+    "airdate": "2015-09-13",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 8,
+    "name": "Interdimensional Cable 2: Tempting Fate",
+    "airdate": "2015-09-20",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 9,
+    "name": "Look Who's Purging Now",
+    "airdate": "2015-09-27",
+    "runtime": 30
+  },
+  {
+    "season": 2,
+    "number": 10,
+    "name": "The Wedding Squanchers",
+    "airdate": "2015-10-04",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 1,
+    "name": "The Rickshank Rickdemption",
+    "airdate": "2017-04-01",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 2,
+    "name": "Rickmancing the Stone",
+    "airdate": "2017-07-30",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 3,
+    "name": "Pickle Rick",
+    "airdate": "2017-08-06",
+    "runtime": 24
+  },
+  {
+    "season": 3,
+    "number": 4,
+    "name": "Vindicators 3: The Return of Worldender",
+    "airdate": "2017-08-13",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 5,
+    "name": "The Whirly Dirly Conspiracy",
+    "airdate": "2017-08-20",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 6,
+    "name": "Rest and Ricklaxation",
+    "airdate": "2017-08-27",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 7,
+    "name": "The Ricklantis Mixup",
+    "airdate": "2017-09-10",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 8,
+    "name": "Morty's Mind Blowers",
+    "airdate": "2017-09-17",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 9,
+    "name": "The ABC's of Beth",
+    "airdate": "2017-09-24",
+    "runtime": 30
+  },
+  {
+    "season": 3,
+    "number": 10,
+    "name": "The Rickchurian Mortydate",
+    "airdate": "2017-10-01",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 1,
+    "name": "Edge of Tomorty: Rick, Die, Rickpeat",
+    "airdate": "2019-11-10",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 2,
+    "name": "The Old Man and the Seat",
+    "airdate": "2019-11-17",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 3,
+    "name": "One Crew Over the Crewcoo's Morty",
+    "airdate": "2019-11-24",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 4,
+    "name": "Claw and Hoarder: Special Ricktim's Morty",
+    "airdate": "2019-12-08",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 5,
+    "name": "Rattlestar Ricklactica",
+    "airdate": "2019-12-15",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 6,
+    "name": "Never Ricking Morty",
+    "airdate": "2020-05-03",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 7,
+    "name": "Promortyus",
+    "airdate": "2020-05-10",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 8,
+    "name": "The Vat of Acid Episode",
+    "airdate": "2020-05-17",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 9,
+    "name": "Childrick of Mort",
+    "airdate": "2020-05-24",
+    "runtime": 30
+  },
+  {
+    "season": 4,
+    "number": 10,
+    "name": "Star Mort Rickturn of the Jerri",
+    "airdate": "2020-05-31",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 1,
+    "name": "Mort Dinner Rick Andre",
+    "airdate": "2021-06-20",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 2,
+    "name": "Mortyplicity",
+    "airdate": "2021-06-27",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 3,
+    "name": "A Rickconvenient Mort",
+    "airdate": "2021-07-04",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 4,
+    "name": "Rickdependence Spray",
+    "airdate": "2021-07-11",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 5,
+    "name": "Amortycan Grickfitti",
+    "airdate": "2021-07-18",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 6,
+    "name": "Rick & Morty's Thanksploitation Spectacular",
+    "airdate": "2021-07-25",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 7,
+    "name": "Gotron Jerrysis Rickvangelion",
+    "airdate": "2021-08-01",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 8,
+    "name": "Rickternal Friendshine of the Spotless Mort",
+    "airdate": "2021-08-08",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 9,
+    "name": "Forgetting Sarick Mortshall",
+    "airdate": "2021-09-05",
+    "runtime": 30
+  },
+  {
+    "season": 5,
+    "number": 10,
+    "name": "Rickmurai Jack",
+    "airdate": "2021-09-05",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 1,
+    "name": "Solaricks",
+    "airdate": "2022-09-04",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 2,
+    "name": "Rick: A Mort Well Lived",
+    "airdate": "2022-09-11",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 3,
+    "name": "Bethic Twinstinct",
+    "airdate": "2022-09-18",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 4,
+    "name": "Night Family",
+    "airdate": "2022-09-25",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 5,
+    "name": "Final DeSmithation",
+    "airdate": "2022-10-02",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 6,
+    "name": "JuRicksic Mort",
+    "airdate": "2022-10-09",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 7,
+    "name": "Full Meta Jackrick",
+    "airdate": "2022-11-20",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 8,
+    "name": "Analyze Piss",
+    "airdate": "2022-11-27",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 9,
+    "name": "A Rick in King Mortur's Mort",
+    "airdate": "2022-12-04",
+    "runtime": 30
+  },
+  {
+    "season": 6,
+    "number": 10,
+    "name": "Ricktional Mortpoon's Rickmas Mortcation",
+    "airdate": "2022-12-11",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 1,
+    "name": "How Poopy Got His Poop Back",
+    "airdate": "2023-10-15",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 2,
+    "name": "The Jerrick Trap",
+    "airdate": "2023-10-22",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 3,
+    "name": "Air Force Wong",
+    "airdate": "2023-10-29",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 4,
+    "name": "That's Amorte",
+    "airdate": "2023-11-05",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 5,
+    "name": "Unmortricken",
+    "airdate": "2023-11-12",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 6,
+    "name": "Rickfending Your Mort",
+    "airdate": "2023-11-19",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 7,
+    "name": "Wet Kuat Amortican Summer",
+    "airdate": "2023-11-26",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 8,
+    "name": "Rise of the Numbericons: The Movie",
+    "airdate": "2023-12-03",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 9,
+    "name": "Mort: Ragnarick",
+    "airdate": "2023-12-10",
+    "runtime": 30
+  },
+  {
+    "season": 7,
+    "number": 10,
+    "name": "Fear No Mort",
+    "airdate": "2023-12-17",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 1,
+    "name": "Summer of All Fears",
+    "airdate": "2025-05-25",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 2,
+    "name": "Valkyrick",
+    "airdate": "2025-06-01",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 3,
+    "name": "The Rick, The Mort & The Ugly",
+    "airdate": "2025-06-08",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 4,
+    "name": "The Last Temptation of Jerry",
+    "airdate": "2025-06-15",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 5,
+    "name": "Cryo Mort a Rickver",
+    "airdate": "2025-06-22",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 6,
+    "name": "The Curicksous Case of Bethjamin Button",
+    "airdate": "2025-06-29",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 7,
+    "name": "Ricker than Fiction",
+    "airdate": "2025-07-06",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 8,
+    "name": "Nomortland",
+    "airdate": "2025-07-13",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 9,
+    "name": "Morty Daddy",
+    "airdate": "2025-07-20",
+    "runtime": 30
+  },
+  {
+    "season": 8,
+    "number": 10,
+    "name": "Hot Rick",
+    "airdate": "2025-07-27",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 1,
+    "name": "There's Something About Morty",
+    "airdate": "2026-05-24",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 2,
+    "name": "Ricks Days, Seven Nights",
+    "airdate": "2026-05-31",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 3,
+    "name": "Rick Fu Hustle",
+    "airdate": "2026-06-07",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 4,
+    "name": "A Ricker Runs Through It",
+    "airdate": "2026-06-14",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 5,
+    "name": "Jer Bud",
+    "airdate": "2026-06-21",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 6,
+    "name": "Erickerhead",
+    "airdate": "2026-06-28",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 7,
+    "name": "Mortgully: The Last Rickforest",
+    "airdate": "2026-07-05",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 8,
+    "name": "Rickuiem Mort a Dream",
+    "airdate": "2026-07-12",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 9,
+    "name": "Salute Your Morts",
+    "airdate": "2026-07-19",
+    "runtime": 30
+  },
+  {
+    "season": 9,
+    "number": 10,
+    "name": "Field of Dreams",
+    "airdate": "2026-07-26",
+    "runtime": 30
+  }
+]

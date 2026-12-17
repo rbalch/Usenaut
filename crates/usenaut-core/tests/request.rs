@@ -1,6 +1,7 @@
 //! Acceptance tests for G-03: `parse_request`, regex only.
 
 use std::sync::Mutex;
+use usenaut_core::llm::Job;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -314,6 +315,7 @@ impl Canned {
 impl LlmClient for Canned {
     async fn chat_json(
         &self,
+        _job: &Job,
         _system: &str,
         _user: &str,
         _schema_name: &str,

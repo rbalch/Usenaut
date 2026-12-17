@@ -1,0 +1,156 @@
+{
+  "sid": "SCRUBBED-SID",
+  "results": 6,
+  "perPage": "100",
+  "numPages": 1,
+  "baseURL": "https://members.easynews.com",
+  "dlFarm": "auto",
+  "dlPort": 443,
+  "downURL": "https://members.easynews.com/dl",
+  "thumbURL": "https://th.easynews.com/thumbnails-",
+  "page": 1,
+  "groups": [],
+  "data": [
+    {
+      "fn": "Rick and Morty S09E10 Field of Dreams 1080p DSNP WEB-DL DDP5 1 H264-FLUX",
+      "extension": ".mkv",
+      "rawSize": 858993459,
+      "hash": "00000000000000000000000000000001",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1920,
+      "yres": 1080,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "H264",
+      "type": "VIDEO"
+    },
+    {
+      "fn": "Rick And Morty S09E01 720p HDTV H264-JFF",
+      "extension": ".mkv",
+      "rawSize": 536870912,
+      "hash": "00000000000000000000000000000002",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1280,
+      "yres": 720,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "H264",
+      "type": "VIDEO"
+    },
+    {
+      "fn": "Rick And Morty S09E04 720p WEB H264-JFF",
+      "extension": ".mkv",
+      "rawSize": 429496729,
+      "hash": "00000000000000000000000000000003",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1280,
+      "yres": 720,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "H264",
+      "type": "VIDEO"
+    },
+    {
+      "fn": "Rick and Morty S09E01 720p 10bit WEBRip 2CH x265 HEVC-PSA",
+      "extension": ".mkv",
+      "rawSize": 107374182,
+      "hash": "00000000000000000000000000000004",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1280,
+      "yres": 720,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "HEVC",
+      "type": "VIDEO"
+    },
+    {
+      "fn": "sample-Rick and Morty S09E01",
+      "extension": ".mkv",
+      "rawSize": 10737418,
+      "hash": "00000000000000000000000000000005",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1280,
+      "yres": 720,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "H264",
+      "type": "VIDEO"
+    },
+    {
+      "fn": "sample-Rick and Morty S09E10",
+      "extension": ".mkv",
+      "rawSize": 10737418,
+      "hash": "00000000000000000000000000000006",
+      "sig": "00000000000000000000000000000000",
+      "xres": 1280,
+      "yres": 720,
+      "alangs": [
+        "eng"
+      ],
+      "vcodec": "H264",
+      "type": "VIDEO"
+    }
+  ],
+  "returned": 0,
+  "unfilteredResults": 0,
+  "hidden": 0,
+  "classicThumbs": 0,
+  "fields": {
+    "6": "Subject",
+    "4": "Size",
+    "9": "Group",
+    "5": "Post Date",
+    "7": "Poster",
+    "3": "Resolution",
+    "10": "Filename",
+    "2": "Extension",
+    "20": "Expire Date",
+    "12": "Video Codec",
+    "18": "Audio Codec",
+    "14": "Runtime",
+    "15": "BPS",
+    "16": "Sample Rate",
+    "17": "FPS",
+    "FullThumb": "Full Thumb"
+  },
+  "hthm": 0,
+  "hInfo": 0,
+  "st": "adv",
+  "sS": "3",
+  "stemmed": "true",
+  "largeThumb": 0,
+  "largeThumbSize": [
+    "268x206"
+  ],
+  "gsColumns": [
+    {
+      "num": 6,
+      "name": "subject"
+    },
+    {
+      "num": 4,
+      "name": "size"
+    },
+    {
+      "num": 9,
+      "name": "group"
+    },
+    {
+      "num": 5,
+      "name": "time"
+    },
+    {
+      "num": 7,
+      "name": "poster"
+    },
+    {
+      "num": -1,
+      "name": "set"
+    }
+  ]
+}

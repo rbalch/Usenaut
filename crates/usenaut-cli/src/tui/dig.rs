@@ -113,6 +113,7 @@ fn rung_of(provenance: &Provenance) -> &'static str {
         Provenance::TmdbAlternative(_) | Provenance::Rule(_) => "2a",
         Provenance::LlmPhrase(_) => "2b",
         Provenance::Archive { .. } => "3",
+        Provenance::Inkling { .. } => "inkling",
     }
 }
 
