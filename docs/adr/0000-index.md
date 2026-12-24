@@ -1,8 +1,7 @@
 # Architecture Decision Records
 
-This directory contains Architecture Decision Records (ADRs) for this project. They
-record design choices; they are not enforced rules (those live in
-`governance/views/RULES.md`).
+These records explain design choices. See [AGENTS.md](../../AGENTS.md) for project
+rules and the Seshat review process.
 
 ## Index
 

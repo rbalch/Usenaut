@@ -1,4 +1,4 @@
-.PHONY: help sync build run fmt views views-check governance ledger preferences entries-check controls fitness lint lint-rust lint-py harness test test-rust test-py check tasks mutants red-proof
+.PHONY: help sync build run fmt preferences entries-check seshat-check controls lint lint-rust lint-py harness test test-rust test-py check tasks mutants red-proof
 
 .DEFAULT_GOAL := help
 
@@ -7,7 +7,7 @@
 help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-sync: ## Sync the governance harness's Python tools (fails on a stale uv.lock)
+sync: ## Sync Python tools (fails on a stale uv.lock)
 	uv sync --locked
 
 build: ## cargo build
@@ -20,86 +20,66 @@ fmt: ## Format Rust and Python
 	cargo fmt --all
 	uv run ruff format .
 
-# --- Governance --------------------------------------------------------------
-
-views: ## Regenerate governance/views/RULES.md + registry.json
-	uv run python governance/scripts/build_views.py
-
-views-check: ## Fail if the generated files are stale or hand-edited
-	uv run python governance/scripts/build_views.py --check
-
-governance: ## Integrity + drift check (the linchpin)
-	uv run python governance/scripts/check_governance.py
-
-# The ledger and the preferences are one file per entry (docs/ledger, docs/preferences); log_entries.py builds the views.
-# REFS=origin also counts the entries on every fetched origin branch (fetch first); the views are never a gate.
+# REFS=origin adds preferences from fetched branches for context.
 REFS ?=
-
-ledger: ## Build build/ledger.md from docs/ledger (REFS=origin counts every fetched branch)
-	@case "$$REFS" in *[!A-Za-z0-9._/-]*) echo "REFS must be a remote name" >&2; exit 1;; esac
-	uv run python governance/scripts/log_entries.py view $(if $(REFS),--refs $(REFS))
 
 preferences: ## Build build/preferences.md from docs/preferences (REFS=origin adds every fetched branch); read it before deciding a fork
 	@case "$$REFS" in *[!A-Za-z0-9._/-]*) echo "REFS must be a remote name" >&2; exit 1;; esac
-	uv run python governance/scripts/log_entries.py view --kind preferences $(if $(REFS),--refs $(REFS))
+	uv run python scripts/preferences.py view $(if $(REFS),--refs $(REFS))
 
-entries-check: ## Validate docs/ledger and docs/preferences (file names, fields, no duplicate id, every id named has its file)
-	uv run python governance/scripts/log_entries.py check
-	uv run python governance/scripts/log_entries.py check --kind preferences
+entries-check: ## Validate the standing preferences
+	uv run python scripts/preferences.py check
 
-controls: lint fitness ## Lint (rustfmt, clippy, ruff, ty), then every fitness control
-
-fitness: ## Run every fitness control script
-	@for c in controls/fitness/*.py; do \
-		echo "control: $$c"; \
-		uv run python "$$c" || exit 1; \
+seshat-check: ## Validate findings and run each Seshat control proof
+	seshat findings >/dev/null
+	@for file in ledger/controls/*.json; do \
+		[ -e "$$file" ] || [ -L "$$file" ] || continue; \
+		rule=$${file##*/}; \
+		seshat control verify "$${rule%.json}" || exit 1; \
 	done
+
+controls: ## Run the Rust regression checks
 	cargo test --workspace control_
 
 lint-rust: ## rustfmt + clippy (warnings are errors)
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 
-lint-py: ## ruff + ty over the harness
+lint-py: ## ruff + ty over Python tools and checks
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run ty check
 
 lint: lint-rust lint-py ## All lint: Rust, then Python
 
-# What the CI `harness` job runs: everything that needs the Python harness, plus the Rust
-# `control_` tests (through `fitness` and governance check 9); no Rust lint and not the full
-# Rust suite (the `rust-lint` and `rust-test` jobs own those).
-harness: ## The CI harness job's work, in order
+harness: ## Run the project checks from the CI harness job
 	$(MAKE) sync
-	$(MAKE) fitness
+	$(MAKE) controls
 	$(MAKE) lint-py
-	$(MAKE) views-check
-	$(MAKE) governance
 	$(MAKE) entries-check
+	$(MAKE) seshat-check
 	$(MAKE) test-py
 
 test-rust: ## cargo build --all-targets, then cargo test
 	cargo build --workspace --all-targets
 	cargo test --workspace
 
-test-py: ## The harness's own pytest suite
+test-py: ## Run the Python tools’ tests
 	uv run pytest -q
 
-test: ## cargo test, then the harness's own pytest suite
+test: ## cargo test, then the Python tools’ tests
 	cargo test --workspace
 	$(MAKE) test-py
 
-check: ## The single gate: controls -> views --check -> governance -> ledger entries -> tests
+check: ## Run all lint, project checks and tests
+	$(MAKE) lint
 	$(MAKE) controls
-	$(MAKE) views-check
-	$(MAKE) governance
 	$(MAKE) entries-check
+	$(MAKE) seshat-check
 	$(MAKE) test
 
-PLAN ?=
-tasks: ## Task status derived from PR state (make tasks PLAN=tasks/<slug>; every plan if unset)
-	@uv run python scripts/task-status.py $(PLAN)
+tasks: ## Show Seshat tasks and specs on the fetched base
+	@seshat tasks
 
 # Not part of `make check` and not run in CI: builders and reviewers run it on the code a branch changed.
 BASE ?= origin/develop

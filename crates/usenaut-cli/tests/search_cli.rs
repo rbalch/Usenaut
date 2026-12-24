@@ -742,7 +742,6 @@ fn a_flagged_near_tie_shows_its_suspicion_under_that_row_only_and_sinks_below_th
     Ok(())
 }
 
-// governance: enforces DEC-1
 #[test]
 fn control_why_cleans_the_model_flag_in_the_score_detail() -> TestResult {
     let advice = serde_json::json!({"picks": [
@@ -759,7 +758,7 @@ fn control_why_cleans_the_model_flag_in_the_score_detail() -> TestResult {
     assert_eq!(o.code, 0, "{}", o.err);
     assert!(
         o.out.contains("-15 suspicious fake ?[31m inside? here"),
-        "DEC-1: clean model text with printable in cmd/search.rs write_breakdown: {:?}",
+        "clean model text with printable in cmd/search.rs write_breakdown: {:?}",
         o.out
     );
     assert!(!o.out.contains(['\u{1b}', '\u{202e}']), "{:?}", o.out);

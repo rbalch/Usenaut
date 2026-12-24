@@ -1,15 +1,8 @@
 # Codex review policy
 
-This policy applies only to Codex. Read the shared workflow and role first, then
-apply this policy. It replaces their score target, cheap-nit fix rule, duplicate
-full-suite runs, and repeat-review rules. The Codex paragraph in `AGENTS.md`
-authorizes these differences. Claude keeps its own workflow unchanged.
-
-Keep the shared requirements for acceptance tests first, independent red proof,
-Try it, live rules, security, triage, branch handling, and human approval. Keep
-mutation-testing policy and human holds as settled on the task's branch; this
-policy neither lifts a hold nor changes when mutations or hand plants run.
-Read pending preferences on other branches as context, not permission.
+Use this policy with the Seshat skill for Codex reviews. Follow the project rules
+in `AGENTS.md`, including acceptance tests first, Try it, independent review,
+mutation checks and human approvals. Respect any holds on the work.
 
 ## What 5/5 means
 
@@ -29,7 +22,7 @@ Use fakes for automated tests, never live Easynews or the live LLM. Label fixtur
 checks and any separately authorized live checks honestly. Do not claim a fixture
 run proves live integration, or a text capture proves visual approval. If a required
 check needs unavailable access, report the gap; do not award 5/5 or mark it ready.
-Keep the shared draft-PR path for checks that cannot yet run.
+Keep a PR in draft while required checks cannot run.
 
 Optional style advice cannot lower the score or start a fix round. A maintainer's
 preferred spelling or structure alone is not a defect. A maintainability blocker
@@ -42,8 +35,8 @@ focused check needed), consequence, and resolution condition. A credible securit
 or data-loss concern stays open until checked or explicitly decided by the human.
 Missing evidence is `not_run` with the next check, never a pass or a low-risk guess.
 
-For `local-build`, require APPROVE and 5/5 before opening a ready task PR or merging
-it. Each reviewer scores their own remit; both must approve and the combined report
+For `local-build`, require APPROVE and 5/5 before integrating a task on the
+local epic. Each reviewer scores their own remit; both must approve and the combined report
 must cover all five claims. Below 5, name the unproved claim and action needed.
 Keep scores 1–3 for substantive failures and incomplete verification; do not use
 4/5 to seek polish. If optional advice is all that remains, award 5/5.
@@ -72,8 +65,8 @@ Do not treat a clean tracked status as proof that hidden inputs cannot affect a 
 
 | Check | Owner and reuse |
 |---|---|
-| Full gate | Builder runs `make check`. Reviewer reads the actual log and confirms identity, scope, completion, and test summaries. Do not separately rerun `make controls`, `make governance`, `make test`, or the full green suite already covered by that run. |
-| Red proof | Reviewer independently verifies required acceptance-test red proof and `make red-proof`; unchanged red-commit evidence can be reused in later rounds. Shared exceptions still apply. |
+| Full gate | Builder runs `make check`. Reviewer reads the actual log and confirms identity, scope, completion, and test summaries. Do not separately rerun `make controls`, `make seshat-check`, `make test`, or the full green suite already covered by that run. |
+| Red proof | Reviewer independently verifies required acceptance-test red proof and `make red-proof`; unchanged red-commit evidence can be reused in later rounds. See the docs and settings exception below. |
 | Try it | Builder runs it; code reviewer independently reruns it from a clean state. Capture real commands/output and relevant screens. In fix rounds, rerun affected steps and any steps whose inputs or setup changed; retain evidence for the rest. |
 | Focused checks | Reviewers run checks needed to establish or disprove findings, including relevant security paths. |
 | Mutations and hand plants | Follow the existing applicable workflow and human holds; these are not waived by shared full-suite evidence. Revert plants before any final verification. |
@@ -86,8 +79,7 @@ rerun after the fix; a successful component run cannot replace it.
 Any tracked edit invalidates full-gate evidence. Run `make check` on the final
 committed tree after fixes, including docs or settings edits. On a squash, evidence
 can transfer only when `git rev-parse <tested-sha>^{tree}` equals the final tree ID,
-the relevant environment and inputs are unchanged, and the shared base/patch checks
-pass. Record both SHAs and the equality check. A changed base invalidates checks
+the relevant environment and inputs are unchanged, and the patch still matches the reviewed change on the same base. Record both SHAs and the equality check. A changed base invalidates checks
 whose scope depends on that base, even if the tree matches. Merge or rebase results
 that change the tree require a fresh gate and affected behavior checks.
 
@@ -108,22 +100,20 @@ block; optional polish does not restart the review. Keep a decision record keyed
 by failure condition, with evidence, action, and originating report/thread. Carry
 it in every brief. Reopen a settled case only for new evidence about the failure or
 its risk, or an explicit human override; another report of the same case is not new
-evidence. Preserve the shared triage rules and record findings rather than dropping
-them when fixed.
+evidence. Record findings through Seshat even when the builder has fixed them.
 
 After two unsuccessful fix rounds on the same disputed finding, pause the builder
 and assign one fresh reviewer to check that case. Give it the original task, current
 code, both positions, prior evidence, and the resolution condition. It reproduces
 the case or establishes the requirement violation and recommends fix, decline, or
-needs-human. This replaces an automatic "reviewer wins" for an unresolved dispute;
-normal model escalation still applies. If evidence remains insufficient, ask the
+needs-human. If evidence remains insufficient, ask the
 human. A round cap never grants approval. Do not repeat arbitration indefinitely:
 if its proposed resolution fails to settle the same case, ask the human.
 
 ## Reports and PRs
 
-Keep `review.md` and `review.json`, their existing fields, verdicts, and check result
-values. Add these fields to each required-check record: `source` (`executed`,
+Write local `review.md` and `review.json` with the verdict, readiness score,
+findings and checks. For each check include its command, result, notes, `source` (`executed`,
 `reused`, or `none`), `tested_sha`, `tree_id`, and `evidence` (log path or reference).
 Use null identity fields when no run applies and state why in `notes`. Record scope
 and reuse validation in `notes`. Add `claims`, an object keyed by `works`, `correct`,

@@ -20,13 +20,6 @@ htmlcov/
 coverage.xml
 nosetests.xml
 
-# Env / secrets
-*.env*
-!.env.example
-!.envrc
-key.json
-secret.pem
-
 # macOS
 **/.DS_Store
 
@@ -66,12 +59,22 @@ review.json
 # Codex task worktrees
 .worktrees/
 
-# task files — local working notes; the PR carries each shipped brief verbatim
-tasks/*
-!tasks/README.md
+# Keep old local task notes private. Seshat keeps new tasks in Git's common directory.
+/tasks/
 
-# Generated views of the ledger and preferences (make ledger / make preferences)
+# Generated preference view and local check output
 build/
 
 # cargo-mutants run directly (make mutants writes under build/)
 mutants.out*/
+
+# Seshat names can match local outputs such as build, result-* and review.json.
+!/features/[A-Za-z0-9]*/
+!/ledger/controls/*.json
+
+# Env / secrets
+*.env*
+!.env.example
+!.envrc
+key.json
+secret.pem

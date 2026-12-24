@@ -1,35 +1,10 @@
 name: CI
 
-# Three jobs run in parallel and each reports on its own, so a red PR names what broke:
-#
-#   rust-lint    rustfmt and clippy
-#   rust-test    build every target, then cargo test
-#   harness      fitness controls, ruff, ty, generated views, governance, ledger entries, pytest
-#
-# The Nix build runs only in release.yml, on pushes to main (the human's decision, 2026-12-09).
-#
-# `make check` runs the same work serially for a developer. Inside `harness` the order
-# still matters: controls and lint run before `views-check` and `governance`, because
-# `governance` before `controls` would report drift in a tree whose rules never executed.
-# Every job calls a make target, so a developer can run any one job's work locally.
-# Every job runs inside the flake's devShell, so CI uses the toolchain a developer does.
-#
-# No job caches the Nix store; the devShell comes from cache.nixos.org on every run. Every
-# restore of a cache-nix-action cache in this repo failed merging the store databases (PRs
-# #62, #64, #84, #89, #90, #101), and no develop push run ever restored one, so the cache
-# never sped anything up (H-1211-ci-nix-cache-merge-failed-with-the-same-nix-version).
-# Cargo's build cache (rust-cache) is separate and stays.
-
-# Gitflow with epics: task PRs target epic-<slug> (or, stacked, the branch of the task they
-# depend on), each epic lands on develop by a landing PR, and develop -> main is a human's PR.
-# So every pull request runs the gate, except one into main. Pushes run only on develop: that
-# run's checks are the ones a develop -> main PR shows (below). An epic's tip is already checked
-# by the next task PR's run and by its landing PR's run.
-#
-# Checks attach to a commit, and a develop -> main PR's head is develop's tip, whose push run
-# already shows on that PR. A pull_request run there would check the same tree again (main is
-# an ancestor of develop), so PRs into main run no CI. No push run on main either: release.yml
-# builds and flake-checks it (P-1212-ci-pushes-run-on-develop-only-and-nothing-caches-nix).
+# Keep the three check names stable. The harness job runs the Rust regression
+# checks, validates preferences and Seshat records, runs control proofs, and
+# checks the Python tools. Run all three jobs locally with make check.
+# Run CI on PRs and develop pushes. release.yml handles main.
+# Cache Cargo only (P-1212-ci-pushes-run-on-develop-only-and-nothing-caches-nix).
 on:
   pull_request:
     branches-ignore: [main]

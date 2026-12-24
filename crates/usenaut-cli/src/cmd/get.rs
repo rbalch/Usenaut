@@ -2664,7 +2664,6 @@ mod tests {
         }
     }
 
-    // governance: enforces DEC-1
     #[test]
     fn control_unpack_error_cleans_the_set_name() {
         let hostile = "cannot unpack \u{1b}[31mFilm\u{202E}: compressed";
@@ -2678,7 +2677,7 @@ mod tests {
         let stop = Stop::failed(hostile);
         assert_eq!(
             stop.line, "usenaut: cannot unpack ?[31mFilm?: compressed",
-            "DEC-1: clean outside text with printable in cmd/get.rs Stop::failed"
+            "clean outside text with printable in cmd/get.rs Stop::failed"
         );
     }
 
