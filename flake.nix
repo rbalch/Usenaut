@@ -11,6 +11,21 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         lib = nixpkgs.lib;
+        # Keep both project skills in sync with this revision via seshat init.
+        seshat = pkgs.python313Packages.buildPythonApplication {
+          pname = "seshat";
+          version = "0.1.0.dev0";
+          pyproject = true;
+          src = pkgs.fetchFromGitHub {
+            owner = "rbalch";
+            repo = "seshat";
+            rev = "6f1209fd21584ccf7d531ee4dee39bc51f4f3977";
+            hash = "sha256-pkar7Tt/OEDWus8Ajm1wn+k0W+T00ocMlxCpmXRLArM=";
+          };
+          build-system = [ pkgs.python313Packages.hatchling ];
+          dependencies = with pkgs.python313Packages; [ rich textual ];
+          pythonImportsCheck = [ "seshat.cli" ];
+        };
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         # CalVer from the commit's UTC date: YYYY.M.D, month and day not zero-padded.
         # (builtins.fromJSON rejects "09", so go through lib.toIntBase10.)
@@ -81,10 +96,10 @@
             clippy
             rustfmt
             rust-analyzer
-            # Governance harness (Python tooling only; the app is pure Rust)
+            # Project checks and feature workflow
             python313
             uv
-            # Workflow
+            seshat
             gnumake
             git
             gh

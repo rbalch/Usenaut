@@ -8,149 +8,71 @@ fronted by two thin adapters, a CLI and an MCP server, so the same behaviour is
 reachable from a terminal or from Claude; nothing interesting may live only in one
 adapter.
 
-This repo runs a ledger governance harness: architectural rules live as decisions,
-each decision is backed by an executable control, and CI fails on drift. Read
-`docs/governance-harness.md` once for why.
+## Work with Seshat
 
-## Read this first
+Use the project’s Seshat skill for features and PR feedback. Codex reads
+`.agents/skills/seshat/SKILL.md` and [docs/codex.md](docs/codex.md). Claude Code
+reads `.claude/skills/seshat/SKILL.md`. Both use the CLI in the Nix dev shell.
+In a new clone, fetch `origin/develop` and run
+`git config --local seshat.base refs/remotes/origin/develop`. The remote default
+is the release branch. Check the configured base before starting work.
 
-**Binding rules live in `governance/views/RULES.md`.** It is generated. Read it before
-writing code. Every rule in it is enforced by CI; violating one fails the build.
+1. Read `seshat progress --json`, `seshat tasks --json` and `seshat next --json`.
+   Keep the main checkout in place. Use linked worktrees and respect existing
+   owners. Run commands from the root of the worktree you intend to change.
+2. Agree on the outcome with the user. Put the spec, runnable examples and
+   starting results together in `features/NAME/`. Review the spec PR against
+   `develop` with the user before implementation. Keep the approved baseline
+   intact. Earlier plans in `docs/specs/` provide context.
+3. Track briefs, ownership and progress through Seshat. Include the interface,
+   observable checks and a **Try it** with expected output in the brief.
+   For Rust behavior, commit acceptance tests and stubs first. Watch each
+   test fail on its own and run `make red-proof SHA=<test-commit>`. Explain
+   any compile-only failure. Run Try it before and after the change.
+4. Get independent code and boundary reviews at the same commit. Check the
+   architecture below, the actual Try it output, security and test evidence.
+   Record the review and integrate approved tasks on the local epic. Run the
+   feature comparison and `make check`. Update [docs/reference.md](docs/reference.md)
+   with any change to ranking, search, config or the LLM’s limits.
+5. Before the implementation PR, run `make mutants BASE=origin/develop` once
+   for the epic and review survivors (P-1214-mutation-testing-runs-once-per-epic-before-it-lands).
+   Use focused test breaks on individual tasks. Commit `features/NAME/result.md`,
+   run `seshat feature report NAME` on the clean epic and resolve blockers.
+   Share the comparison, Try it results, choices and manual checks in one
+   implementation PR to `develop`. Record the PR and head with Seshat. Keep
+   feedback on that feature. The human approves the landing.
+6. A human opens release PRs to `main` from a release branch cut from `develop`
+   (P-1211-release-from-a-branch-cut-from-develop-never-from-develop).
 
-**Never read `governance/decisions/` for rules.** It retains superseded records on
-purpose. A superseded rule in your context steers you toward the exact pattern this
-project abandoned. History is for humans; the view is for you.
+For small fixes, docs and settings, run the checks that exercise the change
+and `make check`. A question alone needs no branch or build.
 
-> The generated view is `RULES.md`, not `AGENTS.md`, so it can never be confused with
-> this file. This file is the contract — how to behave. That file is the rules — what
-> is true. See DEC-0.
+### Findings and controls
 
-**This file is hand-written, and it never restates an enforced rule.** The narrow hazard
-is copying a `DEC-N` rule here, where the copy drifts from its control and quietly
-becomes a lie. The `Always` / `Never` lists below are the *shape* of the design, for
-orientation. The enforced wording lives in the view, and the view wins on any
-disagreement.
+Look up prior findings with `seshat findings --json`. Follow the skill to record
+a finding with `seshat finding record --brief -`. Commit the record from
+`ledger/findings/` with the change. Use one occurrence per distinct mistake.
+Keep advice, proposed policy and gaps in existing checks separate. Only a written
+rule or approved spec can support a checkable finding. Keep private data out.
 
-## The contract
+Follow `seshat next` for warnings, promotion and investigation. For a promoted
+rule, commit the decision under `ledger/controls/`, the real check and its
+good and bad examples together. Run `seshat control verify RULE` and include the
+check in CI. Never weaken a check to pass. Bring changes to rules, security or
+approval requirements to the human for review.
 
-- **Never edit code to evade a control.** If a rule blocks you and you think it is
-  wrong, supersede it: author `DEC-N+1`, set the old decision to `status: superseded`
-  with `superseded_by: DEC-N+1`, update the control and its pragma, run `make views`,
-  commit it together. A human reviews that diff. Changing a rule is a visible act, never
-  a silent code tweak.
-- **New rules ship with controls.** A governing rule arrives with an executable control
-  and its `governance: enforces DEC-N` pragma in the same change, or is explicitly
-  marked `enforcement: warn` with a justification.
-- **One behavior, one decision.** State a rule in exactly one decision and reference its
-  ID elsewhere. Never restate a rule in two places.
-- **Do not author rules speculatively.** When asked to add a rule, apply the triage in
-  the `finding-triage` skill first. Most dislikes are already lintable or are pure
-  taste; only the articulable, recurring middle earns a control. A refusal to write a
-  brittle rule is worth more than coverage.
+### Product rules covered by Rust tests
 
-## How work gets done here
+- Keep control and Unicode format characters from set names, show names and
+  model flags out of CLI unpack errors, missing-episode errors and `--why`
+  score details.
+- Each next-move prompt must describe completed searches. Include the initial
+  query and counts of rows found and kept. Report each season searched in a
+  whole-show move, including zero matches. When all season pages, episode lists
+  and history are available, give the bulk option’s counts of new and owned episodes.
 
-**Codex:** project skills live in `.agents/skills/` and roles in `.codex/agents/`.
-Read `docs/codex.md` for tool, model, worktree, and permission mappings before
-running the shared workflows in `.claude/`. For Codex only,
-`docs/codex-review.md` replaces the shared scoring, duplicate-check, and repeat-review
-instructions where it says so. Both clients keep this base contract; Claude keeps
-its workflow. Live governance rules, security requirements, and human approvals
-still apply.
-
-Two skills, in order. **`planner`** turns a conversation into a spec and task files.
-**`orchestrate`** turns task files into reviewed, squashed PRs against the spec's epic
-branch, merges them there, lands the epic on `develop`, and feeds every
-finding into the ledger instead of letting it evaporate.
-
-```
-/planner                       you + the planner, until the plan is agreed
-   └─▶ docs/specs/<slug>.md, tasks/<slug>/<PREFIX>-NN-*.md, docs/adr/ (only if alternatives were rejected)
-
-/orchestrate tasks/<slug>      ORCHESTRATOR (you, on develop, never in a worktree)
-  │   ┌───────────────────────────── one task ─────────────────────────────┐
-  ├──▶│ builder (worktree)   nix develop → acceptance tests RED → GREEN    │
-  ├──▶│ boundary-reviewer    live rules + this project's architectural seams│
-  ├──▶│ reviewer             red-then-green proof, correctness, tests, shape│
-  └──◀│ findings → you judge → builder → re-review → APPROVE, score ≥ 4/5  │
-      │ squash to one commit → push → PR to the epic, or stacked on its dep │
-      └───────────────────────────────────────────────────────────────────┘
-  ▼  ═══ per task, after the PR is open. This is what makes it a ledger repo. ═══
-  ├─ triage every finding → Bin 1 (lintable) / Bin 2 (systemic) / Bin 3 (taste)
-  ├─ log sightings as new files under docs/ledger/ — orchestrator only, as its own PR on the chore chain
-  ├─ a Bin 2 finding on its third sighting → control-author
-  ├─ next task: dependencies merged, or stacked on their open PR's branch
-  ├─ reviewed, CI green, review handled → you merge the PR into the epic branch
-  └─ at spec end, or sooner if it grows (~4–10 merged PRs, a guide) → a landing PR, epic → develop, the human approves
-```
-
-**Tests at the acceptance boundary come first.** The task file's acceptance criteria
-become tests, committed with stubs of the task's Interface so each compiles and fails on
-its own (`make red-proof` checks it), watched failing, before any implementation. The reviewer
-checks out that commit and confirms the red. Unit tests below the boundary are the
-builder's call. A criterion that turns out wrong is a planning finding for the human,
-never a test to quietly rewrite.
-
-**Every task has a Try it.** Steps a person runs on the branch, with the output they
-should see. The builder runs them red then green, the reviewer re-runs them, the PR
-opens with them and the builder's real output. Green tests with a failing Try it is not
-done.
-
-**Branches.** Each spec gets one epic branch, `epic-<slug>`, cut from `develop`. Work
-lands on it by PR, one PR per task, one squashed commit per PR whose body says what
-changed and why, and the orchestrator merges each one there once it is reviewed. A task
-that depends on an open task stacks: it branches off that task's reviewed branch and
-its PR targets it. Nothing builds on an unbuilt or unreviewed branch. The epic lands
-on `develop` by a landing PR from the epic branch itself, at spec end or sooner if it grows
-(`orchestrate` section 9 has the guide and the draft-landing exemption). Landing
-PRs are the only PRs of the epic a human approves, reviewed for blockers only, rule and
-security changes aside; push back on direction at the spec, before the build.
-A release reaches `main` by a human's PR from a release branch cut from `develop`, never from `develop` itself (`P-1211-release-from-a-branch-cut-from-develop-never-from-develop`). The flow is in the `orchestrate` skill.
-
-**The triage step is the point, and it is the one people skip.** A loop that fixes
-findings and forgets them is exactly the problem the harness exists to solve: the
-correction evaporates, the next session repeats it, and you review it again forever.
-Skipping triage means running the experiment while discarding the data.
-
-### The pieces
-
-| | What it is for |
-|---|---|
-| `planner` (skill) | Plan with the human. Writes the spec, the task files, an ADR if earned. |
-| `orchestrate` (skill) | Runs task files through build → review → PR → merge into the epic → triage → landing PR. Start here for any task. |
-| `builder` (agent) | One task, in a worktree. Acceptance tests first. Never evades a control. |
-| `task-critic` (agent) | Reads one task file critically at plan and dispatch time, before a builder runs: do the symbols it names exist, does a criterion contradict its scope, can each criterion be a test. Reports; edits nothing. |
-| `boundary-reviewer` (agent) | Live rules and this project's architectural seams. Reports; never edits. |
-| `reviewer` (agent) | Red-then-green proof, correctness, tests, maintainability. Owns `review.md` / `review.json`. |
-| `pr-feedback` (skill) | Outside review threads on open PRs: judge, fix, restack the stack, reply, resolve, merge into the epic, triage. |
-| `thread-judge` (agent) | One PR's outside review threads: reproduce each, recommend fix or decline. Edits nothing. |
-| `finding-triage` (skill) | Sort one dislike into a bin. Apply the rule of three. |
-| `control-author` (agent) | Turn a thrice-sighted Bin 2 finding into a decision plus control. |
-| `ledger-ops` (skill) | Harness mechanics: author, supersede, add a control, debug a red gate. |
-| `tasks/README.md` | The task file format. |
-| `docs/reference.md` | How Usenaut behaves: ranking, the ladder, the config files, the LLM's limits. A change that alters one of those updates it in the same PR. |
-
-### When not to use the loop
-
-A one-line fix, a doc edit, or a question. The loop costs several subagent round-trips;
-spending them on a typo is theatre. Run `make check` and commit. **But still triage
-anything you disliked along the way** — sightings accumulate regardless of how the
-change was made.
-
-### Things that will bite you
-
-- **`make check` fails fast.** A red gate reports only the *earliest* failing stage, not
-  every failure. Re-run the whole gate after a fix rather than assuming one error was
-  the only one.
-- **Touched a decision? Run `make views`.** The view and `registry.json` are generated
-  from `governance/decisions/`. A stale one fails the *next* task's gate for reasons
-  that look unrelated to it.
-- **Reviewers start in the root checkout, not the worktree.** Every reviewer brief
-  opens with the worktree path. A gate run in the wrong tree reviews the wrong code.
-- **Blocked by a rule is a valid, wanted outcome.** Say so and stop. Do not raise a
-  threshold, delete a pragma, or reach for `# noqa`. Reporting it is the most useful
-  thing you can do; working around it quietly corrupts the experiment and nobody finds
-  out for weeks.
+`make controls` runs the Rust `control_` tests for these rules. The full suite
+also runs them. Keep them active even when Seshat has no findings.
 
 ## Architectural shape
 
@@ -184,7 +106,6 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
 
 ## Never
 
-- Never hand-edit a generated file (`governance/views/**`, `governance/registry.json`).
 - Never edit a control to make a failing change pass.
 - Never hit live Easynews or the live LLM from tests; use recorded fixtures or fakes.
 - Never start a download the user has not confirmed or pre-authorized by preference.
@@ -195,7 +116,7 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
 - **Audience:** one user (the repo owner), on NixOS, with an Easynews account. Not a
   multi-tenant service.
 - **Stack:** Rust (edition 2024), toolchain from `flake.nix`; no containers. Python is
-  present only for the governance harness. Licensed Apache-2.0.
+  used for development and checks. Licensed Apache-2.0.
 - **User files:** `~/.config/usenaut/` (respect `$XDG_CONFIG_HOME`). Draft versions
   were created on 2026-12-09 and are the starting schema; the config-loading task
   finalises it and may reshape them, but must keep their intent:
@@ -241,8 +162,7 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
     context.
 - **Out of scope:** post-processing (par2, unrar), media-library management, multiple
   users or accounts.
-- **In flight** is not kept in this file: run `make tasks` for each plan's state, and read
-  `docs/specs/` for what each plan decided.
+- **In flight** — use `seshat progress` for local work and fetched specs.
 - **Two kinds of preference, unrelated.** `docs/preferences/` holds how the user wants agents
   to work. The user's media taste lives in `~/.config/usenaut/prefs/` and is app data.
 
@@ -265,11 +185,9 @@ unreachable, Usenaut degrades to rule-based ranking rather than failing.
 
 ### Outside PR feedback: worth fixing now?
 
-Every review brief names its stage: `local-build` or `pr-feedback`. Use `pr-feedback`
-for outside feedback on a PR targeting `develop` or `main`, including landing PRs,
-and for every review of the resulting fixes. A fix made on a task branch for such a
-PR keeps that stage. Local builds and ordinary task PRs into epic branches use
-`local-build`: keep their current fix loop and 5/5 target.
+Use `local-build` for work before outside review, with a target of 5/5.
+Use `pr-feedback` for outside feedback on a PR targeting `develop` or `main`
+and every review of the resulting fixes, including work on a task branch.
 
 All reviewers assess bug findings with likelihood and impact, using the scales below.
 The numbers describe the current supported use, not hypothetical future requirements.
@@ -295,8 +213,8 @@ proves possibility, not likelihood. Impact means the actual consequence, not a c
 of imagined worse outcomes. Style-only feedback has impact 1; do not invent a future
 bug to raise it. The product is separate from the reviewer's 1–5 readiness score.
 
-**Exceptions:** explicit requirement failures, failed required checks, and live
-`DEC-N` violations remain blocking regardless of score. Credible security or data-loss
+**Exceptions:** explicit requirement failures, failed required checks, and violations of
+project rules remain blocking regardless of score. Credible security or data-loss
 findings require a fix or an explicit human decision even below 8. Show a reachable
 failure; a label alone does not establish an exception. An explicit human request to
 change something before approval remains unsettled until that human accepts the
@@ -321,7 +239,8 @@ For example: `Accept limitation — L1 × I3 = 3, below 8. Requires <conditions>
 
 ## Standing preferences
 
-How the human tends to decide, distilled from their answers. Not enforced and not governance.
+These preferences guide choices. For workflow steps, follow the current Seshat skill
+and this contract where older preferences describe retired tools.
 They grow as the human settles forks.
 They live in `docs/preferences/`, one file per preference, never in this file. Before deciding a
 fork, run `make preferences` and read `build/preferences.md`. With `REFS=origin`, a preference under
@@ -354,22 +273,16 @@ commit it.
 ## Commands
 
 ```bash
-make check       # the single gate: controls → views --check → governance → entries-check → tests
-make views       # regenerate governance/views/RULES.md + registry.json
-make governance  # integrity + drift check (the linchpin)
-make controls    # every controls/fitness/*.py, plus rustfmt, clippy, ruff, ty
-make test        # cargo test, then the harness's pytest suite
-make entries-check  # ledger and preference files: names, ids, fields
-make tasks       # each plan's task status, derived from PR state (PLAN=tasks/<slug> for one)
-make ledger      # sighting counts → build/ledger.md (REFS=origin reads every branch)
-make preferences # standing preferences → build/preferences.md (REFS=origin reads every branch)
-make mutants     # mutation-test the Rust a branch changed since BASE (default origin/develop); not part of the gate
-make red-proof SHA=<test commit>  # list the Rust tests that commit adds which already pass there; not part of the gate
+make check          # lint, Rust checks, preferences, Seshat and tests
+make controls       # run Rust control_ tests
+make seshat-check   # validate findings and run all Seshat control proofs
+make test           # Rust and Python tests
+make entries-check  # check preference files
+make preferences    # write build/preferences.md (REFS=origin includes fetched branches)
+make tasks          # seshat tasks
+make mutants        # mutation-test changed Rust code since BASE (default origin/develop)
+make red-proof SHA=<test-commit>  # list new Rust tests that already pass
 ```
 
-`make check` is the only gate. Run it before you say a change is done.
-
----
-
-Rules come from `governance/views/RULES.md`. Change a rule by supersession, never by
-edit.
+Run `make check` before calling a change done. It stops at the first failure.
+After a fix, run it again.

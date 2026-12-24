@@ -3975,7 +3975,6 @@ fn search_whole_show_then_stop() -> FakeLlm {
     })
 }
 
-// governance: enforces DEC-2
 #[tokio::test]
 async fn control_whole_show_counts_every_season_after_a_same_season_search() -> TestResult {
     use usenaut_core::agent::{self, DigDeps, Facts, RulesOutcome, ShowFacts};
@@ -4023,21 +4022,21 @@ async fn control_whole_show_counts_every_season_after_a_same_season_search() -> 
     let calls = model.calls();
     let prompt = &calls
         .get(1)
-        .unwrap_or_else(|| panic!("DEC-2: inspect the next move after the whole-show search"))
+        .unwrap_or_else(|| panic!("inspect the next move after the whole-show search"))
         .user;
     assert!(
         prompt.lines().any(|line| line == "Season 1 finds: 1"),
-        "DEC-2: report matches for the requested season"
+        "report matches for the requested season"
     );
     let counts = prompt
         .lines()
         .find_map(|line| line.strip_prefix("Other season finds: "))
-        .unwrap_or_else(|| panic!("DEC-2: keep later season counts after the requested season"));
+        .unwrap_or_else(|| panic!("keep later season counts after the requested season"));
     let counts: Vec<(u32, usize)> = serde_json::from_str(counts)?;
     assert_eq!(
         counts,
         [(2, 1), (3, 0)],
-        "DEC-2: report each later season, including empty results"
+        "report each later season, including empty results"
     );
     assert_eq!(dug.steps[0].season_found, Some((1, 1)));
     assert_eq!(dug.steps[0].other_seasons, [(2, 1), (3, 0)]);
@@ -4065,7 +4064,6 @@ impl usenaut_core::agent::Questions for StopAtQuestion {
     }
 }
 
-// governance: enforces DEC-2
 #[tokio::test]
 async fn control_bulk_option_counts_the_initial_season_and_whole_show_results() -> TestResult {
     let meta = FakeMetadata::with_show(
@@ -4111,21 +4109,21 @@ async fn control_bulk_option_counts_the_initial_season_and_whole_show_results() 
             call.user
                 .lines()
                 .find_map(|line| line.strip_prefix("go_desperate: "))
-                .unwrap_or_else(|| panic!("DEC-2: include the bulk option in the show menu"))
+                .unwrap_or_else(|| panic!("include the bulk option in the show menu"))
         })
         .collect::<Vec<_>>();
     assert_eq!(
         options.len(),
         2,
-        "DEC-2: check coverage before and after the whole-show search"
+        "check coverage before and after the whole-show search"
     );
     assert!(
         !options[0].contains(" new;"),
-        "DEC-2: defer totals while seasons are missing"
+        "defer totals while seasons are missing"
     );
     assert!(
         options[1].contains("(2 new; you have 1)"),
-        "DEC-2: include the initial season and all later pages in the bulk totals: {}",
+        "include the initial season and all later pages in the bulk totals: {}",
         options[1]
     );
     Ok(())

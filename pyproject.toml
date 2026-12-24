@@ -1,7 +1,7 @@
 [project]
-name = "usenaut-governance"
+name = "usenaut-tools"
 version = "0.1.0"
-description = "Governance harness tooling for Usenaut. The application itself is Rust; see Cargo.toml."
+description = "Development checks for Usenaut."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = []
@@ -15,12 +15,12 @@ dev = [
 ]
 
 [tool.uv]
-# Not an installable package: this file exists only to pin the harness's dev tools.
+# Not an installable package: this file exists only to pin the project’s Python tools.
 package = false
 
 [tool.ruff]
 line-length = 120
-src = ["tests", "controls", "governance"]
+src = ["tests", "scripts"]
 
 [tool.ruff.lint]
 extend-select = [
@@ -34,12 +34,12 @@ extend-select = [
 quote-style = "single"
 
 [tool.ty.environment]
-# The governance scripts are executables, not an installed package, so ty needs the
+# The scripts are executables, not an installed package, so ty needs the
 # same search path pytest gets from `pythonpath` below.
-extra-paths = ["governance/scripts"]
+extra-paths = ["scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["governance/scripts"]
+pythonpath = ["scripts"]
 addopts = "-ra --strict-markers --strict-config"
 xfail_strict = true

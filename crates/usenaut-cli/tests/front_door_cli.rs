@@ -526,19 +526,17 @@ fn assert_missing_episode_error(alias: &str) -> TestResult {
         assert_eq!(
             output.err,
             format!("usenaut: no such episode: {expected} season 3 has episodes 1-1\n"),
-            "DEC-1: clean show names with printable in cmd/search.rs before writing {alias} errors"
+            "clean show names with printable in cmd/search.rs before writing {alias} errors"
         );
     }
     Ok(())
 }
 
-// governance: enforces DEC-1
 #[test]
 fn control_list_prints_one_safe_missing_episode_error() -> TestResult {
     assert_missing_episode_error("--list")
 }
 
-// governance: enforces DEC-1
 #[test]
 fn control_search_prints_one_safe_missing_episode_error() -> TestResult {
     assert_missing_episode_error("search")

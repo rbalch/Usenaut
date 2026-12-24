@@ -132,7 +132,7 @@ wheels = [
 ]
 
 [[package]]
-name = "usenaut-governance"
+name = "usenaut-tools"
 version = "0.1.0"
 source = { virtual = "." }
 

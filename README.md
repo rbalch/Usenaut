@@ -121,7 +121,9 @@ fixture server. Follow [`tryit/README.md`](tryit/README.md) to run every command
 ## Development
 
 Tools come from the tracked `flake.nix`: run `direnv allow` once, or prefix commands with
-`nix develop --command`. `make check` is the single gate: lint, governance and tests.
+`nix develop --command`. Run `make check` for lint, Seshat checks and tests.
+In each new clone, run `git config --local seshat.base refs/remotes/origin/develop`
+once. Use `seshat progress` for a snapshot or `seshat watch` for live updates.
 How work gets done here is in [AGENTS.md](AGENTS.md). How Usenaut behaves, for agents, is in
 [`docs/reference.md`](docs/reference.md).
 
